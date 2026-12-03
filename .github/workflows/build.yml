@@ -134,6 +134,11 @@ jobs:
       - name: 以锁定模式还原 Windows 目标框架
         run: dotnet restore DesktopTwin.sln --locked-mode
 
+      - name: 模拟依赖机器人重建项目引用链的锁文件
+        run: |
+          dotnet restore tests/DesktopTwin.Tests/DesktopTwin.Tests.csproj --force-evaluate
+          dotnet restore DesktopTwin.sln --locked-mode
+
   release-gate:
     if: ${{ always() }}
     needs: [build, nuget-linux-restore]
