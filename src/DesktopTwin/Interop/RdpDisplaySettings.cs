@@ -6,6 +6,9 @@ namespace DesktopTwin.Interop;
 
 internal readonly record struct RdpDisplaySettings(Size DesktopSize, uint ScaleFactor)
 {
+    internal static uint GetScaleFactor(double dpiScale) =>
+        double.IsFinite(dpiScale) ? (uint)Math.Clamp(Math.Round(dpiScale * 100), 100, 500) : 100;
+
     internal static RdpDisplaySettings FromViewport(double width, double height, double dpiScale)
     {
         if (!double.IsFinite(dpiScale) || dpiScale <= 0) dpiScale = 1;
@@ -13,7 +16,7 @@ internal readonly record struct RdpDisplaySettings(Size DesktopSize, uint ScaleF
             SessionSettings.MinDesktopWidth, SessionSettings.MaxDesktopWidth);
         var pixelHeight = (int)Math.Clamp(Math.Round(height * dpiScale),
             SessionSettings.MinDesktopHeight, SessionSettings.MaxDesktopHeight);
-        return new(new Size(pixelWidth, pixelHeight), (uint)Math.Clamp(Math.Round(dpiScale * 100), 100, 500));
+        return new(new Size(pixelWidth, pixelHeight), GetScaleFactor(dpiScale));
     }
 
     internal uint PhysicalWidth => (uint)Math.Max(10, Math.Round(DesktopSize.Width * 25.4 / (96 * ScaleFactor / 100d)));

@@ -4,7 +4,6 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using DesktopTwin.Models;
@@ -92,10 +91,12 @@ public sealed class ChildSessionService : IDisposable
 
     public bool WatchModeEnabled => _settings.Current.Session.WatchMode;
 
-    public DrawingSize DesktopSize => _settings.Current.Session.AutomaticDesktopSize
+    public DrawingSize DesktopSize => ResolveDesktopSize(_settings.Current.Session);
+
+    private DrawingSize ResolveDesktopSize(SessionSettings session) => session.AutomaticDesktopSize
         && _desktopHost.Current?.AvailableDesktopSize is { } available
         ? available
-        : new(_settings.Current.Session.DesktopWidth, _settings.Current.Session.DesktopHeight);
+        : new(session.DesktopWidth, session.DesktopHeight);
 
     public DrawingSize RenderedDesktopSize => _desktopHost.Current?.ReportedDesktopSize ?? DesktopSize;
 
@@ -593,9 +594,10 @@ public sealed class ChildSessionService : IDisposable
             StatusText = exception.GetBaseException().Message;
         }
 
+        var session = _settings.Current.Session;
         var state = new SessionViewState(StatusText, ChildSessionId, ConnectedState, IsDesktopVisible,
-            TopmostEnabled, SmartSizingEnabled, SendSystemShortcutsToRemote,
-            AudioMuted, WatchModeEnabled, RelativeMouseModeEnabled, DesktopSize);
+            session.Topmost, session.SmartSizing, SendSystemShortcutsToRemote,
+            session.AudioMuted, session.WatchMode, session.RelativeMouseMode, ResolveDesktopSize(session));
         if (_publishedState != state)
         {
             _publishedState = state;
@@ -806,11 +808,7 @@ public sealed class ChildSessionService : IDisposable
             RefreshState(Locale.Get("Svc.Status.LoginInitialized"));
         }
 
-        if (!_autoLaunchPending)
-        {
-            return;
-        }
-
+        if (!_autoLaunchPending) return;
         _autoLaunchPending = false;
         await Task.Yield();
         if (_disposed || _sessionClosing || generation != StartGeneration) return;
@@ -818,45 +816,23 @@ public sealed class ChildSessionService : IDisposable
         try
         {
             RefreshState();
-            if (ConnectedState == 1 && ChildSessionId is not null)
+            if (ConnectedState != 1 || ChildSessionId is null) return;
+            var launch = _settings.Current.Launch;
+            if (string.IsNullOrWhiteSpace(launch.TargetPath)) return;
+
+            var allowed = launch.RunAsAdministrator
+                ? ElevatedLaunchConsent.IsValid(launch.ElevatedAutoLaunchConsent, launch.TargetPath, launch.TargetArguments)
+                : _platform.IsLeastPrivilegeEnforced();
+            if (!allowed)
             {
-                var launch = _settings.Current.Launch;
-                if (!string.IsNullOrWhiteSpace(launch.TargetPath))
-                {
-                    if (launch.RunAsAdministrator)
-                    {
-                        if (ElevatedLaunchConsent.IsValid(
-                                launch.ElevatedAutoLaunchConsent,
-                                launch.TargetPath,
-                                launch.TargetArguments))
-                        {
-                            await LaunchProgramCoreAsync(
-                                launch.TargetPath,
-                                launch.TargetArguments,
-                                runAsAdministrator: true,
-                                isAutomatic: true);
-                        }
-                        else
-                        {
-                            RefreshState(Locale.Get("Svc.Status.AutoLaunchSkippedAdmin"));
-                            AutoLaunchSkipped?.Invoke(this, EventArgs.Empty);
-                        }
-                    }
-                    else if (!_platform.IsLeastPrivilegeEnforced())
-                    {
-                        RefreshState(Locale.Get("Svc.Status.AutoLaunchSkippedNoUac"));
-                        AutoLaunchSkipped?.Invoke(this, EventArgs.Empty);
-                    }
-                    else
-                    {
-                        await LaunchProgramCoreAsync(
-                            launch.TargetPath,
-                            launch.TargetArguments,
-                            runAsAdministrator: false,
-                            isAutomatic: true);
-                    }
-                }
+                RefreshState(Locale.Get(launch.RunAsAdministrator
+                    ? "Svc.Status.AutoLaunchSkippedAdmin" : "Svc.Status.AutoLaunchSkippedNoUac"));
+                AutoLaunchSkipped?.Invoke(this, EventArgs.Empty);
+                return;
             }
+
+            await LaunchProgramCoreAsync(launch.TargetPath, launch.TargetArguments,
+                launch.RunAsAdministrator, isAutomatic: true);
         }
         catch (Exception exception) when (IsExpectedChildSessionException(exception))
         {
@@ -917,19 +893,9 @@ public sealed class ChildSessionService : IDisposable
             lastDiagnostic.ExtendedErrorCode);
     }
 
-    private string BuildFailureDiagnosis()
-    {
-        var builder = new StringBuilder();
-
-        if (_platform.TryGetChildSessionId() is null)
-        {
-            builder.AppendLine().AppendLine();
-            builder.Append(
-                Locale.Get("Svc.Diag.NoSession"));
-        }
-
-        return builder.ToString();
-    }
+    private string BuildFailureDiagnosis() => _platform.TryGetChildSessionId() is null
+        ? Environment.NewLine + Environment.NewLine + Locale.Get("Svc.Diag.NoSession")
+        : string.Empty;
 
     private void TryDisconnectRdpHost()
     {

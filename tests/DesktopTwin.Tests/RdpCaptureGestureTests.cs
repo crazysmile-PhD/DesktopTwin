@@ -13,6 +13,34 @@ public sealed class RdpCaptureGestureTests
     [Fact]
     public void MessageFilterObservesNestedRdpMouseWindowsBeforeNativePreprocessing() => RunOnSta(CheckNestedFilter);
 
+    [Fact]
+    public void CachedInputLookupAllocatesNothingAndRejectsReparentedWindows() => RunOnSta(() =>
+    {
+        using var host = new System.Windows.Forms.Control();
+        using var other = new System.Windows.Forms.Control();
+        using var target = new System.Windows.Forms.Control { Parent = host, Text = "Input Capture Window" };
+        using var decoy = new System.Windows.Forms.Control { Parent = host, Text = "Input Capture Window extra" };
+        var expected = target.Handle;
+        _ = decoy.Handle;
+        var parent = host.Handle;
+        try
+        {
+            Assert.Equal(expected, ChildSessionNativeMethods.GetRdpInputWindow(parent));
+            for (var i = 0; i < 1000; i++) _ = ChildSessionNativeMethods.GetRdpInputWindow(parent);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 10000; i++)
+                if (ChildSessionNativeMethods.GetRdpInputWindow(parent) != expected)
+                    throw new InvalidOperationException("The cached input window changed.");
+            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+            _ = other.Handle;
+            target.Parent = other;
+            Assert.Equal(IntPtr.Zero, ChildSessionNativeMethods.GetRdpInputWindow(parent));
+            target.Parent = host;
+            Assert.Equal(target.Handle, ChildSessionNativeMethods.GetRdpInputWindow(parent));
+        }
+        finally { ChildSessionNativeMethods.ClearRdpInputWindowCache(parent); }
+    });
+
     private static void RunOnSta(Action action)
     {
         ExceptionDispatchInfo? failure = null;
@@ -37,12 +65,24 @@ public sealed class RdpCaptureGestureTests
             child.CreateHandle(new System.Windows.Forms.CreateParams { Parent = root.Handle, Style = 0x40000000 });
             try
             {
-                var clicks = 0;
-                using var capture = new RelativeMouseCapture(_ => false, (_, _, _) => clicks++);
+                var observed = new List<int>();
+                using var capture = new RelativeMouseCapture(_ => false, (message, _, _) => observed.Add(message));
                 capture.Observe(root.Handle, root.Handle);
+                var raw = System.Windows.Forms.Message.Create(child.Handle, 0xFF, 0, 0);
+                Assert.False(capture.PreFilterMessage(ref raw));
+                Assert.False(capture.HasLegacyButtons);
+                Assert.Empty(observed);
+                foreach (var code in new[] { 0x100, 0x101, 0x104, 0x105 })
+                {
+                    var key = System.Windows.Forms.Message.Create(child.Handle, code, 0x11, 0);
+                    Assert.False(capture.PreFilterMessage(ref key));
+                }
+                Assert.Equal(4, capture.ObservedKeys);
+                Assert.Equal(new[] { 0x100, 0x101, 0x104, 0x105 }, observed);
+                observed.Clear();
                 var message = System.Windows.Forms.Message.Create(child.Handle, 0x201, 1, 0);
                 Assert.False(System.Windows.Forms.Application.FilterMessage(ref message));
-                Assert.Equal(1, clicks);
+                Assert.Equal(new[] { 0x201 }, observed);
                 Assert.True(capture.HasLegacyButtons);
                 var rightDown = System.Windows.Forms.Message.Create(child.Handle, 0x204, 2, 0);
                 System.Windows.Forms.Application.FilterMessage(ref rightDown);
@@ -54,15 +94,15 @@ public sealed class RdpCaptureGestureTests
                 Assert.False(capture.HasLegacyButtons);
                 var outside = System.Windows.Forms.Message.Create(0, 0x201, 1, 0);
                 Assert.False(System.Windows.Forms.Application.FilterMessage(ref outside));
-                Assert.Equal(1, clicks);
+                Assert.Single(observed);
                 capture.Stop();
                 Assert.False(System.Windows.Forms.Application.FilterMessage(ref message));
-                Assert.Equal(2, clicks);
+                Assert.Equal(new[] { 0x201, 0x201 }, observed);
                 Assert.True(capture.HasLegacyButtons);
                 capture.Detach();
                 Assert.False(capture.HasLegacyButtons);
                 Assert.False(System.Windows.Forms.Application.FilterMessage(ref message));
-                Assert.Equal(2, clicks);
+                Assert.Equal(new[] { 0x201, 0x201 }, observed);
             }
             finally { child.DestroyHandle(); }
         }

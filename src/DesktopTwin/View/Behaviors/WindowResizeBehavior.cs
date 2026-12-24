@@ -268,10 +268,11 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
         }
     }
 
+    private bool CanPositionWindow => _window is { WindowState: WindowState.Normal, ResizeMode: not ResizeMode.NoResize };
+
     private void OnWindowLocationChanged(object? sender, EventArgs e)
     {
-        if (_isApplyingPlacement || _window?.WindowState != WindowState.Normal
-            || _window.ResizeMode == ResizeMode.NoResize || _savePositionTimer is null)
+        if (_isApplyingPlacement || !CanPositionWindow || _savePositionTimer is null)
         {
             return;
         }
@@ -312,10 +313,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
 
     private void SaveWindowPosition(bool isSmallWindowMode)
     {
-        if (_isApplyingPlacement ||
-            _window?.WindowState != WindowState.Normal ||
-            _window.ResizeMode == ResizeMode.NoResize ||
-            !TryGetWindowBounds(out var bounds))
+        if (_isApplyingPlacement || !CanPositionWindow || !TryGetWindowBounds(out var bounds))
         {
             return;
         }
@@ -372,7 +370,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
     private void UpdateStoredPosition(bool isSmallWindowMode, int left, int top)
     {
         var currentPosition = isSmallWindowMode ? SmallWindowPosition : NormalWindowPosition;
-        if (currentPosition?.Matches(new WindowPosition(left, top)) == true)
+        if (currentPosition?.Left == left && currentPosition.Top == top)
         {
             return;
         }
@@ -404,8 +402,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
 
     private void CorrectCurrentPosition(bool fitWindow)
     {
-        if (_isApplyingPlacement || _window?.WindowState != WindowState.Normal
-            || _window.ResizeMode == ResizeMode.NoResize || !TryGetWindowBounds(out var bounds)) return;
+        if (_isApplyingPlacement || !CanPositionWindow || !TryGetWindowBounds(out var bounds)) return;
         var corrected = ConstrainBounds(bounds, fitWindow);
         if (corrected == bounds) return;
         _isApplyingPlacement = true;
@@ -420,8 +417,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
 
     private nint WindowProc(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
-        if (_window?.ResizeMode == ResizeMode.NoResize || _window?.WindowState != WindowState.Normal) return 0;
-        if (message == 0x0216 && lParam != 0)
+        if (message == 0x0216 && lParam != 0 && CanPositionWindow)
         {
             var rect = Marshal.PtrToStructure<WindowNativeMethods.NativeRect>(lParam);
             var proposed = DrawingRectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
@@ -432,7 +428,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
             handled = true;
             return 1;
         }
-        if (message is 0x007E or 0x02E0 or 0x0232)
+        if (message is 0x007E or 0x02E0 or 0x0232 && CanPositionWindow)
             SchedulePositionCorrection(fitWindow: message != 0x0232);
         return 0;
     }

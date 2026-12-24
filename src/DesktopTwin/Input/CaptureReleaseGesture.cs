@@ -11,9 +11,11 @@ internal sealed class CaptureReleaseGesture
         if (alt && control) Released = true;
     }
 
+    internal static bool IsKeyMessage(int message) => message is 0x100 or 0x104 or 0x101 or 0x105;
+
     internal void ObserveMessage(int message, int key, bool physicalAlt)
     {
-        if (message is 0x100 or 0x104 or 0x101 or 0x105)
+        if (IsKeyMessage(message))
         {
             var down = message is 0x100 or 0x104;
             if (key is 0x12 or 0xA4 or 0xA5) _alt = down;

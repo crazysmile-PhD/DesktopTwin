@@ -6,6 +6,37 @@ namespace DesktopTwin.Tests;
 public sealed class InputHotPathTests
 {
     [Fact]
+    public void OnlyOrdinaryAndExtendedScanCodesAreAccepted()
+    {
+        for (var scan = -1; scan <= 0x200; scan++)
+        {
+            if (scan is (>= 1 and <= 0x7F) or (>= 0x101 and <= 0x17F))
+                Assert.Equal(scan, new InputPacket(InputOperation.Key, scan, 1).X);
+            else
+                Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Key, scan, 1));
+        }
+    }
+
+    [Fact]
+    public void PacketLimitsRejectOutOfRangeAndNegativeFlags()
+    {
+        foreach (var invalid in new[] { int.MinValue, -1, 2, int.MaxValue })
+        {
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Heartbeat, invalid));
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Key, 1, invalid));
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Button, 1, invalid));
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Wheel, invalid, 120));
+        }
+        foreach (var sign in new[] { -1, 1 })
+        {
+            Assert.Equal(sign * 120000, new InputPacket(InputOperation.Wheel, 1, sign * 120000).Y);
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Wheel, 0, sign * 120001));
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Move, sign * 1000001, 0));
+            Assert.Throws<InvalidDataException>(() => new InputPacket(InputOperation.Move, 0, sign * 1000001));
+        }
+    }
+
+    [Fact]
     public void RevocationKeepsItsBarrierOutsideClearedInputAndGuardsFreshPackets()
     {
         var queue = new InputPacketQueue();

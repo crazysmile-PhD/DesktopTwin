@@ -48,4 +48,36 @@ public sealed class WindowPlacementTests
         var bounds = new Rectangle(960, 0, 960, 1040);
         Assert.Equal(bounds, WindowPlacement.Constrain(bounds, [area], false));
     }
+
+    [Fact]
+    public void RestorePrefersLargestOverlapThenNearestMonitorThenOriginalOrder()
+    {
+        var left = new Rectangle(0, 0, 200, 100);
+        var right = new Rectangle(300, 0, 200, 100);
+        var between = new Rectangle(230, 20, 40, 40);
+        Assert.Equal(between, WindowPlacement.Constrain(between, [], true));
+        Assert.Equal(160, WindowPlacement.Constrain(between, [right, left], true).Left);
+        Assert.Equal(300, WindowPlacement.Constrain(between with { Width = 120 }, [left, right], true).Left);
+        Assert.Equal(300, WindowPlacement.Constrain(between with { X = 250 }, [right, left], true).Left);
+        Assert.Equal(160, WindowPlacement.Constrain(between with { X = 250 }, [left, right], true).Left);
+    }
+
+    [Fact]
+    public void RepeatedDragAndCorrectionUseNoTemporaryCollections()
+    {
+        Rectangle[] areas = [new(0, 0, 1920, 1040), new(1920, 0, 1920, 1040)];
+        var bounds = new Rectangle(2000, -100, 750, 500);
+        var corrected = WindowPlacement.Constrain(bounds, areas, false);
+        Assert.Equal(new Rectangle(2000, 0, 750, 500), corrected);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 10_000; i++)
+        {
+            corrected = WindowPlacement.Constrain(bounds, areas, false);
+            corrected = WindowPlacement.Constrain(corrected, areas, false);
+        }
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(new Rectangle(2000, 0, 750, 500), corrected);
+        Assert.Equal(0, allocated);
+    }
 }

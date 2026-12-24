@@ -16,6 +16,7 @@ namespace DesktopTwin.View;
 internal sealed class RelativeInputController : IDisposable
 {
     private readonly MainWindow _window;
+    private readonly WindowInteropHelper _windowInterop;
     private readonly SettingsService _settings;
     private readonly ChildSessionService _service;
     private readonly RelativeMouseCapture _capture;
@@ -40,6 +41,7 @@ internal sealed class RelativeInputController : IDisposable
     internal RelativeInputController(MainWindow window, SettingsService settings, ChildSessionService service)
     {
         _window = window;
+        _windowInterop = new WindowInteropHelper(window);
         _settings = settings;
         _service = service;
         _capture = new RelativeMouseCapture(Send, ObserveGesture);
@@ -100,7 +102,7 @@ internal sealed class RelativeInputController : IDisposable
             return;
         }
         if (session.Failure is { } failure) { Fail(new InvalidOperationException(failure)); return; }
-        var handle = new WindowInteropHelper(_window).Handle;
+        var handle = _windowInterop.Handle;
         var foreground = _window.IsVisible && _window.WindowState != WindowState.Minimized
             && ChildSessionNativeMethods.GetForegroundWindow() == handle && !_settings.Current.Session.WatchMode;
         if (!foreground || !session.Ready)
@@ -119,18 +121,18 @@ internal sealed class RelativeInputController : IDisposable
     {
         var alt = RawMouseNative.GetAsyncKeyState(0x12) < 0;
         _gesture.ObserveModifiers(alt, RawMouseNative.GetAsyncKeyState(0x11) < 0);
-        var inputWindow = ChildSessionNativeMethods.GetRdpInputWindow(_window.RdpHost.Handle);
+        var host = _window.RdpHost.Handle;
+        var inputWindow = ChildSessionNativeMethods.GetRdpInputWindow(host);
         if (inputWindow == 0) { Release(); return false; }
-        _capture.Observe(inputWindow, _window.RdpHost.Handle);
-        WindowNativeMethods.TryGetWindowRect(_window.RdpHost.Handle, out var bounds);
+        _capture.Observe(inputWindow, host);
+        WindowNativeMethods.TryGetWindowRect(host, out var bounds);
         var point = DiagnosticInput.Cursor();
         var inside = point.X >= bounds.Left && point.X < bounds.Right && point.Y >= bounds.Top && point.Y < bounds.Bottom;
         var capture = !alt && !_gesture.Released && Status?.CursorVisible == false && inside
             && (Captured || !_capture.HasLegacyButtons)
-            && ChildSessionNativeMethods.IsRdpInputWindowFocused(_window.RdpHost.Handle);
+            && ChildSessionNativeMethods.IsRdpInputWindowFocused(host);
         if (!capture) { ReleasePointer(); return true; }
         _capture.Start(inputWindow, bounds);
-        _capture.Constrain(bounds);
         return true;
     }
     private async Task StartSessionAsync(uint id)

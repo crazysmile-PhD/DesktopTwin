@@ -208,7 +208,7 @@ public partial class MainWindow : FluentWindow
 
     private void QueueDisplayResize()
     {
-        RdpHost.DesktopScaleFactor = GetWindowDisplaySettings().ScaleFactor;
+        RdpHost.DesktopScaleFactor = RdpDisplaySettings.GetScaleFactor(VisualTreeHelper.GetDpi(this).DpiScaleX);
         if (_displayResizeTimer is null) return;
         _displayResizeTimer.Stop();
         if (_settings.Current.Session.AutomaticDesktopSize && IsVisible && WindowState != WindowState.Minimized)

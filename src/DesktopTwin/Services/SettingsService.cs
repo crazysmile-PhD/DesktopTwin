@@ -1,19 +1,20 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using DesktopTwin.Models;
 
 namespace DesktopTwin.Services;
 
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(AppSettings))]
+internal sealed partial class SettingsJsonContext : JsonSerializerContext;
+
 public sealed class SettingsService : IDisposable
 {
     private static readonly TimeSpan SaveDelay = TimeSpan.FromMilliseconds(800);
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        WriteIndented = true
-    };
 
     private readonly object _syncRoot = new();
     private readonly object _writeLock = new();
@@ -167,7 +168,7 @@ public sealed class SettingsService : IDisposable
         try
         {
             var json = File.ReadAllText(SettingsPath);
-            var settings = JsonSerializer.Deserialize<AppSettings>(json, SerializerOptions)
+            var settings = JsonSerializer.Deserialize(json, SettingsJsonContext.Default.AppSettings)
                 ?? throw new JsonException("Settings must be a JSON object.");
 
             if (settings.SettingsVersion > AppSettings.CurrentVersion)
@@ -220,7 +221,7 @@ public sealed class SettingsService : IDisposable
             throw new IOException("设置文件受保护，当前更改不能保存；请修复文件或使用较新版本后重新启动。");
         Directory.CreateDirectory(SettingsDirectory);
         var temporaryPath = SettingsPath + ".tmp";
-        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(snapshot, SerializerOptions));
+        File.WriteAllBytes(temporaryPath, JsonSerializer.SerializeToUtf8Bytes(snapshot, SettingsJsonContext.Default.AppSettings));
         File.Move(temporaryPath, SettingsPath, overwrite: true);
         lock (_syncRoot) _persisted = snapshot;
     }

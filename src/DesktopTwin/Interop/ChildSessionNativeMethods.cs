@@ -346,16 +346,18 @@ internal static class ChildSessionNativeMethods
             RdpInputWindows.TryRemove(rdpHostWindow, out _);
         }
 
+        return CacheRdpInputWindow(rdpHostWindow);
+    }
+
+    private static IntPtr CacheRdpInputWindow(IntPtr rdpHostWindow)
+    {
+        const string caption = "Input Capture Window";
+        var windowText = new StringBuilder(256);
         var inputWindow = IntPtr.Zero;
         EnumChildWindowCallback callback = (window, _) =>
         {
-            const int windowTextCapacity = 256;
-            var windowText = new StringBuilder(windowTextCapacity);
-            _ = GetWindowText(window, windowText, windowText.Capacity);
-            if (!string.Equals(
-                    windowText.ToString(),
-                    "Input Capture Window",
-                    StringComparison.Ordinal))
+            var length = GetWindowText(window, windowText, windowText.Capacity);
+            if (length != caption.Length || !windowText.Equals(caption.AsSpan()))
             {
                 return true;
             }
