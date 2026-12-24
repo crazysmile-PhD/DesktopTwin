@@ -1,19 +1,28 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Windows;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
+using DesktopTwin.Localization;
 using DesktopTwin.Tests;
 using DesktopTwin.View;
 using DesktopTwin.ViewModel;
 using Application = System.Windows.Application;
-using ButtonBase = System.Windows.Controls.Primitives.ButtonBase;
+using Button = System.Windows.Controls.Button;
+using Cursors = System.Windows.Input.Cursors;
+using Point = System.Windows.Point;
 
 internal static class CloseConfirmationProbe
 {
     internal static int Run(bool failSave = false)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        app.Resources.MergedDictionaries.Add(new Wpf.Ui.Markup.ThemesDictionary { Theme = Wpf.Ui.Appearance.ApplicationTheme.Dark });
+        app.Resources.MergedDictionaries.Add(new Wpf.Ui.Markup.ControlsDictionary());
         app.Resources["BooleanToVisibilityConverter"] = new BooleanToVisibilityConverter();
         app.Resources["BooleanToVisibilityRevertConverter"] = new DesktopTwin.View.Converters.BooleanToVisibilityRevertConverter();
         var context = SynchronizationContext.Current;
@@ -25,7 +34,16 @@ internal static class CloseConfirmationProbe
         try
         {
             if (failSave) ExerciseSaveFailure(app, rig, window, viewModel);
-            else ExerciseConfirmation(app, rig, window);
+            else
+            {
+                window.ShowActivated = false;
+                window.ShowInTaskbar = false;
+                window.Opacity = 0;
+                window.Show();
+                ExerciseDialog(app, window, longMessage: false);
+                ExerciseDialog(app, window, longMessage: true);
+                ExerciseConfirmation(app, rig, window);
+            }
             Console.WriteLine("PASS: close confirmation preserved the current session.");
             return 0;
         }
@@ -47,11 +65,8 @@ internal static class CloseConfirmationProbe
         {
             rig.Settings.Update(settings => settings with { ChildSessionNoticeAccepted = true });
             var exit = window.ExitImmediatelyAsync(rig.Service.CaptureSession());
-            PumpUntil(app.Dispatcher, () => app.Windows.OfType<Window>().Any(item => item != window && item.IsVisible));
-            var prompt = app.Windows.OfType<Window>().Single(item => item != window && item.IsVisible);
-            var layout = (StackPanel)prompt.Content;
-            var buttons = (StackPanel)layout.Children[layout.Children.Count - 1];
-            buttons.Children.OfType<ButtonBase>().Last().RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            var prompt = WaitForPrompt(app, window);
+            Invoke(prompt, FindButton(prompt, Locale.Get("Common.Cancel"), isCancel: true));
             PumpUntil(app.Dispatcher, () => exit.IsCompleted);
             exit.GetAwaiter().GetResult();
             if (rig.Platform.Logoffs.Count != 0 || viewModel.IsSessionClosing ||
@@ -73,22 +88,104 @@ internal static class CloseConfirmationProbe
         var method = typeof(MainWindow).GetMethod("ConfirmAndLogoffAsync", BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new MissingMethodException("Close confirmation is unavailable.");
         var close = (Task)method.Invoke(window, null)!;
-        var prompt = app.Windows.OfType<Window>().Single(item => item != window && item.IsVisible);
+        var prompt = WaitForPrompt(app, window);
         rig.Platform.SessionId = 18;
-        var layout = (StackPanel)prompt.Content;
-        var buttons = (StackPanel)layout.Children[layout.Children.Count - 1];
-        var confirm = buttons.Children.OfType<ButtonBase>().First();
-        confirm.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-        PumpUntil(app.Dispatcher, () => app.Windows.OfType<Window>().Any(item => item != window && item.IsVisible));
-        var error = app.Windows.OfType<Window>().Single(item => item != window && item.IsVisible);
-        var message = ((StackPanel)error.Content).Children.OfType<TextBlock>().First().Text;
+        Invoke(prompt, FindButton(prompt, Locale.Get("Common.Continue"), isCancel: false));
+        var error = WaitForPrompt(app, window);
+        var message = Descendants<TextBlock>(Descendants<ScrollViewer>(error).Single()).Single().Text;
         if (!message.Contains("17", StringComparison.Ordinal) || !message.Contains("18", StringComparison.Ordinal))
             throw new InvalidOperationException("The replacement-session error was not shown.");
-        error.Close();
+        Invoke(error, FindButton(error, Locale.Get("Common.GotIt"), isCancel: true));
         PumpUntil(app.Dispatcher, () => close.IsCompleted);
         close.GetAwaiter().GetResult();
         if (rig.Platform.Logoffs.Count != 0 || rig.Platform.SessionId != 18)
             throw new InvalidOperationException("Close confirmation signed out a replacement session.");
+    }
+
+    private static void ExerciseDialog(Application app, MainWindow window, bool longMessage)
+    {
+        var message = longMessage
+            ? string.Join("\n", Enumerable.Range(1, 160).Select(i => $"Test line {i}"))
+            : "Short test message.";
+        var result = Dialogs.ConfirmAsync(message, "DesktopTwin dialog test", "Accept test", "Cancel test");
+        var prompt = WaitForPrompt(app, window);
+        if (prompt.Owner != window || window.IsEnabled || window.RelativeInput.Captured || window.RelativeInput.Polling)
+            throw new InvalidOperationException("The owner can still capture input while a prompt is visible.");
+        var primary = FindButton(prompt, "Accept test", isCancel: false);
+        var cancel = FindButton(prompt, "Cancel test", isCancel: true);
+        if (FocusManager.GetFocusedElement(prompt) != cancel || (prompt.IsActive && !cancel.IsKeyboardFocused))
+            throw new InvalidOperationException("The confirmation dialog did not initially focus Cancel.");
+        if (prompt.Cursor != Cursors.Arrow || !prompt.ForceCursor)
+            throw new InvalidOperationException("The dialog did not specify a visible arrow cursor.");
+
+        var scroll = Descendants<ScrollViewer>(prompt).Single();
+        if (Descendants<TextBlock>(scroll).Single().Text != message || scroll.ViewportHeight <= 0)
+            throw new InvalidOperationException("The confirmation message is missing or has no visible area.");
+        if (longMessage)
+        {
+            if (scroll.ScrollableHeight <= 0 || scroll.ComputedVerticalScrollBarVisibility != Visibility.Visible)
+                throw new InvalidOperationException("Long confirmation text cannot be scrolled.");
+            scroll.ScrollToBottom();
+            PumpUntil(app.Dispatcher, () => scroll.VerticalOffset >= scroll.ScrollableHeight - 1);
+        }
+        else if (prompt.MinHeight != 0 || prompt.ActualHeight > 240 || scroll.ScrollableHeight > 0)
+            throw new InvalidOperationException($"Short confirmation is not compact (height {prompt.ActualHeight}).");
+
+        var bottom = cancel.TranslatePoint(new Point(0, cancel.ActualHeight), prompt).Y;
+        var gap = prompt.ActualHeight - bottom;
+        if (gap is < 8 or > 40)
+            throw new InvalidOperationException($"Unexpected space below the confirmation buttons ({gap} DIPs).");
+        CheckPointer(prompt, primary);
+        CheckPointer(prompt, cancel);
+        var choice = longMessage ? cancel : primary;
+        Invoke(prompt, choice);
+        PumpUntil(app.Dispatcher, () => result.IsCompleted);
+        if (!window.IsEnabled)
+            throw new InvalidOperationException("The owner did not resume after the prompt closed.");
+        if (result.GetAwaiter().GetResult() != (choice == primary))
+            throw new InvalidOperationException("The confirmation returned the wrong choice.");
+    }
+
+    private static void CheckPointer(Window prompt, Button button)
+    {
+        var center = button.TranslatePoint(new Point(button.ActualWidth / 2, button.ActualHeight / 2), prompt);
+        var hit = prompt.InputHitTest(center) as DependencyObject;
+        while (hit is FrameworkContentElement content) hit = content.Parent;
+        if (!button.IsEnabled || !button.IsVisible || hit is not Visual visual
+            || (visual != button && !button.IsAncestorOf(visual)))
+            throw new InvalidOperationException($"The center of '{button.Content}' is not clickable.");
+
+        // Exercise WPF's routed cursor selection without moving the user's pointer.
+        var query = new QueryCursorEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.QueryCursorEvent };
+        button.RaiseEvent(query);
+        if (!query.Handled || query.Cursor != Cursors.Arrow)
+            throw new InvalidOperationException($"The cursor over '{button.Content}' is not an arrow.");
+    }
+
+    private static Window WaitForPrompt(Application app, MainWindow owner)
+    {
+        IEnumerable<Window> Prompts() => app.Windows.OfType<Window>().Where(item => item != owner && item.IsVisible && item.IsLoaded);
+        PumpUntil(app.Dispatcher, () => Prompts().Any());
+        app.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        return Prompts().Single();
+    }
+
+    private static IEnumerable<T> Descendants<T>(DependencyObject root)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+        {
+            if (child is T match) yield return match;
+            foreach (var nested in Descendants<T>(child)) yield return nested;
+        }
+    }
+
+    private static Button FindButton(Window prompt, string label, bool isCancel) =>
+        Descendants<Button>(prompt).Single(button => button.IsCancel == isCancel && Equals(button.Content, label));
+
+    private static void Invoke(Window prompt, Button button)
+    {
+        ((IInvokeProvider)new ButtonAutomationPeer(button)).Invoke();
+        PumpUntil(prompt.Dispatcher, () => !prompt.IsVisible);
     }
 
     private static void PumpUntil(Dispatcher dispatcher, Func<bool> complete)

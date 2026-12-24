@@ -2,7 +2,7 @@ using System;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
+using System.Windows.Input;
 using Wpf.Ui.Controls;
 
 using DesktopTwin.Localization;
@@ -28,19 +28,19 @@ internal static class Dialogs
         {
             Content = primaryText,
             Appearance = ControlAppearance.Primary,
-            MinWidth = 84
+            MinWidth = 88
         };
 
         var cancel = new Wpf.Ui.Controls.Button
         {
             Content = cancelText,
-            MinWidth = 84,
-            Margin = new Thickness(0, 0, 8, 0),
+            MinWidth = 88,
+            Margin = new Thickness(8, 0, 0, 0),
             IsCancel = true
         };
 
-        var window = CreateWindow(title, 520);
-        window.Content = BuildLayout(message, primary, cancel);
+        var window = CreateWindow(title, 472);
+        window.Content = BuildLayout(title, message, primary, cancel);
 
         primary.Click += (_, _) =>
         {
@@ -56,7 +56,7 @@ internal static class Dialogs
 
         window.Closed += (_, _) => completion.TrySetResult(false);
 
-        Show(window);
+        ShowPrompt(window, cancel);
         return completion.Task;
     }
 
@@ -72,8 +72,8 @@ internal static class Dialogs
             IsCancel = true
         };
 
-        var window = CreateWindow(title, 520);
-        window.Content = BuildLayout(message, close);
+        var window = CreateWindow(title, 472);
+        window.Content = BuildLayout(title, message, close);
 
         close.Click += (_, _) =>
         {
@@ -83,7 +83,7 @@ internal static class Dialogs
 
         window.Closed += (_, _) => completion.TrySetResult(true);
 
-        Show(window);
+        ShowPrompt(window, close);
         return completion.Task;
     }
 
@@ -104,6 +104,10 @@ internal static class Dialogs
         {
             Title = title,
             Width = width,
+            MinWidth = 0,
+            MinHeight = 0,
+            Cursor = Cursors.Arrow,
+            UseLayoutRounding = true,
             SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize,
             ShowInTaskbar = false,
@@ -140,15 +144,64 @@ internal static class Dialogs
         }
     }
 
-    private static StackPanel BuildLayout(string message, params Wpf.Ui.Controls.Button[] buttons)
+    // Keep the prompt above the native ActiveX surface without a nested dispatcher loop.
+    // Only suspend the owner we disabled, including when showing the window fails.
+    private static void ShowPrompt(Window window, FrameworkElement initialFocus)
     {
-        var panel = new StackPanel { Margin = new Thickness(24, 20, 24, 20) };
+        window.ForceCursor = true;
+        var owner = window.Owner is { IsEnabled: true } parent ? parent : null;
+        window.Loaded += (_, _) =>
+        {
+            initialFocus.Focus();
+            if (window.IsActive) Mouse.UpdateCursor();
+        };
+        if (owner is null)
+        {
+            Show(window);
+            return;
+        }
 
+        void RestoreOwner(object? sender, EventArgs args)
+        {
+            window.Closed -= RestoreOwner;
+            owner.SetCurrentValue(UIElement.IsEnabledProperty, true);
+        }
+
+        window.Closed += RestoreOwner;
+        owner.SetCurrentValue(UIElement.IsEnabledProperty, false);
+        try { Show(window); }
+        catch
+        {
+            RestoreOwner(null, EventArgs.Empty);
+            throw;
+        }
+    }
+
+    private static StackPanel BuildLayout(string title, string message, params Wpf.Ui.Controls.Button[] buttons)
+    {
+        var panel = new StackPanel { Margin = new Thickness(22, 18, 22, 18) };
         panel.Children.Add(new TextBlock
         {
-            Text = message,
+            Text = title,
             TextWrapping = TextWrapping.Wrap,
-            LineHeight = 20
+            FontSize = 18,
+            FontWeight = FontWeights.SemiBold
+        });
+
+        panel.Children.Add(new System.Windows.Controls.ScrollViewer
+        {
+            Margin = new Thickness(0, 10, 0, 0),
+            MaxHeight = Math.Min(280, SystemParameters.WorkArea.Height * 0.45),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Focusable = false,
+            Content = new TextBlock
+            {
+                Text = message,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 21,
+                Opacity = 0.9
+            }
         });
 
         var buttonRow = new StackPanel

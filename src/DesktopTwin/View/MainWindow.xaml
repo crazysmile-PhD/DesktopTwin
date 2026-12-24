@@ -169,16 +169,20 @@
                                              Header="{loc:Loc Menu.SelectTarget}"
                                              Icon="{ui:SymbolIcon FolderOpen24}" />
                                 <ui:MenuItem Command="{Binding LaunchTargetCommand}"
-                                             Header="{loc:Loc Menu.LaunchTarget}"
+                                             Header="{Binding LaunchTargetText}"
                                              Icon="{ui:SymbolIcon Play24}" />
-                                <ui:MenuItem Header="{Binding TargetProgramText, StringFormat={loc:Loc Menu.TargetProgram}}"
-                                             IsEnabled="False" />
+                                <ui:MenuItem IsEnabled="False">
+                                    <ui:MenuItem.Header>
+                                        <TextBlock MaxWidth="400" TextWrapping="Wrap"
+                                                   Text="{Binding TargetProgramText, StringFormat={loc:Loc Menu.TargetProgram}}" />
+                                    </ui:MenuItem.Header>
+                                </ui:MenuItem>
                                 <ui:MenuItem Command="{Binding ToggleAutoLaunchCommand}"
-                                             Header="{loc:Loc Menu.AutoLaunch}"
+                                             Header="{Binding AutoLaunchText}"
                                              IsCheckable="True"
                                              IsChecked="{Binding AutoLaunchOnConnect, Mode=OneWay}" />
                                 <ui:MenuItem Command="{Binding ToggleRunAsAdministratorCommand}"
-                                             Header="{loc:Loc Menu.RunAsAdmin}"
+                                             Header="{Binding AdministratorText}"
                                              IsCheckable="True"
                                              IsChecked="{Binding RunAsAdministrator, Mode=OneWay}"
                                              ToolTip="{loc:Loc Menu.RunAsAdmin.ToolTip}" />
