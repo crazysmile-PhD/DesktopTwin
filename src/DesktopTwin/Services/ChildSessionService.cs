@@ -374,6 +374,9 @@ public sealed class ChildSessionService : IDisposable
         return true;
     }
 
+    internal bool CanLaunchFromControl(LaunchSettings launch) =>
+        !launch.RunAsAdministrator && _platform.IsLeastPrivilegeEnforced();
+
     internal Task LaunchTargetAsync(LaunchSettings launch)
     {
         ThrowIfDisposed();
@@ -810,7 +813,7 @@ public sealed class ChildSessionService : IDisposable
             RefreshState();
             if (ConnectedState != 1 || ChildSessionId is null) return;
             var launch = _settings.Current.Launch;
-            if (string.IsNullOrWhiteSpace(launch.TargetPath)) return;
+            if (!launch.AutoLaunchOnConnect || string.IsNullOrWhiteSpace(launch.TargetPath)) return;
 
             var allowed = launch.RunAsAdministrator
                 ? ElevatedLaunchConsent.IsValid(launch.ElevatedAutoLaunchConsent, launch.TargetPath, launch.TargetArguments)

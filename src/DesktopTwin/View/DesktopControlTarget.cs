@@ -20,6 +20,8 @@ internal sealed class DesktopControlTarget(MainWindow window, SettingsService se
             return await window.Dispatcher.InvokeAsync(() => HandleControlRequestAsync(request, cancellationToken)).Task.Unwrap().ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         request.Validate();
+        if (!window.IsEnabled && request.Command != "state")
+            throw new InvalidOperationException("Close the local prompt before sending test commands.");
         var viewModel = window.DataContext as MainWindowViewModel ?? throw new InvalidOperationException("View model is unavailable.");
         switch (request.Command)
         {
@@ -29,7 +31,7 @@ internal sealed class DesktopControlTarget(MainWindow window, SettingsService se
                 return new { accepted = true };
             case "launch_target":
                 RequireControlInput();
-                _ = window.Dispatcher.BeginInvoke(new Action(() => viewModel.LaunchTargetCommand.Execute(null)));
+                _ = viewModel.LaunchFromControlAsync();
                 return new { accepted = true };
             case "focus":
                 window.Activate();
@@ -158,7 +160,7 @@ internal sealed class DesktopControlTarget(MainWindow window, SettingsService se
 
     private WindowNativeMethods.NativeRect RequireControlInput()
     {
-        if (!RdpHost.LoginComplete || RdpHost.ConnectedState != 1 || settings.Current.Session.WatchMode)
+        if (!window.IsEnabled || !RdpHost.LoginComplete || RdpHost.ConnectedState != 1 || settings.Current.Session.WatchMode)
             throw new InvalidOperationException("A logged-in RDP connection in control mode is required.");
         if (ChildSessionNativeMethods.GetForegroundWindow() != new WindowInteropHelper(window).Handle)
             throw new InvalidOperationException("Select the DesktopTwin window before sending test input.");

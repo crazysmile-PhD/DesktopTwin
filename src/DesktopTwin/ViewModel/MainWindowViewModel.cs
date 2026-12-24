@@ -25,7 +25,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private readonly ChildSessionService _childSessionService;
     private readonly SettingsService _settings;
-    private readonly Func<string, string, Task<bool>> _confirmElevated;
+    private LaunchSettings _menuLaunch;
     private readonly Dispatcher _uiDispatcher;
     private readonly DispatcherTimer _notificationTimer;
     private DiagnosticsWindow? _diagnosticsWindow;
@@ -98,14 +98,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(AudioButtonToolTip))]
     private bool _isAudioMuted;
 
-    [ObservableProperty]
-    private string _targetProgramText = Locale.Get("Menu.TargetProgram.None");
+    public string TargetProgramText => string.IsNullOrWhiteSpace(_menuLaunch.TargetPath)
+        ? Locale.Get("Menu.TargetProgram.None")
+        : _menuLaunch.TargetPath + (string.IsNullOrWhiteSpace(_menuLaunch.TargetArguments)
+            ? string.Empty : Locale.Format("Menu.TargetArguments", _menuLaunch.TargetArguments));
 
-    [ObservableProperty]
-    private bool _autoLaunchOnConnect = true;
-
-    [ObservableProperty]
-    private bool _runAsAdministrator;
+    public bool AutoLaunchOnConnect => _menuLaunch.AutoLaunchOnConnect;
+    public bool RunAsAdministrator => _menuLaunch.RunAsAdministrator;
+    public string LaunchTargetText => Locale.Get(RunAsAdministrator ? "Menu.LaunchElevated" : "Menu.LaunchTarget");
+    public string AutoLaunchText => Locale.Get(RunAsAdministrator ? "Menu.AutoLaunchElevated" : "Menu.AutoLaunch");
+    public string AdministratorText => Locale.Get(AutoLaunchOnConnect ? "Menu.RunAsAdminAuto" : "Menu.RunAsAdmin");
 
     [ObservableProperty]
     private bool _isNotificationOpen;
@@ -128,17 +130,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private bool _isAudioReconnectPending;
 
     public MainWindowViewModel(ChildSessionService childSessionService, SettingsService settings)
-        : this(childSessionService, settings, (message, title) => Dialogs.ConfirmAsync(message, title))
-    {
-    }
-
-    internal MainWindowViewModel(ChildSessionService childSessionService, SettingsService settings,
-        Func<string, string, Task<bool>> confirmElevated)
     {
         using var timing = new PerformanceTrace("界面服务组装（ViewModel）");
         _childSessionService = childSessionService;
         _settings = settings;
-        _confirmElevated = confirmElevated;
+        _menuLaunch = settings.Current.Launch;
         _uiDispatcher = Dispatcher.CurrentDispatcher;
 
         _isTopmost = childSessionService.TopmostEnabled;
@@ -149,9 +145,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _isAudioMuted = childSessionService.AudioMuted;
         _isRelativeMouseModeEnabled = childSessionService.RelativeMouseModeEnabled;
         _isWatchModeEnabled = childSessionService.WatchModeEnabled;
-        _autoLaunchOnConnect = settings.Current.Launch.AutoLaunchOnConnect;
-        _runAsAdministrator = settings.Current.Launch.RunAsAdministrator;
-        _targetProgramText = BuildTargetProgramText(settings.Current.Launch.TargetPath);
         _isSmallWindowMode = settings.Current.Window.SmallWindowMode;
 
         _notificationTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -273,121 +266,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _settings.Update(s => s with { Window = s.Window with { SmallWindowMode = value } });
     }
 
-    partial void OnAutoLaunchOnConnectChanged(bool value)
+    private void RefreshLaunchMenu()
     {
-        _settings.Update(s => s with { Launch = s.Launch with { AutoLaunchOnConnect = value } });
-
-        if (value && _settings.Current.Launch.RunAsAdministrator)
-        {
-            _ = EnsureElevatedAutoLaunchConsentAsync(revertAutoLaunch: true);
-        }
-    }
-
-    partial void OnRunAsAdministratorChanged(bool value)
-    {
-        _settings.Update(s => s with { Launch = s.Launch with { RunAsAdministrator = value } });
-
-        if (value && _settings.Current.Launch.AutoLaunchOnConnect)
-        {
-            _ = EnsureElevatedAutoLaunchConsentAsync(revertAutoLaunch: false);
-        }
-        else if (!value)
-        {
-            _settings.Update(s => s with { Launch = s.Launch with { ElevatedAutoLaunchConsent = null } });
-        }
-    }
-
-    internal async Task EnsureElevatedAutoLaunchConsentAsync(
-        bool revertAutoLaunch,
-        bool launchImmediately = false)
-    {
-        var launch = _settings.Current.Launch;
-        var generation = _childSessionService.StartGeneration;
-        if (string.IsNullOrWhiteSpace(launch.TargetPath))
-        {
-            ShowNotification(
-                Locale.Get("Startup.NeedTarget.Title"),
-                Locale.Get("Startup.NeedTarget.Message"),
-                InfoBarSeverity.Informational);
-            return;
-        }
-
-        if (ElevatedLaunchConsent.IsValid(
-                launch.ElevatedAutoLaunchConsent,
-                launch.TargetPath,
-                launch.TargetArguments))
-        {
-            return;
-        }
-
-        var confirmed = await _confirmElevated(
-            Locale.Format(
-                "Startup.ElevatedConfirm.Message",
-                launch.TargetPath,
-                string.IsNullOrWhiteSpace(launch.TargetArguments)
-                    ? string.Empty
-                    : Locale.Format("Startup.ElevatedConfirm.Arguments", launch.TargetArguments)),
-            Locale.Get("Startup.ElevatedConfirm.Title"));
-
-        if (_disposed) return;
-        var current = _settings.Current.Launch;
-        if (!SameLaunchTarget(launch, current) || !current.AutoLaunchOnConnect)
-        {
-            if (confirmed) NotifyTargetChanged();
-            return;
-        }
-
-        if (!confirmed)
-        {
-            if (revertAutoLaunch)
-            {
-                AutoLaunchOnConnect = false;
-            }
-            else
-            {
-                RunAsAdministrator = false;
-            }
-
-            return;
-        }
-
-        var consent = ElevatedLaunchConsent.Issue(
-            launch.TargetPath,
-            launch.TargetArguments);
-        if (consent is null)
-        {
-            ShowNotification(Locale.Get("Startup.AutoLaunchSkipped.Title"),
-                Locale.Get("Startup.ConsentSaveFailed"), InfoBarSeverity.Warning);
-            return;
-        }
-
-        var saved = false;
-        _settings.Update(s =>
-        {
-            if (!SameLaunchTarget(launch, s.Launch) || !s.Launch.AutoLaunchOnConnect) return s;
-            saved = true;
-            return s with { Launch = s.Launch with { ElevatedAutoLaunchConsent = consent } };
-        });
-        if (!saved) { NotifyTargetChanged(); return; }
-        AppLog.Info($"已授权「自动以管理员权限启动」：{launch.TargetPath}");
-
-        if (launchImmediately && generation == _childSessionService.StartGeneration)
-        {
-            try
-            {
-                await _childSessionService.LaunchTargetAsync(launch);
-            }
-            catch (Exception exception) when (exception is InvalidOperationException
-                                                  or System.ComponentModel.Win32Exception
-                                                  or ObjectDisposedException)
-            {
-                AppLog.Warn("授权后立刻启动目标程序失败。", exception);
-                ShowNotification(
-                    Locale.Get("Startup.LaunchFailed.Title"),
-                    Locale.Format("Startup.LaunchFailed.Message", exception.GetBaseException().Message),
-                    InfoBarSeverity.Warning);
-            }
-        }
+        _menuLaunch = _settings.Current.Launch;
+        OnPropertyChanged(nameof(TargetProgramText));
+        OnPropertyChanged(nameof(AutoLaunchOnConnect));
+        OnPropertyChanged(nameof(RunAsAdministrator));
+        OnPropertyChanged(nameof(LaunchTargetText));
+        OnPropertyChanged(nameof(AutoLaunchText));
+        OnPropertyChanged(nameof(AdministratorText));
     }
 
     [RelayCommand]
@@ -476,69 +363,91 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 string.Equals(item, path, StringComparison.OrdinalIgnoreCase)).Insert(0, path);
             if (recent.Count > LaunchSettings.MaxRecentTargets)
                 recent = recent.RemoveRange(LaunchSettings.MaxRecentTargets, recent.Count - LaunchSettings.MaxRecentTargets);
-            return s with { Launch = s.Launch with { TargetPath = path, RecentTargets = recent, ElevatedAutoLaunchConsent = null } };
+            var old = s.Launch;
+            var changed = !string.Equals(old.TargetPath, path, StringComparison.OrdinalIgnoreCase);
+            return s with { Launch = old with
+            {
+                TargetPath = path,
+                RecentTargets = recent,
+                AutoLaunchOnConnect = old.AutoLaunchOnConnect && !(changed && old.RunAsAdministrator),
+                ElevatedAutoLaunchConsent = changed ? null : old.ElevatedAutoLaunchConsent
+            }};
         });
-        TargetProgramText = BuildTargetProgramText(path);
-        ShowNotification(
-                Locale.Get("Notify.TargetSelected.Title"),
-                Locale.Format("Notify.TargetSelected.Message", Path.GetFileName(path)),
-            InfoBarSeverity.Success);
+        RefreshLaunchMenu();
+        ShowNotification(Locale.Get("Notify.TargetSelected.Title"),
+            Locale.Format(AutoLaunchOnConnect ? "Notify.TargetSelected.Message" : "Notify.TargetSelected.Manual",
+                Path.GetFileName(path)), InfoBarSeverity.Success);
+    }
 
-        var launch = _settings.Current.Launch;
-        if (launch.RunAsAdministrator && launch.AutoLaunchOnConnect)
+    // The menu shows the exact path, arguments and privilege of this immutable snapshot.
+    [RelayCommand]
+    private Task LaunchTargetAsync()
+    {
+        if (_disposed) return Task.CompletedTask;
+        var launch = _menuLaunch;
+        if (launch != _settings.Current.Launch)
         {
-            _ = EnsureElevatedAutoLaunchConsentAsync(revertAutoLaunch: false);
+            NotifyTargetChanged();
+            return Task.CompletedTask;
         }
+        return ExecuteAsync(() => _childSessionService.LaunchTargetAsync(launch));
+    }
+
+    internal Task LaunchFromControlAsync()
+    {
+        var launch = _menuLaunch;
+        // The same-user control client may be unelevated. Automatic consent is not a pipe authorization.
+        if (_disposed || launch != _settings.Current.Launch || !_childSessionService.CanLaunchFromControl(launch))
+            throw new InvalidOperationException("Control launch requires a current, non-elevated target and UAC.");
+        return ExecuteAsync(() => _childSessionService.LaunchTargetAsync(launch));
+    }
+
+    private void NotifyTargetChanged()
+    {
+        RefreshLaunchMenu();
+        ShowNotification(Locale.Get("Startup.TargetChanged.Title"), Locale.Get("Startup.TargetChanged.Message"), InfoBarSeverity.Warning);
     }
 
     [RelayCommand]
-    private async Task LaunchTargetAsync()
+    private void ToggleAutoLaunch() =>
+        ApplyLaunchChoice(_menuLaunch with { AutoLaunchOnConnect = !AutoLaunchOnConnect });
+
+    [RelayCommand]
+    private void ToggleRunAsAdministrator() =>
+        ApplyLaunchChoice(_menuLaunch with { RunAsAdministrator = !RunAsAdministrator });
+
+    private void ApplyLaunchChoice(LaunchSettings next)
     {
-        var launch = _settings.Current.Launch;
-        var generation = _childSessionService.StartGeneration;
-        if (launch.RunAsAdministrator && !string.IsNullOrWhiteSpace(launch.TargetPath))
+        if (_disposed) return;
+        var shown = _menuLaunch;
+        if (shown != _settings.Current.Launch) { NotifyTargetChanged(); return; }
+
+        // Only explicitly enabling both options in the local menu grants automatic launches.
+        string? consent = null;
+        if (next.RunAsAdministrator && next.AutoLaunchOnConnect)
         {
-            var confirmed = await _confirmElevated(
-            Locale.Format(
-                "Startup.ElevatedLaunch.Message",
-                launch.TargetPath,
-                string.IsNullOrWhiteSpace(launch.TargetArguments)
-                    ? string.Empty
-                    : Locale.Format("Startup.ElevatedConfirm.Arguments", launch.TargetArguments)),
-            Locale.Get("Startup.ElevatedLaunch.Title"));
-            if (!confirmed)
+            if (string.IsNullOrWhiteSpace(next.TargetPath))
             {
+                RefreshLaunchMenu();
+                ShowNotification(Locale.Get("Startup.NeedTarget.Title"), Locale.Get("Startup.NeedTarget.Message"),
+                    InfoBarSeverity.Informational);
                 return;
             }
-            if (_disposed) return;
-            if (!SameLaunchTarget(launch, _settings.Current.Launch)
-                || generation != _childSessionService.StartGeneration)
+
+            consent = ElevatedLaunchConsent.Issue(next.TargetPath, next.TargetArguments);
+            if (consent is null)
             {
-                NotifyTargetChanged();
+                RefreshLaunchMenu();
+                ShowNotification(Locale.Get("Startup.AutoLaunchSkipped.Title"),
+                    Locale.Get("Startup.ConsentSaveFailed"), InfoBarSeverity.Warning);
                 return;
             }
         }
 
-        await ExecuteAsync(() => _childSessionService.LaunchTargetAsync(launch));
-    }
-
-    private static bool SameLaunchTarget(LaunchSettings left, LaunchSettings right) =>
-        left.TargetPath == right.TargetPath && left.TargetArguments == right.TargetArguments
-        && left.RunAsAdministrator == right.RunAsAdministrator;
-
-    private void NotifyTargetChanged() => ShowNotification(
-        Locale.Get("Startup.TargetChanged.Title"), Locale.Get("Startup.TargetChanged.Message"), InfoBarSeverity.Warning);
-
-    [RelayCommand]
-    private void ToggleAutoLaunch()
-    {
-        AutoLaunchOnConnect = !AutoLaunchOnConnect;
-    }
-
-    [RelayCommand]
-    private void ToggleRunAsAdministrator()
-    {
-        RunAsAdministrator = !RunAsAdministrator;
+        var choice = next with { ElevatedAutoLaunchConsent = consent };
+        _settings.Update(s => s.Launch == shown ? s with { Launch = choice } : s);
+        if (_settings.Current.Launch != choice) { NotifyTargetChanged(); return; }
+        RefreshLaunchMenu();
     }
 
     public void Dispose()
@@ -958,25 +867,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             new Action(() =>
             {
                 if (_disposed) return;
-                var launch = _settings.Current.Launch;
-
-                if (launch.RunAsAdministrator
-                    && launch.AutoLaunchOnConnect
-                    && !string.IsNullOrWhiteSpace(launch.TargetPath)
-                    && !ElevatedLaunchConsent.IsValid(
-                        launch.ElevatedAutoLaunchConsent,
-                        launch.TargetPath,
-                        launch.TargetArguments))
-                {
-                    _ = EnsureElevatedAutoLaunchConsentAsync(
-                        revertAutoLaunch: false,
-                        launchImmediately: true);
-                    return;
-                }
-
                 ShowNotification(
-                Locale.Get("Startup.AutoLaunchSkipped.Title"),
-                Locale.Get("Startup.AutoLaunchSkipped.Message"),
+                    Locale.Get("Startup.AutoLaunchSkipped.Title"),
+                    Locale.Get("Startup.AutoLaunchSkipped.Message"),
                     InfoBarSeverity.Warning,
                     TimeSpan.FromSeconds(12));
             }));
@@ -1128,13 +1021,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 ? Locale.Get("Main.Session.None")
                 : Locale.Format("Main.Session.Number", childSessionId.Value);
         ConnectionStatusToolTip = _childSessionService.StatusText;
-    }
-
-    private static string BuildTargetProgramText(string? path)
-    {
-        return string.IsNullOrWhiteSpace(path)
-            ? Locale.Get("Menu.TargetProgram.None")
-            : Path.GetFileName(path);
     }
 
     private static void ShowError(Exception exception)

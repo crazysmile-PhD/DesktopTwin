@@ -125,46 +125,178 @@ public sealed class PresentationLifecycleTests
     public void ChangedTargetCannotUseAnEarlierAdministratorConfirmation(bool automatic, string change) => RunOnSta(() =>
     {
         using var rig = new SessionTestRig();
-        rig.Platform.SessionId = 17;
-        rig.Settings.Update(s => s with { Launch = s.Launch with
-        {
-            TargetPath = @"C:\first.exe", TargetArguments = "--first",
-            RunAsAdministrator = true, AutoLaunchOnConnect = true
-        }});
-        var answer = new TaskCompletionSource<bool>();
-        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings, (_, _) => answer.Task);
-        var operation = automatic
-            ? viewModel.EnsureElevatedAutoLaunchConsentAsync(false, launchImmediately: true)
-            : viewModel.LaunchTargetCommand.ExecuteAsync(null);
-        Assert.False(operation.IsCompleted);
+        using var viewModel = CreateAdministratorTarget(rig);
         rig.Settings.Update(s => s with { Launch = change switch
         {
             "target" => s.Launch with { TargetPath = @"C:\second.exe" },
             "arguments" => s.Launch with { TargetArguments = "--second" },
             "privilege" => s.Launch with { RunAsAdministrator = false },
-            _ => s.Launch with { AutoLaunchOnConnect = false }
+            "automatic" => s.Launch with { AutoLaunchOnConnect = true },
+            _ => throw new InvalidOperationException($"Unknown launch setting {change}.")
         }});
-        answer.SetResult(true);
-        operation.GetAwaiter().GetResult();
+        var changed = rig.Settings.Current.Launch;
+
+        if (automatic) viewModel.ToggleAutoLaunchCommand.Execute(null);
+        else AssertImmediate(viewModel.LaunchTargetCommand.ExecuteAsync(null));
+
         Assert.Empty(rig.Platform.Launches);
+        Assert.Equal(changed, rig.Settings.Current.Launch);
         Assert.Null(rig.Settings.Current.Launch.ElevatedAutoLaunchConsent);
         Assert.True(viewModel.IsNotificationOpen);
+        Assert.Equal(DesktopTwin.Localization.Locale.Get("Startup.TargetChanged.Title"), viewModel.NotificationTitle);
+    });
+
+    [Fact]
+    public void DisablingAutomaticLaunchDuringLoginPreventsPendingLaunch() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        rig.Settings.Update(s => s with { Launch = s.Launch with { TargetPath = TargetPath, AutoLaunchOnConnect = true } });
+        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings);
+        var start = rig.Service.StartAsync();
+        viewModel.ToggleAutoLaunchCommand.Execute(null);
+        rig.Platform.SessionId = 17;
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        dispatcher.Invoke(() => rig.View.Client.Login(), DispatcherPriority.Normal);
+        dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        start.GetAwaiter().GetResult();
+        Assert.Empty(rig.Platform.Launches);
     });
 
     [Fact]
     public void UnchangedAutomaticAdministratorConsentIsSaved() => RunOnSta(() =>
     {
         using var rig = new SessionTestRig();
+        using var viewModel = CreateAdministratorTarget(rig);
+        viewModel.ToggleAutoLaunchCommand.Execute(null);
+        var launch = rig.Settings.Current.Launch;
+        Assert.True(launch.AutoLaunchOnConnect);
+        Assert.True(ElevatedLaunchConsent.IsValid(launch.ElevatedAutoLaunchConsent, TargetPath, TargetArguments));
+        Assert.Empty(rig.Platform.Launches);
+    });
+
+    [Fact]
+    public void ManualAdministratorLaunchRunsTheDisplayedTargetWithoutGrantingAutomaticConsent() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = CreateAdministratorTarget(rig);
+        Assert.Contains(TargetPath, viewModel.TargetProgramText);
+        Assert.Contains(TargetArguments, viewModel.TargetProgramText);
+
+        AssertImmediate(viewModel.LaunchTargetCommand.ExecuteAsync(null));
+
+        Assert.Equal((17u, TargetPath, true, TargetArguments), Assert.Single(rig.Platform.Launches));
+        Assert.False(rig.Settings.Current.Launch.AutoLaunchOnConnect);
+        Assert.Null(rig.Settings.Current.Launch.ElevatedAutoLaunchConsent);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ControlCannotAuthorizeAnAdministratorLaunch(bool automatic) => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = CreateAdministratorTarget(rig, automatic);
+
+        Assert.Throws<InvalidOperationException>(() => AssertImmediate(viewModel.LaunchFromControlAsync()));
+
+        Assert.Empty(rig.Platform.Launches);
+        Assert.Null(rig.Settings.Current.Launch.ElevatedAutoLaunchConsent);
+        Assert.Equal(automatic, rig.Settings.Current.Launch.AutoLaunchOnConnect);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ControlCannotReuseConsentForADifferentTargetOrArguments(bool changePath) => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var original = CreateAdministratorTarget(rig);
+        original.ToggleAutoLaunchCommand.Execute(null);
+        var consent = rig.Settings.Current.Launch.ElevatedAutoLaunchConsent;
+        Assert.True(ElevatedLaunchConsent.IsValid(consent, TargetPath, TargetArguments));
+        rig.Settings.Update(s => s with { Launch = changePath
+            ? s.Launch with { TargetPath = @"C:\second.exe" }
+            : s.Launch with { TargetArguments = "--second" } });
+        Assert.Throws<InvalidOperationException>(() => AssertImmediate(original.LaunchFromControlAsync()));
+
+        // With a fresh menu, only the saved consent is stale.
+        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings);
+        Assert.Throws<InvalidOperationException>(() => AssertImmediate(viewModel.LaunchFromControlAsync()));
+        Assert.Empty(rig.Platform.Launches);
+        Assert.Equal(consent, rig.Settings.Current.Launch.ElevatedAutoLaunchConsent);
+    });
+
+    [Fact]
+    public void ControlCannotUseAutomaticConsentForAnAdministratorLaunch() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = CreateAdministratorTarget(rig);
+        viewModel.ToggleAutoLaunchCommand.Execute(null);
+        Assert.Empty(rig.Platform.Launches);
+
+        Assert.Throws<InvalidOperationException>(() => AssertImmediate(viewModel.LaunchFromControlAsync()));
+        Assert.Empty(rig.Platform.Launches);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ControlOnlyLaunchesWhenLeastPrivilegeIsEnforced(bool enforced) => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = CreateAdministratorTarget(rig);
+        viewModel.ToggleRunAsAdministratorCommand.Execute(null);
+        rig.Platform.LeastPrivilege = enforced;
+        if (enforced)
+        {
+            AssertImmediate(viewModel.LaunchFromControlAsync());
+            Assert.Equal((17u, TargetPath, false, TargetArguments), Assert.Single(rig.Platform.Launches));
+        }
+        else
+        {
+            Assert.Throws<InvalidOperationException>(() => AssertImmediate(viewModel.LaunchFromControlAsync()));
+            Assert.Empty(rig.Platform.Launches);
+        }
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DisablingAdministratorOrAutomaticLaunchRevokesConsent(bool disableAdministrator) => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = CreateAdministratorTarget(rig);
+        viewModel.ToggleAutoLaunchCommand.Execute(null);
+        Assert.NotNull(rig.Settings.Current.Launch.ElevatedAutoLaunchConsent);
+
+        if (disableAdministrator) viewModel.ToggleRunAsAdministratorCommand.Execute(null);
+        else viewModel.ToggleAutoLaunchCommand.Execute(null);
+
+        Assert.Equal(!disableAdministrator, rig.Settings.Current.Launch.RunAsAdministrator);
+        Assert.Equal(disableAdministrator, rig.Settings.Current.Launch.AutoLaunchOnConnect);
+        Assert.Null(rig.Settings.Current.Launch.ElevatedAutoLaunchConsent);
+        Assert.Empty(rig.Platform.Launches);
+    });
+
+    private const string TargetPath = @"C:\Test Program\first.exe";
+    private const string TargetArguments = "--profile \"Test user\"";
+
+    private static MainWindowViewModel CreateAdministratorTarget(SessionTestRig rig, bool automatic = false)
+    {
+        rig.Platform.SessionId = 17;
         rig.Settings.Update(s => s with { Launch = s.Launch with
         {
-            TargetPath = @"C:\first.exe", TargetArguments = "--first",
-            RunAsAdministrator = true, AutoLaunchOnConnect = true
+            TargetPath = TargetPath, TargetArguments = TargetArguments,
+            RunAsAdministrator = true, AutoLaunchOnConnect = automatic
         }});
-        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings, (_, _) => Task.FromResult(true));
-        viewModel.EnsureElevatedAutoLaunchConsentAsync(false).GetAwaiter().GetResult();
-        var launch = rig.Settings.Current.Launch;
-        Assert.True(ElevatedLaunchConsent.IsValid(launch.ElevatedAutoLaunchConsent, launch.TargetPath!, launch.TargetArguments));
-    });
+        return new MainWindowViewModel(rig.Service, rig.Settings);
+    }
+
+    private static void AssertImmediate(Task launch)
+    {
+        Assert.True(launch.IsCompleted, "The fake launcher completed synchronously. A confirmation may be blocking the command.");
+        launch.GetAwaiter().GetResult();
+    }
 
     [Fact]
     public void DisposedViewModelIsReleasedWhileTheSessionServiceLives() => RunOnSta(() =>

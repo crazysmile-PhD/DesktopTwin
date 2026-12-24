@@ -55,6 +55,7 @@ internal sealed class RelativeInputController : IDisposable
         window.Deactivated += OnActivityChanged;
         window.StateChanged += OnActivityChanged;
         window.IsVisibleChanged += OnVisibility;
+        window.IsEnabledChanged += OnVisibility;
     }
     private void OnLogin(object? sender, EventArgs e) { _failed = false; Failure = null; StopSession(); Synchronize(); }
     private void OnActivityChanged(object? sender, EventArgs e) => Synchronize();
@@ -103,7 +104,7 @@ internal sealed class RelativeInputController : IDisposable
         }
         if (session.Failure is { } failure) { Fail(new InvalidOperationException(failure)); return; }
         var handle = _windowInterop.Handle;
-        var foreground = _window.IsVisible && _window.WindowState != WindowState.Minimized
+        var foreground = _window.IsEnabled && _window.IsActive && _window.IsVisible && _window.WindowState != WindowState.Minimized
             && ChildSessionNativeMethods.GetForegroundWindow() == handle && !_settings.Current.Session.WatchMode;
         if (!foreground || !session.Ready)
         {
@@ -205,6 +206,7 @@ internal sealed class RelativeInputController : IDisposable
         _window.Deactivated -= OnActivityChanged;
         _window.StateChanged -= OnActivityChanged;
         _window.IsVisibleChanged -= OnVisibility;
+        _window.IsEnabledChanged -= OnVisibility;
         StopSession();
         _capture.Dispose();
     }
