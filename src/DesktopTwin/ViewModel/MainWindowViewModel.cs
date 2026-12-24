@@ -196,34 +196,25 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public bool IsSessionInteractionEnabled => !IsSessionClosing;
 
     public bool IsDefaultResolutionSelected =>
-        IsFixedResolution && _settings.Current.Session.DesktopWidth == 1920
-        && _settings.Current.Session.DesktopHeight == 1080;
+        _settings.Current.Session is { DesktopWidth: 1920, DesktopHeight: 1080 };
 
     public bool IsQuadHdResolutionSelected =>
-        IsFixedResolution && _settings.Current.Session.DesktopWidth == 2560
-        && _settings.Current.Session.DesktopHeight == 1440;
+        _settings.Current.Session is { DesktopWidth: 2560, DesktopHeight: 1440 };
 
     public bool IsHdPlusResolutionSelected =>
-        IsFixedResolution && _settings.Current.Session.DesktopWidth == 1600
-        && _settings.Current.Session.DesktopHeight == 900;
+        _settings.Current.Session is { DesktopWidth: 1600, DesktopHeight: 900 };
 
     public bool IsHdResolutionSelected =>
-        IsFixedResolution && _settings.Current.Session.DesktopWidth == 1280
-        && _settings.Current.Session.DesktopHeight == 720;
+        _settings.Current.Session is { DesktopWidth: 1280, DesktopHeight: 720 };
 
     public bool IsCustomResolutionSelected =>
-        IsFixedResolution && !IsDefaultResolutionSelected
+        !IsDefaultResolutionSelected
         && !IsQuadHdResolutionSelected
         && !IsHdPlusResolutionSelected
         && !IsHdResolutionSelected;
 
-    public string CurrentResolutionText => IsAutomaticResolution
-        ? Locale.Get("Menu.Resolution.Automatic")
-        : $"{_settings.Current.Session.DesktopWidth} × {_settings.Current.Session.DesktopHeight}";
-
-    public bool IsAutomaticResolution => _settings.Current.Session.AutomaticDesktopSize;
-
-    public bool IsFixedResolution => !IsAutomaticResolution;
+    public string CurrentResolutionText =>
+        $"{_settings.Current.Session.DesktopWidth} × {_settings.Current.Session.DesktopHeight}";
 
     public double DesktopAspectRatio
     {
@@ -601,7 +592,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        Execute(() => _childSessionService.SetDesktopSize(width, height));
+        ApplyResolution(width, height);
     }
 
     [RelayCommand]
@@ -610,31 +601,34 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         var session = _settings.Current.Session;
         if (await ResolutionDialog.ShowAsync(session.DesktopWidth, session.DesktopHeight) is not { } size)
         {
+            OnPropertyChanged(nameof(IsCustomResolutionSelected));
             return;
         }
 
-        Execute(() => _childSessionService.SetDesktopSize(size.Width, size.Height));
+        ApplyResolution(size.Width, size.Height);
     }
+
+    private void ApplyResolution(int width, int height) => Execute(() =>
+    {
+        // A checkable menu item toggles before its command runs.
+        if (!_childSessionService.SetDesktopSize(width, height)) RefreshResolutionSelection();
+    });
 
     private void OnDesktopSizeChanged(object? sender, EventArgs e)
     {
-        OnPropertyChanged(nameof(IsAutomaticResolution));
-        OnPropertyChanged(nameof(IsFixedResolution));
+        RefreshResolutionSelection();
+        OnPropertyChanged(nameof(CurrentResolutionText));
+        OnPropertyChanged(nameof(DesktopAspectRatio));
+    }
+
+    private void RefreshResolutionSelection()
+    {
         OnPropertyChanged(nameof(IsDefaultResolutionSelected));
         OnPropertyChanged(nameof(IsQuadHdResolutionSelected));
         OnPropertyChanged(nameof(IsHdPlusResolutionSelected));
         OnPropertyChanged(nameof(IsHdResolutionSelected));
         OnPropertyChanged(nameof(IsCustomResolutionSelected));
-        OnPropertyChanged(nameof(CurrentResolutionText));
-        OnPropertyChanged(nameof(DesktopAspectRatio));
     }
-
-    [RelayCommand]
-    private void UseAutomaticResolution() => Execute(_childSessionService.UseAutomaticDesktopSize);
-
-    internal void NotifyAutomaticResolutionUnavailable() => ShowNotification(
-        Locale.Get("Notify.AutomaticResolution.Title"), Locale.Get("Notify.AutomaticResolution.Message"),
-        InfoBarSeverity.Warning, TimeSpan.FromSeconds(12));
 
     [RelayCommand]
     private void UseAdaptive()

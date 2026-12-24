@@ -20,7 +20,6 @@ internal sealed class WpfDesktopSessionView : IDesktopSessionView
     }
 
     public bool IsVisible => _window.IsVisible;
-    public Size? AvailableDesktopSize => _window.IsLoaded ? _window.GetWindowDisplaySettings().DesktopSize : null;
     public Size? ReportedDesktopSize => _window.RdpHost.ReportedDesktopSize;
     public IRdpSessionClient RdpHost { get; }
     public event EventHandler? VisibilityChanged;

@@ -20,18 +20,26 @@ public sealed class PresentationLifecycleTests
         var changes = new List<string?>();
         viewModel.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
 
+        Assert.True(viewModel.IsDefaultResolutionSelected);
+        Assert.Equal("1920 × 1080", viewModel.CurrentResolutionText);
         viewModel.SelectResolutionCommand.Execute("1280x720x4");
         Assert.Empty(changes);
         viewModel.SelectResolutionCommand.Execute("1280 X 720");
         Assert.True(viewModel.IsHdResolutionSelected);
+        Assert.False(viewModel.IsDefaultResolutionSelected);
+        Assert.Equal("1280 × 720", viewModel.CurrentResolutionText);
         AssertSingleUpdate();
 
-        viewModel.UseAutomaticResolutionCommand.Execute(null);
-        Assert.True(viewModel.IsAutomaticResolution);
+        viewModel.SelectResolutionCommand.Execute("1440x960");
+        Assert.True(viewModel.IsCustomResolutionSelected);
+        Assert.False(viewModel.IsHdResolutionSelected);
+        Assert.Equal("1440 × 960", viewModel.CurrentResolutionText);
         AssertSingleUpdate();
 
         rig.View.Resize(new System.Drawing.Size(1600, 1200));
         Assert.Equal(4d / 3, viewModel.DesktopAspectRatio);
+        Assert.Equal("1440 × 960", viewModel.CurrentResolutionText);
+        Assert.True(viewModel.IsCustomResolutionSelected);
         AssertSingleUpdate();
 
         void AssertSingleUpdate()
@@ -41,6 +49,44 @@ public sealed class PresentationLifecycleTests
             Assert.Single(changes, name => name == nameof(viewModel.DesktopAspectRatio));
             changes.Clear();
         }
+    });
+
+    [Fact]
+    public void SelectingTheActivePresetRestoresItsCheckMarkWithoutChangingDesktopSize() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings);
+        viewModel.SelectResolutionCommand.Execute("2560x1440");
+        var changes = new List<string?>();
+        viewModel.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
+        var sizeChanges = 0;
+        rig.Service.DesktopSizeChanged += (_, _) => sizeChanges++;
+
+        viewModel.SelectResolutionCommand.Execute("2560x1440");
+
+        Assert.True(viewModel.IsQuadHdResolutionSelected);
+        Assert.Single(changes, name => name == nameof(viewModel.IsQuadHdResolutionSelected));
+        Assert.DoesNotContain(nameof(viewModel.CurrentResolutionText), changes);
+        Assert.Equal(0, sizeChanges);
+    });
+
+    [Fact]
+    public void ScalingCanChangeIndependentlyOfTheSelectedResolution() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings);
+        viewModel.SelectResolutionCommand.Execute("1600x900");
+        var initialScaling = viewModel.IsAdaptive;
+
+        viewModel.UseAdaptiveCommand.Execute(null);
+        Assert.Equal(!initialScaling, rig.View.Client.SmartSizing);
+        Assert.True(viewModel.IsHdPlusResolutionSelected);
+        Assert.Equal("1600 × 900", viewModel.CurrentResolutionText);
+
+        viewModel.UseAdaptiveCommand.Execute(null);
+        Assert.Equal(initialScaling, rig.View.Client.SmartSizing);
+        Assert.Equal(new System.Drawing.Size(1600, 900), rig.Service.DesktopSize);
+        Assert.Empty(rig.View.Client.Connections);
     });
 
     [Fact]

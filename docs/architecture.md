@@ -33,27 +33,25 @@ App 提供视窗工厂并保留具体 MainWindow 引用。会话服务只使用 
 
 `WindowsFormsHost` 安排 `RdpControlContainer`，由容器的 Dock 布局保持 ActiveX 的原点与填充尺寸，容器负责释放其子控件。直接承载 ActiveX 时，控件自行改变原生尺寸后，WPF 相同的布局约束可能不会再覆盖该尺寸；对应实现见 [.NET WPF 的 ArrangeOverride](https://github.com/dotnet/wpf/blob/main/src/Microsoft.DotNet.Wpf/src/WindowsFormsIntegration/System/Windows/Integration/WindowsFormsHost.cs)。新回归测试覆盖纵向/横向比例往返和控件自行偏移；登录或尺寸回调中，只有远端回报尺寸未知或与 ActiveX 客户区不同时才排队刷新原生缩放。用户切换缩放方式仍触发刷新，已排队的显式切换不会被尺寸确认取消。
 
-自动模式按整个视口计算目标，不能从已留黑边的子控件反推下一次请求。布局未就绪时从内容区扣除实际边距。DPI 改变后也合并更新请求。由于 WindowsFormsHost 可能沿用相同逻辑尺寸下的旧约束，视口在 DPI 改变后的首次布局中同步一次 WinForms 容器像素尺寸。依据 [MS-RDPEDISP 2.2.2.2.1](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c)，自动宽度向下对齐到偶数，高度保留完整像素，仍遵守现有分辨率上下限。手动分辨率不经过该换算。
+连接请求只读取设置中的桌面宽高。普通窗口、小窗和全屏共用同一组值，视图端口不再提供可用区域作为会话尺寸。用户选择不同的有效尺寸时沿用设置重连流程。旧版 `AutomaticDesktopSize` 仅在载入设置时用于恢复缩放偏好，保存后移除。
 
 [WindowsFormsHost 的尺寸换算](https://github.com/dotnet/wpf/blob/main/src/Microsoft.DotNet.Wpf/src/WindowsFormsIntegration/System/Windows/Integration/Convert.cs#L244-L291) 会截去像素小数。确认的桌面完整放得下，且剩余宽度不足两个像素或剩余高度不足一个像素时，直接用确认的宽高换算布局尺寸。用 `Math.BitIncrement` 补偿浮点运算把整数像素算到前一个可表示值的情况。其余情况仍按比例居中。
 
-默认的 `AutomaticDesktopSize` 根据内容区物理像素和本机 DPI 计算 `RdpDisplaySettings`，初次连接即使用该尺寸。联机变化通过 300 毫秒合并的 `UpdateSessionDisplaySettings` 请求处理，不触发设置重连。日志区分请求接受和 `OnRemoteDesktopSizeChange` 确认；界面始终按回报的实际尺寸显示，拒绝或两秒内未确认时提示一次。不会因为尺寸更新失败自动断开或注销。接口依据为微软的 [UpdateSessionDisplaySettings](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/mt703457(v=vs.85)) 和 [缩放属性](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property)。
+ActiveX 连接时读取控件的 [DeviceDpi](https://learn.microsoft.com/en-us/dotnet/api/system.windows.forms.control.devicedpi)，换算为 100% 到 500% 的 [DesktopScaleFactor](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property)。登录和 `OnRemoteDesktopSizeChange` 回报的实际尺寸用于本地布局，不回写用户选择。换屏后逻辑尺寸可能不变，视口会在 DPI 改变后的首次布局中同步一次 WinForms 容器的物理像素尺寸。
 
-`RdpDisplayRequestController` 只缓存原生调用接受的请求。相同请求在两秒确认窗口内合并；确认缺失后允许后续窗口事件重试，已经确认且实际尺寸未变时继续去重。COM 失败会清除缓存，连接开始和登录完成时重置。只有需要提交新请求时才通过 COM 检查连接。回报尺寸吻合后取消确认计时，如果两秒内尺寸又变回旧值，则重新等待确认，期间避免重复提交。
-
-`DispatcherDebounce` 用单调时钟记录最后一次事件。计时器启用时，连续事件只更新时间戳。回调若早于最后一次事件的截止时间，就等完剩余时间再执行。桌面尺寸、确认提示、窗口位置保存和全屏工具栏分别保留自己的计时器和延迟。
+窗口变化只触发本地布局，已移除动态桌面请求及确认计时器。`DispatcherDebounce` 仍用于保存窗口位置和收起全屏工具栏。连续事件只更新最后一次事件的时间戳，回调若早于截止时间则等完剩余时间。
 
 固定分辨率继续使用 `SmartSizing` 控制等比重采样或 1:1 显示。`WindowPlacement` 在物理像素坐标中处理工作区边界，允许其他显示器合法的负坐标。启动先恢复已有位置，再约束整个窗口；`WM_MOVING` 在拖动矩形生效前保留完整标题栏，显示器/DPI 改变与隐藏恢复也会检查位置。
 
 全屏只管理窗口边框、显示器边界与工具栏。进入前保存物理像素坐标及尺寸约束，进入后通过原生窗口定位使用显示器完整边界；还原时共用 `WindowPlacement` 的工作区约束。窗口位置、显示器和 DPI 事件合并后重新定位，不把显示器原点直接除以当前 DPI。普通与小窗的位置保存、延迟调整在全屏的不可调整大小状态下暂停，防止全屏坐标污染持久设置。
 
-窗口与全屏均由 `DesktopViewport` 安排画面；全屏不再维护第二套缩放、居中与分辨率警告分支。自适应桌面尺寸继续走既有合并请求，固定尺寸遵守当前 SmartSizing；全屏期间的新选择在还原后继续生效。Topmost 只使用现有用户设置绑定，不随全屏、登录或激活事件自动改写。
+窗口与全屏均由 `DesktopViewport` 安排画面。全屏期间选择的缩放与分辨率在还原后继续生效。Topmost 只使用现有用户设置绑定。
 
 工具栏只在可见、未最小化且处于活动状态时打开；固定时停止游标检查。未固定的前台全屏保留 180ms 的原生游标热区检查，因为画面由独立 HWND 承载；工具栏悬停通过鼠标事件暂停六秒收起计时器。隐藏、失焦、最小化与关闭停止相关计时器，关闭时解除回调。未连接的原生窗口探针验证正常与小窗的全屏往返、现有显示器边界、隐藏、最小化、最大化入口及偏好保留；多显示器混合 DPI 和真实 RDP 渲染仍须在对应环境实测。
 
-设计参考 [Cockburn、Karlson、Bederson 的综述](https://www.csse.canterbury.ac.nz/andrew.cockburn/papers/fc.pdf) 对全局视图与细节导航的取舍，以及 [Windows 多显示器定位说明](https://learn.microsoft.com/en-us/windows/win32/gdi/positioning-objects-on-multiple-display-monitors)。适应窗口默认和合并等待是本项目的实现选择。
+设计参考 [Cockburn、Karlson、Bederson 的综述](https://www.csse.canterbury.ac.nz/andrew.cockburn/papers/fc.pdf) 对全局视图与细节导航的取舍，以及 [Windows 多显示器定位说明](https://learn.microsoft.com/en-us/windows/win32/gdi/positioning-objects-on-multiple-display-monitors)。
 
-布局测试覆盖半屏、宽屏、自定义比例、负坐标恢复、缩入工作区、DPI 换算、拖动约束、隐藏恢复和未连接 ActiveX 的实际 HWND 边界；已连接 Child Session 的动态分辨率协商、渲染与游戏鼠标仍需单独验证。
+布局测试覆盖半屏、宽屏、自定义比例、负坐标恢复、缩入工作区、DPI 换算、拖动约束、隐藏恢复、右下角命中测试和未连接 ActiveX 的实际 HWND 边界。已连接 Child Session 的渲染、设置重连与游戏鼠标仍需单独验证。
 
 ## 连接
 

@@ -91,22 +91,11 @@ public sealed class ChildSessionService : IDisposable
 
     public bool WatchModeEnabled => _settings.Current.Session.WatchMode;
 
-    public DrawingSize DesktopSize => ResolveDesktopSize(_settings.Current.Session);
+    public DrawingSize DesktopSize => GetDesktopSize(_settings.Current.Session);
 
-    private DrawingSize ResolveDesktopSize(SessionSettings session) => session.AutomaticDesktopSize
-        && _desktopHost.Current?.AvailableDesktopSize is { } available
-        ? available
-        : new(session.DesktopWidth, session.DesktopHeight);
+    private static DrawingSize GetDesktopSize(SessionSettings session) => new(session.DesktopWidth, session.DesktopHeight);
 
     public DrawingSize RenderedDesktopSize => _desktopHost.Current?.ReportedDesktopSize ?? DesktopSize;
-
-    public void UseAutomaticDesktopSize()
-    {
-        ThrowIfDisposed();
-        _settings.Update(s => s with { Session = s.Session with { AutomaticDesktopSize = true, SmartSizing = true } });
-        DesktopSizeChanged?.Invoke(this, EventArgs.Empty);
-        RefreshState(Locale.Get("Svc.Status.AutomaticResolution"));
-    }
 
     private void OnRdpDesktopSizeChanged(object? sender, EventArgs e) =>
         DesktopSizeChanged?.Invoke(this, EventArgs.Empty);
@@ -347,7 +336,7 @@ public sealed class ChildSessionService : IDisposable
             : Locale.Get("Svc.Status.WatchModeOff"));
     }
 
-    public void SetDesktopSize(int width, int height)
+    public bool SetDesktopSize(int width, int height)
     {
         ThrowIfDisposed();
         if (!SessionSettings.IsValidDesktopSize(width, height))
@@ -362,9 +351,11 @@ public sealed class ChildSessionService : IDisposable
                     SessionSettings.MaxDesktopHeight));
         }
 
+        if (DesktopSize == new DrawingSize(width, height)) return false;
+
         _settings.Update(s => s with
         {
-            Session = s.Session with { AutomaticDesktopSize = false, DesktopWidth = width, DesktopHeight = height }
+            Session = s.Session with { DesktopWidth = width, DesktopHeight = height }
         });
 
         DesktopSizeChanged?.Invoke(this, EventArgs.Empty);
@@ -373,13 +364,14 @@ public sealed class ChildSessionService : IDisposable
         if (window.RdpHost.ConnectedState == 0 && ChildSessionId is null)
         {
             RefreshState(Locale.Format("Svc.Status.ResolutionSetNext", width, height));
-            return;
+            return true;
         }
 
         ReconnectForRdpSettingChange(
             window,
             RdpSettingChange.Resolution,
             Locale.Format("Svc.Status.ResolutionApplied", width, height));
+        return true;
     }
 
     internal Task LaunchTargetAsync(LaunchSettings launch)
@@ -597,7 +589,7 @@ public sealed class ChildSessionService : IDisposable
         var session = _settings.Current.Session;
         var state = new SessionViewState(StatusText, ChildSessionId, ConnectedState, IsDesktopVisible,
             session.Topmost, session.SmartSizing, SendSystemShortcutsToRemote,
-            session.AudioMuted, session.WatchMode, session.RelativeMouseMode, ResolveDesktopSize(session));
+            session.AudioMuted, session.WatchMode, session.RelativeMouseMode, GetDesktopSize(session));
         if (_publishedState != state)
         {
             _publishedState = state;
