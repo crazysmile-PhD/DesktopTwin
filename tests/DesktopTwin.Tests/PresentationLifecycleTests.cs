@@ -13,6 +13,37 @@ namespace DesktopTwin.Tests;
 public sealed class PresentationLifecycleTests
 {
     [Fact]
+    public void EachResolutionChangePublishesOneSetOfNotifications() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var viewModel = new MainWindowViewModel(rig.Service, rig.Settings);
+        var changes = new List<string?>();
+        viewModel.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
+
+        viewModel.SelectResolutionCommand.Execute("1280x720x4");
+        Assert.Empty(changes);
+        viewModel.SelectResolutionCommand.Execute("1280 X 720");
+        Assert.True(viewModel.IsHdResolutionSelected);
+        AssertSingleUpdate();
+
+        viewModel.UseAutomaticResolutionCommand.Execute(null);
+        Assert.True(viewModel.IsAutomaticResolution);
+        AssertSingleUpdate();
+
+        rig.View.Resize(new System.Drawing.Size(1600, 1200));
+        Assert.Equal(4d / 3, viewModel.DesktopAspectRatio);
+        AssertSingleUpdate();
+
+        void AssertSingleUpdate()
+        {
+            Assert.Single(changes, name => name == nameof(viewModel.CurrentResolutionText));
+            Assert.Single(changes, name => name == nameof(viewModel.IsHdResolutionSelected));
+            Assert.Single(changes, name => name == nameof(viewModel.DesktopAspectRatio));
+            changes.Clear();
+        }
+    });
+
+    [Fact]
     public void SaveFailureAppearsAndClearsAfterSettingsCanBeWritten() => RunOnSta(() =>
     {
         using var rig = new SessionTestRig();

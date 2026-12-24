@@ -7,6 +7,32 @@ namespace DesktopTwin.Tests;
 public sealed class LocalizationTests
 {
     [Fact]
+    public void 内置键忽略大小写且保留导出顺序()
+    {
+        Locale.Load(string.Empty);
+        foreach (var entry in Strings.All)
+            Assert.Equal(entry.Value, Locale.Get(entry.Key.ToUpperInvariant()));
+
+        var keys = Locale.BuildTemplate().Split('\n')
+            .Where(line => line.Length > 0 && line[0] != '#' && line.Contains('='))
+            .Select(line => line[..line.IndexOf('=')]);
+        Assert.Equal(Strings.All.Select(entry => entry.Key), keys);
+    }
+
+    [Fact]
+    public void 混合行尾与重复键保持原有覆盖及回退规则()
+    {
+        var count = Locale.Load("  # x=y\r\n \t; x=y\n  =invalid\n\t a \t=one\r\nA=  two=2  \r\n"
+            + "main.title=custom\nMain.Title=\r\nB=\\t\\r\\q\\\r\nC=  ");
+        Assert.Equal(5, count);
+        Assert.Equal(3, Locale.LoadedCount);
+        Assert.Equal("  two=2  ", Locale.Get("a"));
+        Assert.Equal("桌面分身", Locale.Get("MAIN.TITLE"));
+        Assert.Equal("\t\r\\q\\", Locale.Get("B"));
+        Assert.Equal("  ", Locale.Get("C"));
+    }
+
+    [Fact]
     public void 基本格式能解析且忽略注释与空行()
     {
         var count = Locale.Load(

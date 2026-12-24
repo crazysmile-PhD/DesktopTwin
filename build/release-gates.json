@@ -449,6 +449,21 @@
       "DesktopTwin.Tests.PresentationLifecycleTests.DisconnectedFullscreenDoesNotForceTopmost"
     ]
   },
+  "WORK002": {
+    "description": "Relative movement skips display queries, cached input windows are revalidated, packet limits remain enforced, window placement avoids transient collections, and resolution changes notify once.",
+    "tests": [
+      "DesktopTwin.Tests.RelativeInputTests.RelativePacketsSkipDisplayQueriesAndResetAbsoluteTracking",
+      "DesktopTwin.Tests.RdpCaptureGestureTests.CachedInputLookupAllocatesNothingAndRejectsReparentedWindows",
+      "DesktopTwin.Tests.InputHotPathTests.PacketLimitsRejectOutOfRangeAndNegativeFlags",
+      "DesktopTwin.Tests.InputHotPathTests.OnlyOrdinaryAndExtendedScanCodesAreAccepted",
+      "DesktopTwin.Tests.WindowPlacementTests.RepeatedDragAndCorrectionUseNoTemporaryCollections",
+      "DesktopTwin.Tests.DesktopViewportTests.TitleBarRespectsCollapseOrderMarginsAndChangingChildren",
+      "DesktopTwin.Tests.PresentationLifecycleTests.EachResolutionChangePublishesOneSetOfNotifications",
+      "DesktopTwin.Tests.EnvironmentCheckTests.ShallowTaskScanSkipsOnlyMicrosoftContentsAndStillChecksTaskNames",
+      "DesktopTwin.Tests.SessionLaunchIntegrationTests.ReusingInstalledProgramStillVerifiesEveryByte(name: \"DesktopTwin.LaunchWorker.exe\")",
+      "DesktopTwin.Tests.SessionLaunchIntegrationTests.ReusingInstalledProgramStillVerifiesEveryByte(name: \"DesktopTwin.InputReceiver.exe\")"
+    ]
+  },
   "BGI001": {
     "description": "Diagnostics follow the pinned BetterGI scope; Hello and system file integrity are reference-only, removed issues cannot modify the system, and incomplete scans remain visible.",
     "tests": [

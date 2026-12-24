@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -27,10 +26,11 @@ public sealed class ResponsiveTitleBarBehavior : Behavior<Panel>
             new PropertyMetadata(8d));
 
     private readonly Dictionary<FrameworkElement, double> _elementWidths = new();
+    private readonly List<(int Order, FrameworkElement Element, double Width)> _collapsible = [];
     private Window? _window;
     private TitleBar? _titleBar;
-    private double? _rightReservedWidth;
-    private double? _headerRight;
+    private double _rightReservedWidth;
+    private double _headerRight;
     private bool _updatePending;
 
     public double MinimumGap
@@ -95,7 +95,7 @@ public sealed class ResponsiveTitleBarBehavior : Behavior<Panel>
             return;
         }
 
-        CacheElementWidths();
+        CollectElements();
         _window.SizeChanged += OnWindowSizeChanged;
         _window.Closed += OnWindowClosed;
         ScheduleUpdate();
@@ -111,9 +111,10 @@ public sealed class ResponsiveTitleBarBehavior : Behavior<Panel>
 
         _window = null;
         _titleBar = null;
-        _rightReservedWidth = null;
-        _headerRight = null;
+        _rightReservedWidth = 0;
+        _headerRight = 0;
         _elementWidths.Clear();
+        _collapsible.Clear();
         _updatePending = false;
     }
 
@@ -140,123 +141,64 @@ public sealed class ResponsiveTitleBarBehavior : Behavior<Panel>
             new Action(() =>
             {
                 _updatePending = false;
-                UpdateChildVisibility();
+                if (_titleBar is { IsVisible: true } titleBar)
+                    ApplyAvailableWidth(CalculateAvailableWidth(titleBar));
             }));
     }
 
-    private void CacheElementWidths()
+    private double CollectElements()
     {
-        foreach (var element in AssociatedObject.Children.OfType<FrameworkElement>())
+        _collapsible.Clear();
+        var children = AssociatedObject.Children;
+        double totalWidth = 0;
+        for (var i = 0; i < children.Count; i++)
         {
-            var width = double.IsNaN(element.Width)
-                ? element.DesiredSize.Width
-                : element.Width;
-            _elementWidths[element] = Math.Max(0, width + element.Margin.Left + element.Margin.Right);
+            if (children[i] is not FrameworkElement element) continue;
+            if (!_elementWidths.TryGetValue(element, out var width))
+            {
+                var margin = element.Margin;
+                width = double.IsNaN(element.Width) ? element.DesiredSize.Width : element.Width;
+                width = Math.Max(0, width + margin.Left + margin.Right);
+                _elementWidths.Add(element, width);
+            }
+            totalWidth += width;
+
+            var order = GetCollapseOrder(element);
+            if (order <= 0) continue;
+            var index = _collapsible.Count;
+            while (index > 0 && _collapsible[index - 1].Order > order) index--;
+            _collapsible.Insert(index, (order, element, width));
         }
+        return totalWidth;
     }
 
-    private void UpdateChildVisibility()
+    internal void ApplyAvailableWidth(double availableWidth)
     {
-        if (_titleBar is null || !_titleBar.IsVisible)
+        var requiredWidth = CollectElements();
+        if (_collapsible.Count == 0) return;
+
+        foreach (var (_, element, width) in _collapsible)
         {
-            return;
-        }
-
-        var collapsibleElements = AssociatedObject.Children
-            .OfType<FrameworkElement>()
-            .Where(element => GetCollapseOrder(element) > 0)
-            .OrderBy(GetCollapseOrder)
-            .ToArray();
-        if (collapsibleElements.Length == 0)
-        {
-            return;
-        }
-
-        CacheMissingElementWidths();
-        var availableWidth = CalculateAvailableWidth();
-        var requiredWidth = AssociatedObject.Children
-            .OfType<FrameworkElement>()
-            .Sum(GetCachedWidth);
-        var collapsedElements = new HashSet<FrameworkElement>();
-
-        foreach (var element in collapsibleElements)
-        {
-            if (requiredWidth <= availableWidth)
-            {
-                break;
-            }
-
-            collapsedElements.Add(element);
-            requiredWidth -= GetCachedWidth(element);
-        }
-
-        foreach (var element in collapsibleElements)
-        {
-            element.SetCurrentValue(
-                UIElement.VisibilityProperty,
-                collapsedElements.Contains(element) ? Visibility.Collapsed : Visibility.Visible);
+            var collapse = requiredWidth > availableWidth;
+            if (collapse) requiredWidth -= width;
+            var visibility = collapse ? Visibility.Collapsed : Visibility.Visible;
+            if (element.Visibility != visibility) element.SetCurrentValue(UIElement.VisibilityProperty, visibility);
         }
 
         var stillOverflows = requiredWidth > availableWidth;
-        AssociatedObject.ClipToBounds = stillOverflows;
-        AssociatedObject.SetCurrentValue(
-            FrameworkElement.MaxWidthProperty,
-            stillOverflows ? availableWidth : double.PositiveInfinity);
+        var maxWidth = stillOverflows ? availableWidth : double.PositiveInfinity;
+        if (AssociatedObject.ClipToBounds != stillOverflows) AssociatedObject.ClipToBounds = stillOverflows;
+        if (AssociatedObject.MaxWidth != maxWidth) AssociatedObject.SetCurrentValue(FrameworkElement.MaxWidthProperty, maxWidth);
     }
 
-    private void CacheMissingElementWidths()
+    private double CalculateAvailableWidth(TitleBar titleBar)
     {
-        foreach (var element in AssociatedObject.Children.OfType<FrameworkElement>())
-        {
-            if (_elementWidths.ContainsKey(element))
-            {
-                continue;
-            }
+        var panelRight = AssociatedObject.TranslatePoint(new Point(AssociatedObject.ActualWidth, 0), titleBar).X;
+        _rightReservedWidth = Math.Max(_rightReservedWidth, titleBar.ActualWidth - panelRight);
+        if (titleBar.Header is FrameworkElement header)
+            _headerRight = Math.Max(_headerRight, header.TranslatePoint(new Point(header.ActualWidth, 0), titleBar).X);
 
-            var width = double.IsNaN(element.Width)
-                ? element.DesiredSize.Width
-                : element.Width;
-            _elementWidths[element] = Math.Max(0, width + element.Margin.Left + element.Margin.Right);
-        }
-    }
-
-    private double CalculateAvailableWidth()
-    {
-        if (_titleBar is null)
-        {
-            return 0;
-        }
-
-        var panelRight = AssociatedObject
-            .TranslatePoint(new Point(AssociatedObject.ActualWidth, 0), _titleBar)
-            .X;
-        var rightReservedWidth = _titleBar.ActualWidth - panelRight;
-
-        if (rightReservedWidth > (_rightReservedWidth ?? 0))
-        {
-            _rightReservedWidth = rightReservedWidth;
-        }
-
-        var headerRight = _titleBar.Header is FrameworkElement header
-            ? header.TranslatePoint(new Point(header.ActualWidth, 0), _titleBar).X
-            : 0;
-
-        if (headerRight > (_headerRight ?? 0))
-        {
-            _headerRight = headerRight;
-        }
-
-        return Math.Max(
-            0,
-            _titleBar.ActualWidth -
-            Math.Max(0, _rightReservedWidth ?? rightReservedWidth) -
-            Math.Max(0, _headerRight ?? headerRight) -
-            Math.Max(0, MinimumGap));
-    }
-
-    private double GetCachedWidth(FrameworkElement element)
-    {
-        return _elementWidths.GetValueOrDefault(element);
+        return Math.Max(0, titleBar.ActualWidth - _rightReservedWidth - _headerRight - Math.Max(0, MinimumGap));
     }
 
     private static T? FindVisualAncestor<T>(DependencyObject child) where T : DependencyObject

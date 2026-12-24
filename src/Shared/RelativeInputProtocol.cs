@@ -7,24 +7,46 @@ namespace DesktopTwin.Input
 
     internal struct InputPacket
     {
+        private const int MaxMovement = 1000000;
+        private const int ExtendedKeyFlag = 0x100;
         internal readonly InputOperation Operation;
         internal readonly int X, Y;
-        internal InputPacket(InputOperation operation, int x = 0, int y = 0)
-        { Operation = operation; X = x; Y = y; Validate(); }
-        private void Validate()
+
+        internal static bool IsValidMovement(int x, int y)
         {
-            if (Operation < InputOperation.Heartbeat || Operation > InputOperation.Close)
-                throw new InvalidDataException("Unknown input operation.");
-            if (Operation == InputOperation.Move && (Math.Abs((long)X) > 1000000 || Math.Abs((long)Y) > 1000000))
-                throw new InvalidDataException("Movement exceeds protocol bounds.");
-            if (Operation == InputOperation.Button && (X < 1 || X > 5 || Y < 0 || Y > 1))
-                throw new InvalidDataException("Invalid button transition.");
-            if (Operation == InputOperation.Key && (X < 1 || X > 0x17F || (X & 0xFF) > 0x7F || (X & 0x7F) == 0 || Y < 0 || Y > 1))
-                throw new InvalidDataException("Invalid scan-code transition.");
-            if (Operation == InputOperation.Heartbeat && (X < 0 || X > 1))
-                throw new InvalidDataException("Invalid input lease.");
-            if (Operation == InputOperation.Wheel && (X < 0 || X > 1 || Math.Abs((long)Y) > 120000))
-                throw new InvalidDataException("Invalid wheel event.");
+            return x >= -MaxMovement && x <= MaxMovement && y >= -MaxMovement && y <= MaxMovement;
+        }
+
+        internal InputPacket(InputOperation operation, int x = 0, int y = 0)
+        {
+            Operation = operation;
+            X = x;
+            Y = y;
+            switch (operation)
+            {
+                case InputOperation.Move:
+                    if (!IsValidMovement(x, y)) throw new InvalidDataException("Movement exceeds protocol bounds.");
+                    break;
+                case InputOperation.Heartbeat:
+                    if ((uint)x > 1) throw new InvalidDataException("Invalid input lease.");
+                    break;
+                case InputOperation.Button:
+                    if (x < 1 || x > 5 || (uint)y > 1) throw new InvalidDataException("Invalid button transition.");
+                    break;
+                case InputOperation.Key:
+                    var scan = x & ~ExtendedKeyFlag;
+                    if (scan < 1 || scan > 0x7F || (uint)y > 1) throw new InvalidDataException("Invalid scan-code transition.");
+                    break;
+                case InputOperation.Wheel:
+                    if ((uint)x > 1 || y < -120000 || y > 120000) throw new InvalidDataException("Invalid wheel event.");
+                    break;
+                case InputOperation.ReleasePointer:
+                case InputOperation.Reset:
+                case InputOperation.Close:
+                    break;
+                default:
+                    throw new InvalidDataException("Unknown input operation.");
+            }
         }
     }
 

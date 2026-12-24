@@ -19,6 +19,8 @@ internal static class RawMouseNative
     }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Packet { internal Header Header; internal Mouse Mouse; }
+    private static readonly uint PacketSize = (uint)Marshal.SizeOf<Packet>();
+    private static readonly uint HeaderSize = (uint)Marshal.SizeOf<Header>();
 
     internal static Device? RegisteredMouse()
     {
@@ -40,8 +42,8 @@ internal static class RawMouseNative
     }
     internal static bool Read(nint handle, out Packet packet)
     {
-        var size = (uint)Marshal.SizeOf<Packet>();
-        var result = GetRawInputData(handle, 0x10000003, out packet, ref size, (uint)Marshal.SizeOf<Header>());
+        var size = PacketSize;
+        var result = GetRawInputData(handle, 0x10000003, out packet, ref size, HeaderSize);
         return result != uint.MaxValue && result >= size && packet.Header.Type == 0;
     }
     [DllImport("user32.dll", SetLastError = true)]

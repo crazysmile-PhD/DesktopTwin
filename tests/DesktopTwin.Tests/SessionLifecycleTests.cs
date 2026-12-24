@@ -7,6 +7,38 @@ namespace DesktopTwin.Tests;
 
 public sealed class SessionLifecycleTests
 {
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task AutomaticLaunchRetainsPrivilegeAndConsentChecks(bool elevated, bool allowed)
+    {
+        using var rig = new SessionTestRig();
+        const string path = @"C:\test.exe";
+        const string arguments = "--test";
+        var consent = elevated ? ElevatedLaunchConsent.Issue(path, allowed ? arguments : "--other") : null;
+        rig.Settings.Update(s => s with { Launch = s.Launch with
+        {
+            TargetPath = path, TargetArguments = arguments, RunAsAdministrator = elevated,
+            ElevatedAutoLaunchConsent = consent, AutoLaunchOnConnect = true
+        }});
+        rig.Platform.LeastPrivilege = elevated ? !allowed : allowed;
+        var launched = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Service.AutoLaunchSkipped += (_, _) => launched.TrySetResult(false);
+        rig.Service.StateChanged += (_, _) =>
+        {
+            if (rig.Platform.Launches.Count != 0) launched.TrySetResult(true);
+        };
+        var start = rig.Service.StartAsync();
+        rig.Platform.SessionId = 17;
+        rig.View.Client.Login();
+        await start;
+        Assert.Equal(allowed, await launched.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        if (allowed) Assert.Equal((17u, path, elevated, arguments), Assert.Single(rig.Platform.Launches));
+        else Assert.Empty(rig.Platform.Launches);
+    }
+
     [Fact]
     public async Task ProgramLaunchUsesTheCapturedTargetAndArguments()
     {

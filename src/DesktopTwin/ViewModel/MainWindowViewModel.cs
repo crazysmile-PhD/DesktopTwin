@@ -566,11 +566,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _settings.SaveStatusChanged -= OnSettingsSaveStatusChanged;
     }
 
-    private void OnDesktopSizeChanged(object? sender, EventArgs e)
-    {
-        NotifyResolutionChanged();
-    }
-
     [RelayCommand]
     private void OpenDiagnostics() => ShowDiagnostics(showAll: false);
 
@@ -597,25 +592,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void SelectResolution(string? resolution)
     {
-        if (string.IsNullOrWhiteSpace(resolution))
+        var text = resolution.AsSpan();
+        var separator = text.IndexOfAny('x', 'X');
+        if (separator < 1
+            || !int.TryParse(text[..separator], NumberStyles.Integer, CultureInfo.InvariantCulture, out var width)
+            || !int.TryParse(text[(separator + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var height))
         {
             return;
         }
 
-        var parts = resolution.Split('x', 'X');
-        if (parts.Length != 2
-            || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var width)
-            || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var height))
-        {
-            return;
-        }
-
-        if (!Execute(() => _childSessionService.SetDesktopSize(width, height)))
-        {
-            return;
-        }
-
-        NotifyResolutionChanged();
+        Execute(() => _childSessionService.SetDesktopSize(width, height));
     }
 
     [RelayCommand]
@@ -627,15 +613,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (!Execute(() => _childSessionService.SetDesktopSize(size.Width, size.Height)))
-        {
-            return;
-        }
-
-        NotifyResolutionChanged();
+        Execute(() => _childSessionService.SetDesktopSize(size.Width, size.Height));
     }
 
-    private void NotifyResolutionChanged()
+    private void OnDesktopSizeChanged(object? sender, EventArgs e)
     {
         OnPropertyChanged(nameof(IsAutomaticResolution));
         OnPropertyChanged(nameof(IsFixedResolution));
@@ -649,10 +630,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private void UseAutomaticResolution()
-    {
-        if (Execute(_childSessionService.UseAutomaticDesktopSize)) NotifyResolutionChanged();
-    }
+    private void UseAutomaticResolution() => Execute(_childSessionService.UseAutomaticDesktopSize);
 
     internal void NotifyAutomaticResolutionUnavailable() => ShowNotification(
         Locale.Get("Notify.AutomaticResolution.Title"), Locale.Get("Notify.AutomaticResolution.Message"),
@@ -925,13 +903,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void OnChildSessionStateChanged(object? sender, EventArgs e)
     {
         if (_disposed) return;
-        if (Application.Current.Dispatcher.CheckAccess())
+        if (_uiDispatcher.CheckAccess())
         {
             UpdateConnectionStatus();
             return;
         }
 
-        _ = Application.Current.Dispatcher.BeginInvoke(() =>
+        _ = _uiDispatcher.BeginInvoke(() =>
         {
             if (!_disposed) UpdateConnectionStatus();
         });

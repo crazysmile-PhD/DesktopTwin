@@ -1,30 +1,46 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
-using System.Linq;
+using System.Windows.Forms;
 
 namespace DesktopTwin.View.Behaviors;
 
 internal static class WindowPlacement
 {
     internal static Rectangle ConstrainToScreens(Rectangle bounds, bool fitWindow, double dpiScale = 1) =>
-        Constrain(bounds, System.Windows.Forms.Screen.AllScreens.Select(screen => screen.WorkingArea).ToArray(),
-            fitWindow, dpiScale);
+        Constrain(bounds, Screen.AllScreens, static screen => screen.WorkingArea, fitWindow, dpiScale);
 
-    internal static Rectangle Constrain(Rectangle bounds, IReadOnlyList<Rectangle> workAreas,
-        bool fitWindow, double dpiScale = 1)
+    internal static Rectangle Constrain(Rectangle bounds, ReadOnlySpan<Rectangle> workAreas,
+        bool fitWindow, double dpiScale = 1) =>
+        Constrain(bounds, workAreas, static area => area, fitWindow, dpiScale);
+
+    private static Rectangle Constrain<T>(Rectangle bounds, ReadOnlySpan<T> screens,
+        Func<T, Rectangle> getArea, bool fitWindow, double dpiScale)
     {
-        if (workAreas.Count == 0) return bounds;
+        if (screens.IsEmpty) return bounds;
         var captionHeight = Math.Max(1, (int)Math.Ceiling(32 * dpiScale));
         var captionWidth = Math.Min(bounds.Width, Math.Max(1, (int)Math.Ceiling(120 * dpiScale)));
         var caption = new Rectangle(bounds.X, bounds.Y, bounds.Width, captionHeight);
-        if (!fitWindow && workAreas.Any(area =>
-            Rectangle.Intersect(caption, area) is var visible
-            && visible.Height >= captionHeight && visible.Width >= captionWidth)) return bounds;
+        var target = Rectangle.Empty;
+        long maxOverlap = -1;
+        foreach (var screen in screens)
+        {
+            var area = getArea(screen);
+            if (!fitWindow)
+            {
+                var visible = Rectangle.Intersect(caption, area);
+                if (visible.Height >= captionHeight && visible.Width >= captionWidth) return bounds;
+            }
 
-        var target = workAreas.OrderByDescending(area =>
-                (long)Rectangle.Intersect(bounds, area).Width * Rectangle.Intersect(bounds, area).Height)
-            .ThenBy(area => DistanceSquared(bounds.Location, area)).First();
+            var intersection = Rectangle.Intersect(bounds, area);
+            var overlap = (long)intersection.Width * intersection.Height;
+            if (overlap > maxOverlap || (overlap == maxOverlap
+                && DistanceSquared(bounds.Location, area) < DistanceSquared(bounds.Location, target)))
+            {
+                maxOverlap = overlap;
+                target = area;
+            }
+        }
+
         var width = fitWindow ? Math.Min(bounds.Width, target.Width) : bounds.Width;
         var height = fitWindow ? Math.Min(bounds.Height, target.Height) : bounds.Height;
         var minLeft = fitWindow ? target.Left : target.Left - width + captionWidth;

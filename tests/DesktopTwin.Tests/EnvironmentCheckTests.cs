@@ -24,6 +24,63 @@ public sealed class EnvironmentCheckTests
         Assert.True(ChildSessionEnvironmentCheck.ContainsKeyword(@"C:\Tools\RDPWrap\autoupdate.bat"));
     }
 
+    [Theory]
+    [InlineData("rdpwrap")]
+    [InlineData("rdp wrapper")]
+    [InlineData("rdp-wrapper")]
+    [InlineData("rdp_wrapper")]
+    [InlineData("rdpwrapper")]
+    [InlineData("superrdp")]
+    [InlineData("termwrap")]
+    [InlineData("umwrap")]
+    [InlineData("endpwrap")]
+    [InlineData("rdpwinst")]
+    [InlineData("rdpwupdater")]
+    [InlineData("rdp_cnc")]
+    [InlineData("rdp-cnc")]
+    [InlineData("rdpwrap.ini")]
+    public void PersistenceKeywordsMatchRegardlessOfCaseOrPosition(string keyword)
+    {
+        Assert.True(ChildSessionEnvironmentCheck.ContainsKeyword(keyword));
+        Assert.True(ChildSessionEnvironmentCheck.ContainsKeyword($"<Command>工具\\{keyword.ToUpperInvariant()}.exe</Command>"));
+        Assert.True(ChildSessionEnvironmentCheck.ContainsKeyword(new string('a', 4095) + keyword));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("RDP")]
+    [InlineData("RdpWra")]
+    [InlineData("RDP Wrap")]
+    [InlineData("RDP.CNC")]
+    [InlineData("C:\\Programs\\DesktopWrapper\\Update.exe")]
+    public void PartialPersistenceKeywordsDoNotTriggerWarnings(string text) =>
+        Assert.False(ChildSessionEnvironmentCheck.ContainsKeyword(text));
+
+    [Fact]
+    public void ShallowTaskScanSkipsOnlyMicrosoftContentsAndStillChecksTaskNames()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var microsoft = root.CreateSubdirectory(@"Microsoft\Windows");
+            var sibling = root.CreateSubdirectory("MicrosoftTools");
+            File.WriteAllText(Path.Combine(microsoft.FullName, "RDPWrap"), "");
+            File.WriteAllText(Path.Combine(microsoft.FullName, "Update"), "TermWrap", System.Text.Encoding.Unicode);
+            File.WriteAllText(Path.Combine(sibling.FullName, "Update"), "RDP-CNC");
+
+            var shallow = ChildSessionEnvironmentCheck.ScanScheduledTasks(root.FullName, false, out var incomplete);
+            Assert.False(incomplete);
+            Assert.Equal(new[] { @"\MicrosoftTools\Update", @"\Microsoft\Windows\RDPWrap" },
+                shallow.Select(hit => hit.Target).Order(StringComparer.Ordinal));
+
+            var deep = ChildSessionEnvironmentCheck.ScanScheduledTasks(root.FullName, true, out incomplete);
+            Assert.False(incomplete);
+            Assert.Equal(new[] { @"\MicrosoftTools\Update", @"\Microsoft\Windows\RDPWrap", @"\Microsoft\Windows\Update" },
+                deep.Select(hit => hit.Target).Order(StringComparer.Ordinal));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task SuspectedPersistenceRequiresManualReview()
     {

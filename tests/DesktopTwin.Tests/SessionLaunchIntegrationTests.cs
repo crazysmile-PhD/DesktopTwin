@@ -12,6 +12,24 @@ public sealed class SessionLaunchIntegrationTests : IClassFixture<SessionLaunchF
     private readonly SessionLaunchFixture _fixture;
     public SessionLaunchIntegrationTests(SessionLaunchFixture fixture) => _fixture = fixture;
 
+    [Theory]
+    [InlineData("DesktopTwin.InputReceiver.exe")]
+    [InlineData("DesktopTwin.LaunchWorker.exe")]
+    public void ReusingInstalledProgramStillVerifiesEveryByte(string name)
+    {
+        var directory = Path.Combine(_fixture.Directory, "verify");
+        var path = SessionLaunchChannel.EnsureEmbeddedProgram(name, directory);
+        Assert.Equal(path, SessionLaunchChannel.EnsureEmbeddedProgram(name, directory));
+        using (var installed = File.Open(path, FileMode.Open, FileAccess.ReadWrite))
+        {
+            installed.Position = installed.Length - 1;
+            var last = installed.ReadByte();
+            installed.Position--;
+            installed.WriteByte((byte)(last ^ 1));
+        }
+        Assert.Throws<IOException>(() => SessionLaunchChannel.EnsureEmbeddedProgram(name, directory));
+    }
+
     [Fact]
     public async Task UpgradeRemovesOnlyTheRetiredAgentAndItsStartupEntry()
     {

@@ -44,6 +44,46 @@ public sealed class DesktopViewportTests
     });
 
     [Fact]
+    public void TitleBarRespectsCollapseOrderMarginsAndChangingChildren() => RunOnSta(() =>
+    {
+        var panel = new StackPanel();
+        var behavior = new ResponsiveTitleBarBehavior();
+        Interaction.GetBehaviors(panel).Add(behavior);
+        var last = new Border { Width = 50 };
+        var first = new Border { Width = 20, Margin = new Thickness(5) };
+        var second = new Border { Width = 30 };
+        ResponsiveTitleBarBehavior.SetCollapseOrder(last, 2);
+        ResponsiveTitleBarBehavior.SetCollapseOrder(first, 1);
+        ResponsiveTitleBarBehavior.SetCollapseOrder(second, 1);
+        panel.Children.Add(last);
+        panel.Children.Add(first);
+        panel.Children.Add(second);
+        panel.Children.Add(new Border { Width = 40 });
+
+        behavior.ApplyAvailableWidth(140);
+        Assert.Equal(Visibility.Collapsed, first.Visibility);
+        Assert.Equal(Visibility.Visible, second.Visibility);
+        Assert.Equal(Visibility.Visible, last.Visibility);
+        behavior.ApplyAvailableWidth(90);
+        Assert.Equal(Visibility.Collapsed, second.Visibility);
+        Assert.Equal(Visibility.Visible, last.Visibility);
+        behavior.ApplyAvailableWidth(35);
+        Assert.Equal(Visibility.Collapsed, last.Visibility);
+        Assert.True(panel.ClipToBounds);
+        Assert.Equal(35, panel.MaxWidth);
+
+        panel.Children.Remove(first);
+        panel.Children.Add(new Border { Width = 10 });
+        behavior.ApplyAvailableWidth(129);
+        Assert.False(panel.ClipToBounds);
+        Assert.Equal(double.PositiveInfinity, panel.MaxWidth);
+        Assert.Equal(Visibility.Collapsed, second.Visibility);
+        Assert.Equal(Visibility.Visible, last.Visibility);
+        behavior.ApplyAvailableWidth(130);
+        Assert.Equal(Visibility.Visible, second.Visibility);
+    });
+
+    [Fact]
     public void ResizeAndResolutionChangesPreserveWindowPlacement() => RunOnSta(() =>
     {
         var child = new Border();

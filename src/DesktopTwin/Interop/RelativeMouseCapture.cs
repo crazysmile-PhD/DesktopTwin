@@ -8,7 +8,8 @@ namespace DesktopTwin.Interop;
 
 internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<int, int, bool> observe) : NativeWindow, IMessageFilter, IDisposable
 {
-    private readonly RawMouseDeltas _deltas = new();
+    private readonly RawMouseDeltas _deltas = new(static virtualDesktop =>
+        virtualDesktop ? SystemInformation.VirtualScreen.Size : Screen.PrimaryScreen?.Bounds.Size ?? Size.Empty);
     private RawMouseNative.Device? _previousRegistration;
     private WindowNativeMethods.NativeRect _clip;
     private bool _ownsClip;
@@ -37,7 +38,7 @@ internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<
     internal void Start(nint inputWindow, WindowNativeMethods.NativeRect bounds)
     {
         if (Handle != inputWindow) throw new InvalidOperationException("Observe the RDP surface before capturing it.");
-        if (Active) return;
+        if (Active) { Constrain(bounds); return; }
         _previousRegistration = RawMouseNative.RegisteredMouse();
         Active = true;
         try
@@ -48,7 +49,7 @@ internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<
         }
         catch { Stop(); throw; }
     }
-    internal void Constrain(WindowNativeMethods.NativeRect bounds)
+    private void Constrain(WindowNativeMethods.NativeRect bounds)
     {
         var x = bounds.Left + (bounds.Right - bounds.Left) / 2;
         var y = bounds.Top + (bounds.Bottom - bounds.Top) / 2;
@@ -89,6 +90,7 @@ internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<
     }
     public bool PreFilterMessage(ref Message message)
     {
+        if (message.Msg is not (>= 0x200 and <= 0x20E) && !CaptureReleaseGesture.IsKeyMessage(message.Msg)) return false;
         if (_surface == 0 || (message.HWnd != _surface && !RawMouseNative.IsChild(_surface, message.HWnd))) return false;
         var alt = RawMouseNative.GetAsyncKeyState(0x12) < 0;
         ObserveMessage(message, alt);
@@ -109,29 +111,29 @@ internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<
             }
         }
         if (message.Msg is 0x201 or 0x203) ObservedClicks++;
-        if (message.Msg is 0x100 or 0x101 or 0x104 or 0x105) ObservedKeys++;
-        if (message.Msg is 0x100 or 0x101 or 0x104 or 0x105 or 0x201 or 0x203)
-            observe(message.Msg, (int)message.WParam, alt);
+        else if (CaptureReleaseGesture.IsKeyMessage(message.Msg)) ObservedKeys++;
+        else return;
+        observe(message.Msg, (int)message.WParam, alt);
     }
     protected override void WndProc(ref Message message)
     {
         var alt = RawMouseNative.GetAsyncKeyState(0x12) < 0;
-        ObserveMessage(message, alt);
-        if (!Active) { base.WndProc(ref message); return; }
-        if (alt) ReleaseConfinement();
-        if (message.Msg == 0xFF && !alt)
+        if (message.Msg == 0xFF && Active && !alt)
         {
             if (RawMouseNative.Read(message.LParam, out var packet))
             {
-                var area = (packet.Mouse.Flags & 2) != 0 ? SystemInformation.VirtualScreen : Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
-                var delta = _deltas.Read(packet.Header.Device, packet.Mouse.Flags,
-                    packet.Mouse.X, packet.Mouse.Y, area.Width, area.Height);
+                var delta = _deltas.Read(packet.Header.Device, packet.Mouse.Flags, packet.Mouse.X, packet.Mouse.Y);
                 if (delta != (0, 0)) { RawMoves++; send(new InputPacket(InputOperation.Move, delta.X, delta.Y)); }
             }
             message.Result = RawMouseNative.DefWindowProc(message.HWnd, (uint)message.Msg, message.WParam, message.LParam);
             return;
         }
-        if (!alt && FilterMouse(message)) { message.Result = 0; return; }
+        ObserveMessage(message, alt);
+        if (Active)
+        {
+            if (alt) ReleaseConfinement();
+            else if (FilterMouse(message)) { message.Result = 0; return; }
+        }
         base.WndProc(ref message);
     }
     private bool FilterMouse(Message message)

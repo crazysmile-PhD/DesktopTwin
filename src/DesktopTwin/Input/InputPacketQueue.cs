@@ -1,11 +1,10 @@
-using System;
-
 namespace DesktopTwin.Input;
 
 internal sealed class InputPacketQueue
 {
     private readonly object _gate = new();
     private const int Capacity = 128;
+    private const int IndexMask = Capacity - 1;
     private readonly InputPacket[] _pending = new InputPacket[Capacity];
     private int _head;
     private int _count;
@@ -18,18 +17,19 @@ internal sealed class InputPacketQueue
         lock (_gate)
         {
             requiresWake = false;
-            var last = (_head + _count - 1 + Capacity) % Capacity;
+            var tail = (_head + _count) & IndexMask;
+            var last = (tail - 1) & IndexMask;
             if (packet.Operation == InputOperation.Move && _count != 0 && _pending[last].Operation == InputOperation.Move)
             {
-                var x = (long)_pending[last].X + packet.X;
-                var y = (long)_pending[last].Y + packet.Y;
-                if (Math.Abs(x) > 1000000 || Math.Abs(y) > 1000000) return false;
-                _pending[last] = new InputPacket(InputOperation.Move, (int)x, (int)y);
+                var x = _pending[last].X + packet.X;
+                var y = _pending[last].Y + packet.Y;
+                if (!InputPacket.IsValidMovement(x, y)) return false;
+                _pending[last] = new InputPacket(InputOperation.Move, x, y);
                 return true;
             }
             if (_count == Capacity) return false;
             requiresWake = _count == 0;
-            _pending[(_head + _count) % Capacity] = packet;
+            _pending[tail] = packet;
             _count++;
             return true;
         }
@@ -50,7 +50,7 @@ internal sealed class InputPacketQueue
     {
         if (_count == 0) { packet = default; return false; }
         packet = _pending[_head];
-        _head = (_head + 1) % Capacity;
+        _head = (_head + 1) & IndexMask;
         _count--;
         return true;
     }

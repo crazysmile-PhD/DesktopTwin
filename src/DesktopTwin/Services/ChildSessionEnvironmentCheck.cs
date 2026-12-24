@@ -45,36 +45,34 @@ public static partial class ChildSessionEnvironmentCheck
         Severity IssueSeverity,
         bool CanAutoFix);
 
-    public static IReadOnlyList<Issue> Collect() => Collect(out _, out _);
+    public static IReadOnlyList<Issue> Collect() => Collect(includeInactive: false);
 
-    private static List<Issue> Collect(
-        out IReadOnlyList<ToolPersistenceHit> persistence, out bool scanIncomplete)
+    public static IReadOnlyList<Issue> CollectAll() => Collect(includeInactive: true);
+
+    private static List<Issue> Collect(bool includeInactive)
     {
         var issues = new List<Issue>();
-
-        CollectSystemIssues(issues);
-        persistence = GetToolPersistenceHits(out scanIncomplete);
-        CollectToolPersistenceIssue(issues, persistence, scanIncomplete);
-        CollectTermsrvIssue(issues);
-
-        return issues;
-    }
-
-    private static void CollectSystemIssues(List<Issue> issues)
-    {
         CollectChildSessionApiIssue(issues);
-        CollectTermServiceIssue(issues);
-        CollectRdpHostIssue(issues);
-        CollectRdpWrapperIssue(issues);
 
-        CollectServiceDllTypeIssue(issues);
-        CollectServiceKeyIssue(issues);
-    }
+        var (serviceState, serviceStartType) = QueryTermService();
+        CollectTermServiceIssue(issues, serviceState, serviceStartType);
+        var policy = ReadInt(RegistryHive.LocalMachine, TerminalServerPolicyRegistryPath, "fDenyTSConnections");
+        var deny = policy ?? ReadInt(RegistryHive.LocalMachine, TerminalServerRegistryPath, "fDenyTSConnections");
+        CollectRdpHostIssue(issues, deny, byPolicy: policy is not null);
+        var serviceDll = ReadServiceDll();
+        CollectRdpWrapperIssue(issues, serviceDll);
+        var dllEntry = GetServiceDllEntry();
+        CollectServiceDllTypeIssue(issues, dllEntry);
+        var deviations = GetServiceKeyDeviations();
+        CollectServiceKeyIssue(issues, deviations);
 
-    public static IReadOnlyList<Issue> CollectAll()
-    {
+        var persistence = GetToolPersistenceHits(out var scanIncomplete);
+        CollectToolPersistenceIssue(issues, persistence, scanIncomplete);
+        var termsrv = GetTermsrvState();
+        CollectTermsrvIssue(issues, termsrv);
+        if (!includeInactive) return issues;
+
         var active = new Dictionary<string, Issue>(StringComparer.Ordinal);
-        var issues = Collect(out var persistence, out var scanIncomplete);
         foreach (var issue in issues)
         {
             active[issue.Id] = issue;
@@ -87,8 +85,8 @@ public static partial class ChildSessionEnvironmentCheck
             string titleKey,
             string summaryKey,
             string inactiveDetailKey,
-            object? summaryValue,
-            object? detailValue)
+            string summaryValue,
+            string? detailValue = null)
         {
             AddOrInactive(
                 all, active, id, titleKey, summaryKey, inactiveDetailKey,
@@ -100,17 +98,13 @@ public static partial class ChildSessionEnvironmentCheck
             "Check.OldSystem.Title",
             "Check.OldSystem.Summary",
             "Check.OldSystem.InactiveDetail",
-            Environment.OSVersion.VersionString,
             Environment.OSVersion.VersionString);
-
-        var (serviceState, serviceStartType) = QueryTermService();
 
         Add(
             "termservice-disabled",
             "Check.TermDisabled.Title",
             "Check.TermDisabled.Summary",
             "Check.TermDisabled.InactiveDetail",
-            serviceStartType,
             serviceStartType);
 
         Add(
@@ -118,7 +112,6 @@ public static partial class ChildSessionEnvironmentCheck
             "Check.TermStopped.Title",
             "Check.TermStopped.Summary",
             "Check.TermStopped.InactiveDetail",
-            serviceState,
             serviceState);
 
         Add(
@@ -126,35 +119,13 @@ public static partial class ChildSessionEnvironmentCheck
             "Check.RdpOff.Title",
             "Check.RdpOff.Summary",
             "Check.RdpOff.InactiveDetail",
-            ReadInt(
-                RegistryHive.LocalMachine,
-                TerminalServerPolicyRegistryPath,
-                "fDenyTSConnections")?.ToString(CultureInfo.InvariantCulture)
-            ?? ReadInt(
-                RegistryHive.LocalMachine,
-                TerminalServerRegistryPath,
-                "fDenyTSConnections")?.ToString(CultureInfo.InvariantCulture)
-            ?? Locale.Get("Check.NotSet"),
-            ReadInt(
-                RegistryHive.LocalMachine,
-                TerminalServerPolicyRegistryPath,
-                "fDenyTSConnections")?.ToString(CultureInfo.InvariantCulture)
-            ?? ReadInt(
-                RegistryHive.LocalMachine,
-                TerminalServerRegistryPath,
-                "fDenyTSConnections")?.ToString(CultureInfo.InvariantCulture)
-            ?? Locale.Get("Check.NotSet"));
+            deny?.ToString(CultureInfo.InvariantCulture) ?? Locale.Get("Check.NotSet"));
 
         Add(
             "hello-only",
             "Check.HelloOnly.Title",
             "Check.HelloOnly.Summary",
             "Check.HelloOnly.InactiveDetail",
-            ReadInt(
-                RegistryHive.LocalMachine,
-                PasswordLessRegistryPath,
-                "DevicePasswordLessBuildVersion")?.ToString(CultureInfo.InvariantCulture)
-            ?? Locale.Get("Check.NotSet"),
             ReadInt(
                 RegistryHive.LocalMachine,
                 PasswordLessRegistryPath,
@@ -166,10 +137,10 @@ public static partial class ChildSessionEnvironmentCheck
             "Check.Wrapper.Title",
             "Check.Wrapper.Summary",
             "Check.Wrapper.InactiveDetail",
-            Path.GetFileName(ReadServiceDll() ?? string.Empty),
-            ReadServiceDll() ?? Locale.Get("Check.ReadFailed"));
+            Path.GetFileName(serviceDll ?? string.Empty),
+            serviceDll ?? Locale.Get("Check.ReadFailed"));
 
-        AppendAdvancedSpecs(all, active, persistence, scanIncomplete);
+        AppendAdvancedSpecs(all, active, dllEntry, deviations.Count, persistence.Count, scanIncomplete, termsrv);
 
         return all;
     }
@@ -337,11 +308,9 @@ public static partial class ChildSessionEnvironmentCheck
         }
     }
 
-    private static void CollectTermServiceIssue(List<Issue> issues)
+    private static void CollectTermServiceIssue(List<Issue> issues, string state, string startType)
     {
-        var (state, startType) = QueryTermService();
-
-        if (startType is "Disabled" or "已禁用")
+        if (startType == "Disabled")
         {
             issues.Add(new Issue(
                 "termservice-disabled",
@@ -353,7 +322,7 @@ public static partial class ChildSessionEnvironmentCheck
             return;
         }
 
-        if (state is "Stopped" or "已停止")
+        if (state == "Stopped")
         {
             issues.Add(new Issue(
                 "termservice-stopped",
@@ -365,22 +334,12 @@ public static partial class ChildSessionEnvironmentCheck
         }
     }
 
-    private static void CollectRdpHostIssue(List<Issue> issues)
+    private static void CollectRdpHostIssue(List<Issue> issues, int? denyTsConnections, bool byPolicy)
     {
-        var policyValue = ReadInt(
-            RegistryHive.LocalMachine,
-            TerminalServerPolicyRegistryPath,
-            "fDenyTSConnections");
-        var localValue = policyValue is null
-            ? ReadInt(RegistryHive.LocalMachine, TerminalServerRegistryPath, "fDenyTSConnections")
-            : null;
-        var denyTsConnections = policyValue ?? localValue;
         if (denyTsConnections != 1)
         {
             return;
         }
-
-        var byPolicy = policyValue is not null;
 
         issues.Add(new Issue(
             "rdp-disabled",
@@ -393,9 +352,8 @@ public static partial class ChildSessionEnvironmentCheck
             CanAutoFix: !byPolicy));
     }
 
-    private static void CollectRdpWrapperIssue(List<Issue> issues)
+    private static void CollectRdpWrapperIssue(List<Issue> issues, string? serviceDll)
     {
-        var serviceDll = ReadServiceDll();
         if (!IsServiceDllHijacked(serviceDll))
         {
             return;

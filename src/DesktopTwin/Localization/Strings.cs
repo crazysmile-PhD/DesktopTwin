@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace DesktopTwin.Localization;
@@ -453,22 +454,11 @@ internal static class Strings
 
     ];
 
+    private static readonly Dictionary<string, string> ByKey = new(All, StringComparer.OrdinalIgnoreCase);
+
     public static int Count => All.Count;
 
-    public static bool TryGet(string key, out string text)
-    {
-        foreach (var entry in All)
-        {
-            if (string.Equals(entry.Key, key, System.StringComparison.OrdinalIgnoreCase))
-            {
-                text = entry.Value;
-                return true;
-            }
-        }
-
-        text = key;
-        return false;
-    }
+    public static string Get(string key) => ByKey.TryGetValue(key, out var text) ? text : key;
 
     private static KeyValuePair<string, string> Pair(string key, string text) => new(key, text);
 }

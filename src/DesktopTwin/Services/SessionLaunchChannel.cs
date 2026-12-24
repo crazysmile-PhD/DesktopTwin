@@ -102,20 +102,22 @@ internal sealed class SessionLaunchChannel : IDisposable
     {
         using var stream = typeof(SessionLaunchChannel).Assembly.GetManifestResourceStream(resourceName)
             ?? throw new InvalidOperationException("缺少内嵌启动代理。");
-        using var memory = new MemoryStream();
-        stream.CopyTo(memory);
-        var bytes = memory.ToArray();
-        var hash = Convert.ToHexString(SHA256.HashData(bytes));
+        var digest = SHA256.HashData(stream);
+        var hash = Convert.ToHexString(digest);
         var directory = Path.Combine(baseDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DesktopTwin", "LaunchWorker"), hash);
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, resourceName);
         if (File.Exists(path))
         {
-            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(File.ReadAllBytes(path)), SHA256.HashData(bytes)))
+            using var installed = File.OpenRead(path);
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(installed), digest))
                 throw new IOException("启动代理文件校验失败。");
             return path;
         }
+        stream.Position = 0;
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {

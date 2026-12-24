@@ -5,6 +5,49 @@ namespace DesktopTwin.Tests;
 
 public sealed class AppSettingsNormalizerTests
 {
+    [Theory]
+    [InlineData("""{"SettingsVersion":2,"Session":null}""")]
+    [InlineData("""{"SettingsVersion":2,"Window":null}""")]
+    [InlineData("""{"SettingsVersion":2,"Launch":null}""")]
+    [InlineData("""{"SettingsVersion":2,"Launch":{"RecentTargets":null}}""")]
+    [InlineData("""{"SettingsVersion":2,"Launch":{"RecentTargets":[" ",null]}}""")]
+    public void MissingCurrentSectionsAreStillRepaired(string json)
+    {
+        var settings = JsonSerializer.Deserialize<AppSettings>(json)!;
+        Assert.True(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+        Assert.NotNull(settings.Session);
+        Assert.NotNull(settings.Window);
+        Assert.Empty(settings.Launch.RecentTargets);
+        Assert.False(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+    }
+
+    [Fact]
+    public void ValidTargetsKeepTheirSnapshotAndExcessTargetsAreTrimmed()
+    {
+        var settings = new AppSettings
+        {
+            SettingsVersion = AppSettings.CurrentVersion,
+            Launch = new() { RecentTargets = ["a", "b", "c", "d", "e", "f", "g", "h", "i"] }
+        };
+        Assert.True(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+        Assert.Equal(new[] { "a", "b", "c", "d", "e", "f", "g", "h" }, settings.Launch.RecentTargets);
+        var normalized = settings;
+        Assert.False(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+        Assert.Same(normalized, settings);
+    }
+
+    [Fact]
+    public void RepeatedTargetsKeepFirstSpellingAndMakeRoomForLaterPaths()
+    {
+        var settings = new AppSettings
+        {
+            SettingsVersion = AppSettings.CurrentVersion,
+            Launch = new() { RecentTargets = ["ABC", "abc", " ", "D"] }
+        };
+        Assert.True(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+        Assert.Equal(new[] { "ABC", "D" }, settings.Launch.RecentTargets);
+    }
+
     [Fact]
     public void MigrationIsIdempotentAndPreservesLegacyAutomation()
     {

@@ -20,15 +20,7 @@ internal static class Locale
 
     public static int LoadedCount => Entries.Count;
 
-    public static string Get(string key)
-    {
-        if (Entries.TryGetValue(key, out var value) && !string.IsNullOrEmpty(value))
-        {
-            return value;
-        }
-
-        return Strings.TryGet(key, out var fallback) ? fallback : key;
-    }
+    public static string Get(string key) => Entries.TryGetValue(key, out var value) ? value : Strings.Get(key);
 
     public static string Format(string key, params object?[] args)
     {
@@ -102,35 +94,24 @@ internal static class Locale
         Entries.Clear();
         var count = 0;
 
-        foreach (var rawLine in content.Split('\n'))
+        var text = content.AsSpan();
+        foreach (var range in text.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
-            var trimmed = line.Trim();
-            if (trimmed.Length == 0 || trimmed[0] == '#' || trimmed[0] == ';')
-            {
-                continue;
-            }
+            var line = text[range].TrimEnd('\r').TrimStart();
+            if (line.IsEmpty || line[0] is '#' or ';') continue;
 
             var separator = line.IndexOf('=');
-            if (separator <= 0)
-            {
-                continue;
-            }
+            if (separator <= 0) continue;
 
-            var key = line.Substring(0, separator).Trim();
-            if (key.Length == 0)
-            {
-                continue;
-            }
-
-            var value = Unescape(line.Substring(separator + 1));
-            if (value.Length == 0)
+            var key = line[..separator].TrimEnd().ToString();
+            var value = line[(separator + 1)..];
+            if (value.IsEmpty)
             {
                 Entries.Remove(key);
                 continue;
             }
 
-            Entries[key] = value;
+            Entries[key] = Unescape(value);
             count++;
         }
 
@@ -173,8 +154,10 @@ internal static class Locale
             .Replace("\t", "\\t");
     }
 
-    public static string Unescape(string value)
+    private static string Unescape(ReadOnlySpan<char> value)
     {
+        if (!value.Contains('\\')) return value.ToString();
+
         var builder = new StringBuilder(value.Length);
         for (var index = 0; index < value.Length; index++)
         {

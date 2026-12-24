@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -15,23 +16,15 @@ public static partial class ChildSessionEnvironmentCheck
 {
     internal const string TermServiceKeyPath = @"SYSTEM\CurrentControlSet\Services\TermService";
 
-    private static readonly string[] ToolKeywords =
-    [
-        "rdpwrap",
-        "rdp wrapper",
-        "rdp-wrapper",
-        "rdp_wrapper",
-        "rdpwrapper",
-        "superrdp",
-        "termwrap",
-        "umwrap",
-        "endpwrap",
-        "rdpwinst",
-        "rdpwupdater",
-        "rdp_cnc",
-        "rdp-cnc",
-        "rdpwrap.ini"
-    ];
+    private static class ToolKeywords
+    {
+        internal static readonly SearchValues<string> Values = SearchValues.Create(
+        [
+            "rdpwrap", "rdp wrapper", "rdp-wrapper", "rdp_wrapper", "rdpwrapper",
+            "superrdp", "termwrap", "umwrap", "endpwrap", "rdpwinst", "rdpwupdater",
+            "rdp_cnc", "rdp-cnc", "rdpwrap.ini"
+        ], StringComparison.OrdinalIgnoreCase);
+    }
 
     internal readonly record struct ServiceDllEntry(bool Exists, RegistryValueKind Kind, string? Value);
 
@@ -181,16 +174,7 @@ public static partial class ChildSessionEnvironmentCheck
 
         if (!state.Exists || (state.Verified && !state.Intact))
         {
-            lock (ObligationGate)
-            {
-                _obligationGeneration++;
-
-                if (!_persistenceDeepScanSticky)
-                {
-                    _persistenceDeepScanSticky = true;
-                    DeepScanObligationChanged?.Invoke(true);
-                }
-            }
+            MarkTamperingObserved();
         }
 
         return _persistenceDeepScanSticky;
@@ -244,16 +228,9 @@ public static partial class ChildSessionEnvironmentCheck
         InvalidateTermsrvCache();
     }
 
-    private static void CollectServiceDllTypeIssue(List<Issue> issues)
+    private static void CollectServiceDllTypeIssue(List<Issue> issues, ServiceDllEntry entry)
     {
-        var entry = GetServiceDllEntry();
-
-        if (entry.Exists && IsServiceDllHijacked(entry.Value))
-        {
-            return;
-        }
-
-        if (entry.Exists && entry.Kind == RegistryValueKind.ExpandString)
+        if (entry.Exists && (entry.Kind == RegistryValueKind.ExpandString || IsServiceDllHijacked(entry.Value)))
         {
             return;
         }
@@ -271,9 +248,8 @@ public static partial class ChildSessionEnvironmentCheck
             CanAutoFix: true));
     }
 
-    private static void CollectServiceKeyIssue(List<Issue> issues)
+    private static void CollectServiceKeyIssue(List<Issue> issues, IReadOnlyList<ServiceKeyDeviation> deviations)
     {
-        var deviations = GetServiceKeyDeviations();
         if (deviations.Count == 0)
         {
             return;
@@ -360,9 +336,9 @@ public static partial class ChildSessionEnvironmentCheck
             CanAutoFix: false));
     }
 
-    private static void CollectTermsrvIssue(List<Issue> issues)
+    private static void CollectTermsrvIssue(List<Issue> issues, TermsrvFileState state)
     {
-        var issue = CreateTermsrvIssue(GetTermsrvState());
+        var issue = CreateTermsrvIssue(state);
         if (issue is null) return;
         MarkTamperingObserved();
         issues.Add(issue);
@@ -390,8 +366,8 @@ public static partial class ChildSessionEnvironmentCheck
         string titleKey,
         string summaryKey,
         string inactiveDetailKey,
-        object? summaryValue,
-        object? detailValue)
+        string summaryValue,
+        string? detailValue = null)
     {
         if (active.TryGetValue(id, out var found))
         {
@@ -403,41 +379,36 @@ public static partial class ChildSessionEnvironmentCheck
             id,
             Locale.Get(titleKey),
             Locale.Format("Check.Inactive.Summary", Locale.Format(summaryKey, summaryValue)),
-            Locale.Format(inactiveDetailKey, detailValue),
+            Locale.Format(inactiveDetailKey, detailValue ?? summaryValue),
             Severity.Inactive,
-
             CanAutoFix: false));
     }
 
     private static void AppendAdvancedSpecs(List<Issue> all, Dictionary<string, Issue> active,
-        IReadOnlyList<ToolPersistenceHit> persistence, bool scanIncomplete)
+        ServiceDllEntry dllEntry, int deviationCount, int persistenceCount, bool scanIncomplete, TermsrvFileState termsrv)
     {
-        var dllEntry = GetServiceDllEntry();
         AddOrInactive(
             all, active,
             "termservice-dll-type",
             "Check.DllType.Title",
             "Check.DllType.InactiveSummary",
             "Check.DllType.InactiveDetail",
-            dllEntry.Exists ? dllEntry.Kind.ToString() : Locale.Get("Check.None"),
             dllEntry.Exists ? dllEntry.Kind.ToString() : Locale.Get("Check.None"));
 
-        var deviations = GetServiceKeyDeviations();
         AddOrInactive(
             all, active,
             "termservice-key-broken",
             "Check.ServiceKey.Title",
             "Check.ServiceKey.InactiveSummary",
             "Check.ServiceKey.InactiveDetail",
-            deviations.Count == 0 ? Locale.Get("Check.None") : deviations.Count.ToString(CultureInfo.InvariantCulture),
-            deviations.Count == 0 ? Locale.Get("Check.None") : deviations.Count.ToString(CultureInfo.InvariantCulture));
+            deviationCount == 0 ? Locale.Get("Check.None") : deviationCount.ToString(CultureInfo.InvariantCulture));
 
         var scanReadable = IsTaskScanReadable();
         var persistenceState = !scanReadable
             ? Locale.Get("Check.Persistence.Unreadable")
             : scanIncomplete
-                ? Locale.Format("Check.Persistence.Incomplete", persistence.Count)
-                : persistence.Count.ToString(CultureInfo.InvariantCulture);
+                ? Locale.Format("Check.Persistence.Incomplete", persistenceCount)
+                : persistenceCount.ToString(CultureInfo.InvariantCulture);
 
         AddOrInactive(
             all, active,
@@ -447,17 +418,14 @@ public static partial class ChildSessionEnvironmentCheck
                 ? "Check.Persistence.InactiveSummary"
                 : "Check.Persistence.StateSummary",
             "Check.Persistence.InactiveDetail",
-            persistenceState,
             persistenceState);
 
-        var termsrv = GetTermsrvState();
         AddOrInactive(
             all, active,
             "termsrv-dll-tampered",
             "Check.Termsrv.Title",
             "Check.Termsrv.InactiveSummary",
             "Check.Termsrv.InactiveDetail.Manual",
-            DescribeTermsrvState(termsrv),
             DescribeTermsrvState(termsrv));
     }
 
@@ -500,15 +468,14 @@ public static partial class ChildSessionEnvironmentCheck
         _persistenceDeepScanSticky = pending;
     }
 
+    private static string GetTasksRoot() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "Tasks");
+
     internal static bool IsTaskScanReadable()
     {
         try
         {
-            var tasksRoot = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.System),
-                "Tasks");
-
-            using var entries = Directory.EnumerateFileSystemEntries(tasksRoot).GetEnumerator();
+            using var entries = Directory.EnumerateFileSystemEntries(GetTasksRoot()).GetEnumerator();
             _ = entries.MoveNext();
             return true;
         }
@@ -536,32 +503,36 @@ public static partial class ChildSessionEnvironmentCheck
                 return _taskScanCache;
             }
 
-            _taskScanCache = ScanScheduledTasks(deep, out var scanned);
-            _taskScanIncomplete = scanned;
+            _taskScanCache = ScanScheduledTasks(GetTasksRoot(), deep, out incomplete);
+            _taskScanIncomplete = incomplete;
             _taskScanAt = DateTime.UtcNow;
             _taskScanDeep = deep;
             scannedNow = true;
 
-            incomplete = scanned;
             return _taskScanCache;
         }
     }
 
-    private static List<ToolPersistenceHit> ScanScheduledTasks(
+    internal static List<ToolPersistenceHit> ScanScheduledTasks(
+        string tasksRoot,
         bool includeMicrosoftSubtree,
         out bool incomplete)
     {
         var hits = new List<ToolPersistenceHit>();
         incomplete = false;
 
-        var tasksRoot = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.System),
-            "Tasks");
-
         if (!Directory.Exists(tasksRoot))
         {
             incomplete = true;
             return hits;
+        }
+
+        var microsoftRoot = Path.Combine(tasksRoot, "Microsoft") + Path.DirectorySeparatorChar;
+
+        void AddHit(string file, string reasonKey)
+        {
+            var taskPath = @"\" + Path.GetRelativePath(tasksRoot, file).Replace('/', '\\');
+            hits.Add(new ToolPersistenceHit("task", taskPath, Locale.Get(reasonKey)));
         }
 
         var pending = new Stack<string>();
@@ -594,23 +565,13 @@ public static partial class ChildSessionEnvironmentCheck
 
             foreach (var file in files)
             {
-                var relative = Path.GetRelativePath(tasksRoot, file);
-                var taskName = Path.GetFileName(file);
-                var taskPath = @"\" + relative.Replace('/', '\\');
-
-                if (ContainsKeyword(taskName))
+                if (Path.GetFileName(file.AsSpan()).ContainsAny(ToolKeywords.Values))
                 {
-                    hits.Add(new ToolPersistenceHit(
-                        "task",
-                        taskPath,
-                        Locale.Get("Check.Persistence.Reason.Name")));
+                    AddHit(file, "Check.Persistence.Reason.Name");
                     continue;
                 }
 
-                if (!includeMicrosoftSubtree
-                    && relative.StartsWith(
-                        "Microsoft" + Path.DirectorySeparatorChar,
-                        StringComparison.OrdinalIgnoreCase))
+                if (!includeMicrosoftSubtree && file.StartsWith(microsoftRoot, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -622,15 +583,7 @@ public static partial class ChildSessionEnvironmentCheck
                     continue;
                 }
 
-                if (!ContainsKeyword(content))
-                {
-                    continue;
-                }
-
-                hits.Add(new ToolPersistenceHit(
-                    "task",
-                    taskPath,
-                    Locale.Get("Check.Persistence.Reason.Content")));
+                if (ContainsKeyword(content)) AddHit(file, "Check.Persistence.Reason.Content");
             }
         }
 
@@ -746,18 +699,7 @@ public static partial class ChildSessionEnvironmentCheck
         }
     }
 
-    internal static bool ContainsKeyword(string text)
-    {
-        foreach (var keyword in ToolKeywords)
-        {
-            if (text.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    internal static bool ContainsKeyword(string text) => text.AsSpan().ContainsAny(ToolKeywords.Values);
 
     private static bool LooksLikeSvchostNetworkService(string imagePath)
     {
