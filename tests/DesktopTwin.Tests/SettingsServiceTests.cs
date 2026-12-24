@@ -28,7 +28,6 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.Equal(1080, settings.Session.DesktopHeight);
 
         Assert.True(settings.Session.SmartSizing);
-        Assert.True(settings.Session.AutomaticDesktopSize);
         Assert.False(settings.Window.SmallWindowMode);
         Assert.False(settings.Session.RelativeMouseMode);
         Assert.True(settings.Launch.AutoLaunchOnConnect);
@@ -58,31 +57,73 @@ public sealed class SettingsServiceTests : IDisposable
     }
 
     [Fact]
-    public void 升级时恢复可读的自动分辨率且不再自动进入旧小窗()
+    public void 升级时保留分辨率并恢复缩放且不再自动进入旧小窗()
     {
         File.WriteAllText(Path.Combine(_directory, "settings.json"),
-            """{"SettingsVersion":1,"Session":{"SmartSizing":false},"Window":{"SmallWindowMode":true,"SmallPosition":{"Left":581,"Top":-59}}}""");
+            """
+            {"SettingsVersion":1,"Session":{"DesktopWidth":1600,"DesktopHeight":900,"SmartSizing":false},
+             "Window":{"SmallWindowMode":true,"SmallPosition":{"Left":581,"Top":-59}}}
+            """);
         using var service = new SettingsService(_directory);
-        Assert.True(service.Current.Session.AutomaticDesktopSize);
+        Assert.Equal(1600, service.Current.Session.DesktopWidth);
+        Assert.Equal(900, service.Current.Session.DesktopHeight);
         Assert.True(service.Current.Session.SmartSizing);
         Assert.False(service.Current.Window.SmallWindowMode);
+        Assert.Equal(new WindowPosition(581, -59), service.Current.Window.SmallPosition);
         Assert.Equal(2, service.Current.SettingsVersion);
+    }
+
+    [Fact]
+    public void 旧版自动分辨率迁移为固定尺寸并启用缩放()
+    {
+        var path = Path.Combine(_directory, "settings.json");
+        File.WriteAllText(path,
+            """
+            {"SettingsVersion":2,
+             "Session":{"AutomaticDesktopSize":true,"DesktopWidth":2560,"DesktopHeight":1440,"SmartSizing":false},
+             "Window":{"SmallWindowMode":true}}
+            """);
+        using (var service = new SettingsService(_directory))
+        {
+            Assert.True(service.Current.Session.SmartSizing);
+            Assert.True(service.Current.Window.SmallWindowMode);
+            var settings = service.Current;
+            Assert.False(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+        }
+
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.False(document.RootElement.GetProperty("Session").TryGetProperty("AutomaticDesktopSize", out _));
+        using (var reader = new SettingsService(_directory))
+        {
+            Assert.Equal(2560, reader.Current.Session.DesktopWidth);
+            Assert.Equal(1440, reader.Current.Session.DesktopHeight);
+            Assert.True(reader.Current.Session.SmartSizing);
+            reader.Update(s => s with { Session = s.Session with { SmartSizing = false } });
+        }
+        using var restarted = new SettingsService(_directory);
+        Assert.False(restarted.Current.Session.SmartSizing);
     }
 
     [Fact]
     public void 新版显式选择固定分辨率与小窗在下次启动仍被保留()
     {
+        var path = Path.Combine(_directory, "settings.json");
+        File.WriteAllText(path,
+            """
+            {"SettingsVersion":2,
+             "Session":{"AutomaticDesktopSize":false,"SmartSizing":false,"DesktopWidth":1536,"DesktopHeight":864},
+             "Window":{"SmallWindowMode":true}}
+            """);
         using (var service = new SettingsService(_directory))
         {
-            service.Update(s => s with
-            {
-                Session = s.Session with { AutomaticDesktopSize = false, SmartSizing = false },
-                Window = s.Window with { SmallWindowMode = true }
-            });
-            service.Flush();
+            Assert.False(service.Current.Session.SmartSizing);
+            Assert.True(service.Current.Window.SmallWindowMode);
         }
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        Assert.False(document.RootElement.GetProperty("Session").TryGetProperty("AutomaticDesktopSize", out _));
         using var reader = new SettingsService(_directory);
-        Assert.False(reader.Current.Session.AutomaticDesktopSize);
+        Assert.Equal(1536, reader.Current.Session.DesktopWidth);
+        Assert.Equal(864, reader.Current.Session.DesktopHeight);
         Assert.False(reader.Current.Session.SmartSizing);
         Assert.True(reader.Current.Window.SmallWindowMode);
     }

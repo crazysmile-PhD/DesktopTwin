@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -11,6 +12,8 @@ using DesktopTwin.ViewModel;
 
 internal static class FullscreenWindowProbe
 {
+    private static readonly System.Drawing.Size FixedDesktop = new(7680, 4320);
+
     internal static int Run(bool smallWindow)
     {
         var application = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -21,7 +24,7 @@ internal static class FullscreenWindowProbe
         try
         {
             CheckRoundTrip(smallWindow);
-            Console.WriteLine("PASS: fullscreen bounds, placement, display preferences and restore; Connected=0.");
+            Console.WriteLine("PASS: fixed resolution, bottom-right resize, fullscreen bounds, placement and restore; Connected=0.");
             return 0;
         }
         finally { application.Shutdown(); }
@@ -33,7 +36,7 @@ internal static class FullscreenWindowProbe
         var area = System.Windows.Forms.Screen.PrimaryScreen!.WorkingArea;
         rig.Settings.Update(settings => settings with
         {
-            Session = settings.Session with { AutomaticDesktopSize = false, DesktopWidth = 7680, DesktopHeight = 4320 },
+            Session = settings.Session with { DesktopWidth = FixedDesktop.Width, DesktopHeight = FixedDesktop.Height },
             Window = settings.Window with
             {
                 SmallWindowMode = smallWindow,
@@ -51,6 +54,7 @@ internal static class FullscreenWindowProbe
         try
         {
             window.Show();
+            viewModel.IsConnectionPromptVisible = false;
             Drain();
             window.MaxWidth = Math.Max(window.Width, 1300);
             window.MaxHeight = Math.Max(window.Height, 900);
@@ -58,6 +62,7 @@ internal static class FullscreenWindowProbe
             var maxHeight = window.MaxHeight;
             var before = GetBounds(window);
             var positions = rig.Settings.Current.Window;
+            CheckCornerResize(window, rig, before);
             window.EnterFullscreen();
             window.EnterFullscreen();
             PumpPlacementTimer();
@@ -101,6 +106,8 @@ internal static class FullscreenWindowProbe
             window.ExitFullscreen();
             Drain();
             Require(GetBounds(window) == before, $"Restore changed window bounds: {before} -> {GetBounds(window)}.");
+            Require(rig.Service.DesktopSize == FixedDesktop,
+                "Fullscreen changed the selected desktop resolution.");
             Require(window.MaxWidth == maxWidth && window.MaxHeight == maxHeight
                 && window.MinWidth == 415 && window.MinHeight == 120,
                 "Fullscreen did not restore the original size constraints.");
@@ -116,7 +123,8 @@ internal static class FullscreenWindowProbe
             PumpPlacementTimer();
             CheckPositions(rig, positions);
             Require(!window.FullscreenBarPopup.IsOpen, "Closed fullscreen reopened its toolbar.");
-            Require(window.RdpHost.ConnectedState == 0, "Probe unexpectedly connected a child session.");
+            Require(window.RdpHost.ConnectedState == 0 && rig.View.Client.Connections.Count == 0,
+                "Probe unexpectedly connected a child session.");
             Console.WriteLine($"SmallWindow={smallWindow}; NormalBounds={before}; Screens={System.Windows.Forms.Screen.AllScreens.Length}.");
         }
         finally
@@ -124,6 +132,35 @@ internal static class FullscreenWindowProbe
             window.AllowClose = true;
             window.Close();
         }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint SendMessage(nint hwnd, int message, nint wParam, nint lParam);
+
+    private static void CheckCornerResize(MainWindow window, SessionTestRig rig, Rectangle before)
+    {
+        const int wmNcHitTest = 0x0084, htBottomRight = 17;
+        var handle = new WindowInteropHelper(window).Handle;
+        var corner = ((before.Bottom - 2) << 16) | ((before.Right - 2) & 0xffff);
+        var hit = SendMessage(handle, wmNcHitTest, 0, corner);
+        Require(hit == htBottomRight, $"Bottom-right corner returned hit test {hit}, expected HTBOTTOMRIGHT.");
+
+        void Resize(Rectangle bounds)
+        {
+            WindowNativeMethods.SetWindowBounds(handle, bounds.Left, bounds.Top, bounds.Width, bounds.Height);
+            Drain();
+            Require(GetBounds(window) == bounds, $"Corner resize expected {bounds}, got {GetBounds(window)}.");
+            Require(window.RdpViewport.IsVisible && window.RdpHost.ConnectedState == 0,
+                "Expected a visible viewport with a disconnected RDP control.");
+            Require(rig.Service.DesktopSize == FixedDesktop, "Resizing changed the selected desktop resolution.");
+        }
+
+        var initialSize = window.RdpHost.ClientSize;
+        var delta = window.ActualWidth > window.MinWidth + 80 && window.ActualHeight > window.MinHeight + 80 ? -80 : 80;
+        Resize(new Rectangle(before.Left, before.Top, before.Width + delta, before.Height + delta));
+        Require(window.RdpHost.ClientSize != initialSize, "The RDP control did not follow the corner resize.");
+        Resize(before);
+        Require(window.RdpHost.ClientSize == initialSize, "The RDP control did not return to its original size.");
     }
 
     private static Rectangle GetBounds(Window window)

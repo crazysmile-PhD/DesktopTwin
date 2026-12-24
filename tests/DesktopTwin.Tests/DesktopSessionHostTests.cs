@@ -106,7 +106,6 @@ public sealed class DesktopSessionHostTests
         internal int CloseCalls { get; private set; }
         internal Exception? CloseFailure { get; init; }
         public bool IsVisible => false;
-        public Size? AvailableDesktopSize => null;
         public Size? ReportedDesktopSize => null;
         public IRdpSessionClient RdpHost => Client;
         public event EventHandler? VisibilityChanged;

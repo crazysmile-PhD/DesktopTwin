@@ -188,11 +188,6 @@
                                              ToolTip="{Binding WindowSizeModeMenuToolTip}" />
                                 <Separator />
                                 <ui:MenuItem Header="{loc:Loc Menu.Resolution}">
-                                    <ui:MenuItem Command="{Binding UseAutomaticResolutionCommand}"
-                                                 Header="{loc:Loc Menu.Resolution.Automatic}"
-                                                 IsCheckable="True"
-                                                 IsChecked="{Binding IsAutomaticResolution, Mode=OneWay}" />
-                                    <Separator />
                                     <ui:MenuItem Command="{Binding SelectResolutionCommand}"
                                                  CommandParameter="1920x1080"
                                                  Header="1920 × 1080"
@@ -223,7 +218,7 @@
                                 <ui:MenuItem Header="{loc:Loc Menu.Window}">
                                     <ui:MenuItem Command="{Binding UseAdaptiveCommand}"
                                                  Header="{loc:Loc Menu.Adaptive}"
-                                                 IsEnabled="{Binding IsFixedResolution}"
+                                                 ToolTip="{loc:Loc Menu.Adaptive.ToolTip}"
                                                  IsCheckable="True"
                                                  IsChecked="{Binding IsAdaptive, Mode=OneWay}" />
                                 </ui:MenuItem>

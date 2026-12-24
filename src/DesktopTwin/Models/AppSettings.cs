@@ -28,6 +28,10 @@ public sealed record AppSettings
 
 public sealed record SessionSettings
 {
+    internal const int DefaultDesktopWidth = 1920;
+
+    internal const int DefaultDesktopHeight = 1080;
+
     public const int MinDesktopWidth = 640;
 
     public const int MaxDesktopWidth = 7680;
@@ -40,13 +44,16 @@ public sealed record SessionSettings
         width >= MinDesktopWidth && width <= MaxDesktopWidth
         && height >= MinDesktopHeight && height <= MaxDesktopHeight;
 
-    public int DesktopWidth { get; init; } = 1920;
+    public int DesktopWidth { get; init; } = DefaultDesktopWidth;
 
-    public int DesktopHeight { get; init; } = 1080;
+    public int DesktopHeight { get; init; } = DefaultDesktopHeight;
 
     public bool SmartSizing { get; init; } = true;
 
-    public bool AutomaticDesktopSize { get; init; } = true;
+    [JsonInclude]
+    [JsonPropertyName("AutomaticDesktopSize")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
+    internal bool? LegacyAutomaticSize { get; init; }
 
     public bool SendSystemShortcutsToRemote { get; init; } = true;
 

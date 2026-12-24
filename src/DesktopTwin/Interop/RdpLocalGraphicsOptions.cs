@@ -8,6 +8,9 @@ internal static class RdpLocalGraphicsOptions
 {
     internal readonly record struct Acceptance(bool FrameBuffer, bool HardwareDecoding);
 
+    internal static uint GetDesktopScaleFactor(int deviceDpi) =>
+        (uint)Math.Clamp(Math.Round(deviceDpi * 100d / 96), 100, 500);
+
     internal static Acceptance Apply(Action<string, bool> write)
     {
         bool TryWrite(string property)

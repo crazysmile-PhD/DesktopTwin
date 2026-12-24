@@ -209,6 +209,57 @@ public sealed class SessionLifecycleTests
     }
 
     [Fact]
+    public async Task OnlyChangingTheSelectedResolutionReconnectsTheDesktop()
+    {
+        using var rig = new SessionTestRig();
+        var client = rig.View.Client;
+        Assert.True(rig.Service.SetDesktopSize(1365, 768));
+        Assert.Empty(client.Connections);
+        var start = rig.Service.StartAsync();
+        rig.Platform.SessionId = 17;
+        client.Login();
+        await start;
+
+        var selected = new Size(1365, 768);
+        Assert.Equal(selected, Assert.Single(client.Connections));
+        var reported = new Size(1366, 768);
+        rig.View.Resize(reported);
+        rig.Service.SetSmartSizing(false);
+        rig.Service.SetSmartSizing(true);
+        Assert.False(rig.Service.SetDesktopSize(selected.Width, selected.Height));
+        rig.Advance(TimeSpan.FromSeconds(3));
+        Assert.Equal(selected, rig.Service.DesktopSize);
+        Assert.Equal(reported, rig.Service.RenderedDesktopSize);
+        Assert.Single(client.Connections);
+        Assert.Equal(0, client.DisconnectCalls);
+
+        Assert.True(rig.Service.SetDesktopSize(1280, 720));
+        rig.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.Equal(1, client.DisconnectCalls);
+        Assert.Equal(new[] { selected, new Size(1280, 720) }, client.Connections);
+        client.Login();
+    }
+
+    [Fact]
+    public async Task InvalidResolutionLeavesTheActiveConnectionAndSelectionUntouched()
+    {
+        using var rig = new SessionTestRig();
+        var start = rig.Service.StartAsync();
+        rig.Platform.SessionId = 17;
+        rig.View.Client.Login();
+        await start;
+        var settings = rig.Settings.Current;
+        var changes = 0;
+        rig.Service.DesktopSizeChanged += (_, _) => changes++;
+        Assert.Throws<ArgumentOutOfRangeException>(() => rig.Service.SetDesktopSize(639, 480));
+        Assert.Throws<ArgumentOutOfRangeException>(() => rig.Service.SetDesktopSize(7680, 4321));
+        Assert.Same(settings, rig.Settings.Current);
+        Assert.Equal(0, changes);
+        Assert.Equal(0, rig.View.Client.DisconnectCalls);
+        Assert.Equal(new Size(1920, 1080), Assert.Single(rig.View.Client.Connections));
+    }
+
+    [Fact]
     public async Task SettingsCoalesceWhileDisconnectingAndUseTheLatestConfiguration()
     {
         using var rig = new SessionTestRig();

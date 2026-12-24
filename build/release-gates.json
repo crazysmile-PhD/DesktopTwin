@@ -1,20 +1,22 @@
 {
   "VIEW001": {
-    "description": "Desktop layout preserves aspect ratio and a reachable caption; legacy startup settings migrate to readable automatic resolution.",
+    "description": "A fixed desktop keeps its aspect ratio across window sizes and DPI changes. Migration retains valid resolutions and explicit scaling choices.",
     "tests": [
       "DesktopTwin.Tests.DesktopViewportTests.StartupRestoresSavedPositionFitsTheWorkAreaAndConstrainsDragging",
       "DesktopTwin.Tests.DesktopViewportTests.ResizeAndResolutionChangesPreserveWindowPlacement",
       "DesktopTwin.Tests.DesktopViewportTests.NativeRdpControlReceivesTheFittedRectangleWithoutConnecting",
       "DesktopTwin.Tests.DesktopViewportTests.NativeControlKeepsItsOriginAndBoundsAcrossAspectAndInternalSizeChanges",
       "DesktopTwin.Tests.DesktopViewportTests.ConfirmedDesktopReachesTheNativeWindowWithoutLosingAnEdgePixel",
-      "DesktopTwin.Tests.DesktopViewportTests.AutomaticResolutionAndNativeControlAgreeAcrossFractionalDpi",
+      "DesktopTwin.Tests.DesktopViewportTests.FixedDesktopFitsAndCentersAcrossWindowSizesAndFractionalDpi",
       "DesktopTwin.Tests.DesktopViewportTests.SameLogicalWindowUpdatesNativeBoundsOnEveryDpiTransition",
       "DesktopTwin.Tests.DesktopViewportTests.UnconfirmedOrMismatchedDesktopStillFitsAndCenters",
       "DesktopTwin.Tests.RdpSmartSizingControllerTests.MatchingDesktopKeepsNativeBoundsButExplicitModeChangesStillRefresh",
       "DesktopTwin.Tests.RdpAbsoluteMouseOptionsTests.ReceiverOwnsRelativeMotionAndNativeRdpAlwaysResetsBothProperties",
       "DesktopTwin.Tests.RdpAbsoluteMouseOptionsTests.UnsupportedOptionalPropertyDoesNotSkipTheOtherReset(failMode: False)",
       "DesktopTwin.Tests.RdpAbsoluteMouseOptionsTests.UnsupportedOptionalPropertyDoesNotSkipTheOtherReset(failMode: True)",
-      "DesktopTwin.Tests.SettingsServiceTests.升级时恢复可读的自动分辨率且不再自动进入旧小窗"
+      "DesktopTwin.Tests.SettingsServiceTests.升级时保留分辨率并恢复缩放且不再自动进入旧小窗",
+      "DesktopTwin.Tests.SettingsServiceTests.旧版自动分辨率迁移为固定尺寸并启用缩放",
+      "DesktopTwin.Tests.SettingsServiceTests.新版显式选择固定分辨率与小窗在下次启动仍被保留"
     ]
   },
   "VIEW003": {
@@ -214,17 +216,17 @@
     ]
   },
   "VIEW002": {
-    "description": "Rejected display requests retry the same resolution; only pending or confirmed requests coalesce, and missing confirmation expires without reconnecting.",
+    "description": "Only selecting a different valid resolution reconnects the desktop. Local scaling and reported sizes preserve the selection. Placement and toolbar timers still coalesce.",
     "tests": [
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.RejectedRequestCanRetryTheSameResolution",
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.DuplicateResizeEventsSkipConnectionProbesWhilePendingAndAfterConfirmation",
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.DisconnectedRequestDoesNotPreventRetryAtTheSameSize",
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.SizeReversalDuringCoalescingRestoresConfirmationWithoutResubmitting",
+      "DesktopTwin.Tests.SessionLifecycleTests.OnlyChangingTheSelectedResolutionReconnectsTheDesktop",
+      "DesktopTwin.Tests.SessionLifecycleTests.InvalidResolutionLeavesTheActiveConnectionAndSelectionUntouched",
+      "DesktopTwin.Tests.PresentationLifecycleTests.SelectingTheActivePresetRestoresItsCheckMarkWithoutChangingDesktopSize",
+      "DesktopTwin.Tests.PresentationLifecycleTests.ScalingCanChangeIndependentlyOfTheSelectedResolution",
+      "DesktopTwin.Tests.RdpLocalGraphicsOptionsTests.RequestsBothIndependentOptions",
+      "DesktopTwin.Tests.RdpLocalGraphicsOptionsTests.UnsupportedFrameBufferDoesNotSuppressHardwareRequestOrConnection",
+      "DesktopTwin.Tests.RdpLocalGraphicsOptionsTests.BothUnsupportedOptionsLeaveOriginalConnectionAvailable",
       "DesktopTwin.Tests.DesktopViewportTests.RepeatedChangesPostOneOperationAndWaitForTheLastChange(milliseconds: 300)",
-      "DesktopTwin.Tests.DesktopViewportTests.RepeatedChangesPostOneOperationAndWaitForTheLastChange(milliseconds: 6000)",
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.FailedChangeCannotReuseThePreviousCachedSuccess",
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.UnconfirmedRequestCoalescesOnlyUntilItsDeadline",
-      "DesktopTwin.Tests.RdpDisplayRequestControllerTests.ConfirmedSizeCoalescesUntilTheDesktopChangesOrTheConnectionResets"
+      "DesktopTwin.Tests.DesktopViewportTests.RepeatedChangesPostOneOperationAndWaitForTheLastChange(milliseconds: 6000)"
     ]
   },
   "INPUT003": {

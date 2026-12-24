@@ -52,10 +52,6 @@ public partial class MainWindow : FluentWindow
     private double _maxHeightBeforeFullscreen;
     private DispatcherDebounce? _barAutoHideTimer;
     private DispatcherTimer? _cursorWatchTimer;
-    private readonly DispatcherDebounce _displayResizeTimer;
-    private bool _displayResizeFailureNotified;
-    private readonly DispatcherDebounce _displayConfirmationTimer;
-    private System.Drawing.Size? _pendingDisplaySize;
 
     private bool _notificationReopenPending;
     private HwndSource? _windowSource;
@@ -87,11 +83,6 @@ public partial class MainWindow : FluentWindow
             _rdpContainer = new RdpControlContainer(RdpHost);
             RdpFormsHost.Child = _rdpContainer;
         }
-        _displayResizeTimer = new DispatcherDebounce(Dispatcher, TimeSpan.FromMilliseconds(300), ResizeDesktop);
-        _displayConfirmationTimer = new DispatcherDebounce(
-            Dispatcher, RdpDisplayRequestController.ConfirmationTimeout, CheckDisplayConfirmation);
-        DesktopArea.SizeChanged += OnDesktopAreaSizeChanged;
-        RdpHost.LoginCompleted += OnDisplayLoginCompleted;
         RelativeInput = new RelativeInputController(this, settings, childSessionService);
 
         Background = new SolidColorBrush(Color.FromRgb(0x20, 0x20, 0x20));
@@ -107,7 +98,7 @@ public partial class MainWindow : FluentWindow
         IsVisibleChanged += OnWindowVisibilityChanged;
         LocationChanged += OnWindowLocationChanged;
 
-        _childSessionService.DesktopSizeChanged += OnDesktopSizeChanged;
+        RdpHost.DesktopSizeChanged += OnDesktopSizeChanged;
 
         NotificationPopup.Opened += OnNotificationPopupOpened;
     }
@@ -146,14 +137,10 @@ public partial class MainWindow : FluentWindow
             _windowSource = null;
         }
 
-        _childSessionService.DesktopSizeChanged -= OnDesktopSizeChanged;
+        RdpHost.DesktopSizeChanged -= OnDesktopSizeChanged;
         StopCursorWatch();
         HideFullscreenBar();
         if (_cursorWatchTimer is not null) _cursorWatchTimer.Tick -= OnCursorWatchTick;
-        _displayResizeTimer.Stop();
-        _displayConfirmationTimer.Stop();
-        DesktopArea.SizeChanged -= OnDesktopAreaSizeChanged;
-        RdpHost.LoginCompleted -= OnDisplayLoginCompleted;
         RelativeInput.Dispose();
 
         RdpFormsHost.Child = null;
@@ -179,85 +166,6 @@ public partial class MainWindow : FluentWindow
             _windowSource = PresentationSource.FromVisual(this) as HwndSource;
             _windowSource?.AddHook(OnWindowMessage);
         }
-        QueueDisplayResize();
-    }
-
-    internal RdpDisplaySettings GetWindowDisplaySettings()
-    {
-        var dpi = VisualTreeHelper.GetDpi(this);
-        if (RdpViewport.IsVisible && RdpViewport.IsArrangeValid)
-            return RdpDisplaySettings.FromViewport(RdpViewport.ActualWidth, RdpViewport.ActualHeight, dpi.DpiScaleX);
-        var margin = RdpViewport.Margin;
-        return RdpDisplaySettings.FromViewport(
-            DesktopArea.ActualWidth - margin.Left - margin.Right,
-            DesktopArea.ActualHeight - margin.Top - margin.Bottom, dpi.DpiScaleX);
-    }
-
-    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
-    {
-        base.OnDpiChanged(oldDpi, newDpi);
-        if (IsLoaded) QueueDisplayResize();
-    }
-
-    private void OnDesktopAreaSizeChanged(object sender, SizeChangedEventArgs e) => QueueDisplayResize();
-
-    private void OnDisplayLoginCompleted(object? sender, EventArgs e)
-    {
-        _displayResizeFailureNotified = false;
-        CancelDisplayConfirmation();
-        QueueDisplayResize();
-    }
-
-    private bool CanResizeDesktop =>
-        _settings.Current.Session.AutomaticDesktopSize && IsVisible && WindowState != WindowState.Minimized;
-
-    private void QueueDisplayResize()
-    {
-        RdpHost.DesktopScaleFactor = RdpDisplaySettings.GetScaleFactor(VisualTreeHelper.GetDpi(this).DpiScaleX);
-        if (CanResizeDesktop)
-            _displayResizeTimer.Queue();
-        else
-            _displayResizeTimer.Stop();
-    }
-
-    private void ResizeDesktop()
-    {
-        if (!CanResizeDesktop) return;
-        RdpHost.SetSmartSizing(true);
-        var settings = GetWindowDisplaySettings();
-        if (!RdpHost.TryUpdateDesktopDisplay(settings, out var needsConfirmation))
-        {
-            NotifyDisplayResizeFailure();
-            return;
-        }
-        if (needsConfirmation)
-        {
-            _pendingDisplaySize = settings.DesktopSize;
-            _displayConfirmationTimer.Queue();
-        }
-        else CancelDisplayConfirmation();
-    }
-
-    private void CancelDisplayConfirmation()
-    {
-        _displayConfirmationTimer.Stop();
-        _pendingDisplaySize = null;
-    }
-
-    private void CheckDisplayConfirmation()
-    {
-        var pending = _pendingDisplaySize;
-        _pendingDisplaySize = null;
-        if (pending is { } size && RdpHost.ReportedDesktopSize != size
-            && _settings.Current.Session.AutomaticDesktopSize && RdpHost.ConnectedState == 1)
-            NotifyDisplayResizeFailure();
-    }
-
-    private void NotifyDisplayResizeFailure()
-    {
-        if (_displayResizeFailureNotified) return;
-        _displayResizeFailureNotified = true;
-        if (DataContext is MainWindowViewModel viewModel) viewModel.NotifyAutomaticResolutionUnavailable();
     }
 
     private void OnWindowStateChanged(object? sender, EventArgs e)
@@ -511,13 +419,8 @@ public partial class MainWindow : FluentWindow
         }), DispatcherPriority.Loaded);
     }
 
-    private void OnDesktopSizeChanged(object? sender, EventArgs e)
-    {
+    private void OnDesktopSizeChanged(object? sender, EventArgs e) =>
         RdpViewport.ReportedDesktopSize = RdpHost.ReportedDesktopSize;
-        if (_pendingDisplaySize is { } size && RdpHost.ReportedDesktopSize == size)
-            CancelDisplayConfirmation();
-        QueueDisplayResize();
-    }
 
     private void OnFullscreenMinimizeClicked(object sender, RoutedEventArgs e)
     {

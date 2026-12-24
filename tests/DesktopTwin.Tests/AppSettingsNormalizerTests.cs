@@ -54,15 +54,35 @@ public sealed class AppSettingsNormalizerTests
         using var legacy = JsonDocument.Parse("""{"AutoLoginPassword":"old","AutoLoginPasswords":{"USER":"new"}}""");
         var settings = new AppSettings
         {
-            Session = new() { SmartSizing = true },
+            Session = new() { SmartSizing = false },
             LegacyAutomation = legacy.RootElement.Clone()
         };
 
         Assert.True(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
         Assert.True(settings.Session.SmartSizing);
-        Assert.True(settings.Session.AutomaticDesktopSize);
         Assert.True(JsonElement.DeepEquals(legacy.RootElement, settings.LegacyAutomation!.Value));
         Assert.Equal(AppSettings.CurrentVersion, settings.SettingsVersion);
+        Assert.False(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+    }
+
+    [Theory]
+    [InlineData(639, 900)]
+    [InlineData(7681, 1440)]
+    [InlineData(2560, 479)]
+    [InlineData(2560, 4321)]
+    public void InvalidDesktopSizesResetAsAPairWithoutChangingOtherChoices(int width, int height)
+    {
+        var settings = new AppSettings
+        {
+            SettingsVersion = AppSettings.CurrentVersion,
+            Session = new() { DesktopWidth = width, DesktopHeight = height, SmartSizing = false, AudioMuted = true }
+        };
+
+        Assert.True(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
+        Assert.Equal(1920, settings.Session.DesktopWidth);
+        Assert.Equal(1080, settings.Session.DesktopHeight);
+        Assert.False(settings.Session.SmartSizing);
+        Assert.True(settings.Session.AudioMuted);
         Assert.False(AppSettingsNormalizer.NormalizeAndMigrate(ref settings));
     }
 

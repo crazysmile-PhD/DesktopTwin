@@ -31,14 +31,10 @@ internal sealed class RdpActiveXHost : AxHost
     private bool _sendSystemShortcutsToRemote = true;
     private bool _audioMuted;
     internal bool AbsoluteMouseModeResetAccepted { get; private set; }
-    internal bool LoginComplete => _displayReady;
+    internal bool LoginComplete { get; private set; }
 
     private bool _smartSizingEnabled = true;
-    private bool _displayReady;
-    private readonly RdpDisplayRequestController _displayRequests;
     internal DrawingSize? ReportedDesktopSize { get; private set; }
-    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    internal uint DesktopScaleFactor { get; set; } = 100;
     internal event EventHandler? DesktopSizeChanged;
     private readonly RdpSmartSizingController _smartSizing;
     private bool _inputBlocked;
@@ -58,8 +54,6 @@ internal sealed class RdpActiveXHost : AxHost
             ApplySmartSizing,
             callback => BeginInvoke(callback),
             RefreshSmartSizing);
-        _displayRequests = new RdpDisplayRequestController(
-            () => ConnectedState == 1, ApplyDesktopDisplay, TimeProvider.System);
         Dock = DockStyle.Fill;
     }
 
@@ -87,8 +81,7 @@ internal sealed class RdpActiveXHost : AxHost
 
         ChildSessionNativeMethods.ClearRdpInputWindowCache(Handle);
         var client = GetRequiredOcx();
-        _displayReady = false;
-        _displayRequests.Reset();
+        LoginComplete = false;
         ReportedDesktopSize = null;
         var width = Math.Clamp(desktopSize.Width, 200, 8192);
         var height = Math.Clamp(desktopSize.Height, 200, 8192);
@@ -146,7 +139,7 @@ internal sealed class RdpActiveXHost : AxHost
         {
             var extendedSettings = (IMsRdpExtendedSettings)client;
             TrySetExtendedProperty(extendedSettings, "EnableZoom", true);
-            TrySetExtendedProperty(extendedSettings, nameof(DesktopScaleFactor), DesktopScaleFactor);
+            TrySetExtendedProperty(extendedSettings, "DesktopScaleFactor", RdpLocalGraphicsOptions.GetDesktopScaleFactor(DeviceDpi));
             TrySetExtendedProperty(extendedSettings, "DeviceScaleFactor", (uint)100);
             var accepted = RdpLocalGraphicsOptions.Apply((name, enabled) =>
             {
@@ -229,31 +222,6 @@ internal sealed class RdpActiveXHost : AxHost
 
     private object GetAdvancedSettings() => GetComProperty(GetRequiredOcx(), "AdvancedSettings7")
         ?? throw new COMException(Locale.Get("Rdp.Error.AdvancedSettings"));
-
-    internal bool TryUpdateDesktopDisplay(RdpDisplaySettings settings, out bool needsConfirmation)
-    {
-        needsConfirmation = false;
-        if (!_displayReady) return true;
-        try
-        {
-            if (_displayRequests.Request(settings, ReportedDesktopSize))
-                AppLog.Info($"已请求窗口桌面尺寸 {settings.DesktopSize.Width}×{settings.DesktopSize.Height}，"
-                    + $"DPI={settings.ScaleFactor}%；实际尺寸等待 RDP 回调确认。");
-            needsConfirmation = _displayRequests.NeedsConfirmation(settings, ReportedDesktopSize);
-            return true;
-        }
-        catch (Exception error) when (error is COMException or MissingMemberException
-            || error is TargetInvocationException { InnerException: COMException })
-        {
-            AppLog.Warn("RDP 未接受窗口分辨率更新，保留当前桌面与等比显示，不自动重连。", error);
-            return false;
-        }
-    }
-
-    private void ApplyDesktopDisplay(RdpDisplaySettings settings) =>
-        InvokeComMethod(GetRequiredOcx(), "UpdateSessionDisplaySettings",
-            (uint)settings.DesktopSize.Width, (uint)settings.DesktopSize.Height,
-            settings.PhysicalWidth, settings.PhysicalHeight, (uint)0, settings.ScaleFactor, (uint)100);
 
     private void RefreshSmartSizing()
     {
@@ -448,8 +416,7 @@ internal sealed class RdpActiveXHost : AxHost
 
     private void OnLoginComplete()
     {
-        _displayReady = true;
-        _displayRequests.Reset();
+        LoginComplete = true;
         try
         {
             var client = GetRequiredOcx();
@@ -475,7 +442,7 @@ internal sealed class RdpActiveXHost : AxHost
 
     private void OnDisconnected(int disconnectReason)
     {
-        _displayReady = false;
+        LoginComplete = false;
         var failedWhileConnecting = _connectionAttemptInProgress;
         _connectionAttemptInProgress = false;
 
@@ -925,7 +892,7 @@ internal sealed class RdpActiveXHost : AxHost
             owner.ReportedDesktopSize = size;
             AppLog.Info($"RDP 确认桌面尺寸 {width}×{height}。");
             owner.DesktopSizeChanged?.Invoke(owner, EventArgs.Empty);
-            if (owner._displayReady) owner._smartSizing.ScheduleDesktopRefresh(size, owner.ClientSize);
+            if (owner.LoginComplete) owner._smartSizing.ScheduleDesktopRefresh(size, owner.ClientSize);
         }
 
         public void OnIdleTimeoutNotification()

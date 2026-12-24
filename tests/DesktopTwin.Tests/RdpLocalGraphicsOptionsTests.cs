@@ -5,6 +5,17 @@ namespace DesktopTwin.Tests;
 
 public sealed class RdpLocalGraphicsOptionsTests
 {
+    [Theory]
+    [InlineData(72, 100)]
+    [InlineData(96, 100)]
+    [InlineData(120, 125)]
+    [InlineData(144, 150)]
+    [InlineData(168, 175)]
+    [InlineData(192, 200)]
+    [InlineData(576, 500)]
+    public void ConnectionScaleUsesTheNativeControlDpi(int dpi, uint expected) =>
+        Assert.Equal(expected, RdpLocalGraphicsOptions.GetDesktopScaleFactor(dpi));
+
     [Fact]
     public void RequestsBothIndependentOptions()
     {

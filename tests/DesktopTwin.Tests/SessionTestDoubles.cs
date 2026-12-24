@@ -77,7 +77,6 @@ internal sealed class FakeSessionView : IDesktopSessionView
     internal int CloseCalls { get; private set; }
     internal int ShowCalls { get; private set; }
     public bool IsVisible { get; private set; }
-    public Size? AvailableDesktopSize { get; set; }
     public Size? ReportedDesktopSize { get; set; }
     public IRdpSessionClient RdpHost => Client;
     public event EventHandler? VisibilityChanged;
