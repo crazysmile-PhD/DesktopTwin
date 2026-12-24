@@ -12,6 +12,46 @@ namespace DesktopTwin.Tests;
 public sealed class InputPipeStreamTests
 {
     [Fact]
+    public Task SlowReplyReusesThePendingReadAndPreservesTheNextFrame() => WithPipeAsync(async (server, client) =>
+    {
+        var status = new byte[36];
+        using var io = new InputPipeStream(server, new byte[9], status, default);
+        var reply = io.ReadReplyAsync();
+        Assert.False(reply.IsCompleted);
+        Assert.True(io.IsIoPending);
+        await client.WriteAsync(new byte[] { 17, 18, 19 });
+        Assert.Equal(3, await reply.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(new byte[] { 17, 18, 19 }, status[..3]);
+        await client.WriteAsync(new byte[33]);
+        await io.ReadExactlyAsync(status.AsMemory(3));
+        await client.WriteAsync(Enumerable.Repeat((byte)42, 36).ToArray());
+        Assert.Equal(36, await io.ReadReplyAsync());
+        Assert.All(status, value => Assert.Equal(42, value));
+        var next = io.ReadReplyAsync();
+        Assert.False(next.IsCompleted);
+        client.Dispose();
+        Assert.Equal(0, await next.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+    });
+
+    [Fact]
+    public Task CancellationDoesNotWaitForTheReplyLock() => WithPipeAsync(async (server, _) =>
+    {
+        using var stop = new CancellationTokenSource();
+        using var io = new InputPipeStream(server, new byte[9], new byte[36], stop.Token);
+        var reply = io.ReadReplyAsync();
+        Assert.False(reply.IsCompleted);
+        var gate = typeof(InputPipeStream).GetField("_gate", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(io)!;
+        var cancel = new Thread(stop.Cancel) { IsBackground = true };
+        lock (gate)
+        {
+            cancel.Start();
+            Assert.True(cancel.Join(TimeSpan.FromSeconds(5)));
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reply.AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(io.IsIoPending);
+    });
+
+    [Fact]
     public Task PendingReadResumesOnItsCompletionWorkerAndCanDisposeInline() => WithPipeAsync(async (server, client) =>
     {
         var request = new byte[9]; var status = new byte[36];

@@ -58,7 +58,8 @@ internal sealed class RdpActiveXHost : AxHost
             ApplySmartSizing,
             callback => BeginInvoke(callback),
             RefreshSmartSizing);
-        _displayRequests = new RdpDisplayRequestController(ApplyDesktopDisplay, TimeProvider.System);
+        _displayRequests = new RdpDisplayRequestController(
+            () => ConnectedState == 1, ApplyDesktopDisplay, TimeProvider.System);
         Dock = DockStyle.Fill;
     }
 
@@ -229,14 +230,16 @@ internal sealed class RdpActiveXHost : AxHost
     private object GetAdvancedSettings() => GetComProperty(GetRequiredOcx(), "AdvancedSettings7")
         ?? throw new COMException(Locale.Get("Rdp.Error.AdvancedSettings"));
 
-    internal bool UpdateDesktopDisplay(RdpDisplaySettings settings)
+    internal bool TryUpdateDesktopDisplay(RdpDisplaySettings settings, out bool needsConfirmation)
     {
-        if (!_displayReady || ConnectedState != 1) return true;
+        needsConfirmation = false;
+        if (!_displayReady) return true;
         try
         {
             if (_displayRequests.Request(settings, ReportedDesktopSize))
                 AppLog.Info($"已请求窗口桌面尺寸 {settings.DesktopSize.Width}×{settings.DesktopSize.Height}，"
                     + $"DPI={settings.ScaleFactor}%；实际尺寸等待 RDP 回调确认。");
+            needsConfirmation = _displayRequests.NeedsConfirmation(settings, ReportedDesktopSize);
             return true;
         }
         catch (Exception error) when (error is COMException or MissingMemberException

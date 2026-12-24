@@ -56,7 +56,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
             typeof(WindowResizeBehavior));
 
     private Window? _window;
-    private DispatcherTimer? _savePositionTimer;
+    private DispatcherDebounce? _savePositionTimer;
     private bool _activeSmallWindowMode;
     private bool _isApplyingPlacement;
     private HwndSource? _source;
@@ -157,11 +157,8 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
         _window.LocationChanged += OnWindowLocationChanged;
         _window.IsVisibleChanged += OnWindowIsVisibleChanged;
         _window.Closing += OnWindowClosing;
-        _savePositionTimer = new DispatcherTimer(DispatcherPriority.Background, _window.Dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(300)
-        };
-        _savePositionTimer.Tick += OnSavePositionTimerTick;
+        _savePositionTimer = new DispatcherDebounce(
+            _window.Dispatcher, TimeSpan.FromMilliseconds(300), CorrectAndSavePosition);
         _source = HwndSource.FromHwnd(new WindowInteropHelper(_window).Handle);
         _source?.AddHook(WindowProc);
         _isApplyingPlacement = true;
@@ -171,12 +168,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
     private void DetachWindow()
     {
         SaveActiveWindowPosition();
-        if (_savePositionTimer is not null)
-        {
-            _savePositionTimer.Stop();
-            _savePositionTimer.Tick -= OnSavePositionTimerTick;
-            _savePositionTimer = null;
-        }
+        _savePositionTimer = null;
 
         if (_window is not null)
         {
@@ -277,8 +269,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
             return;
         }
 
-        _savePositionTimer.Stop();
-        _savePositionTimer.Start();
+        _savePositionTimer.Queue();
     }
 
     private void OnWindowIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -298,9 +289,8 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
         SaveActiveWindowPosition();
     }
 
-    private void OnSavePositionTimerTick(object? sender, EventArgs e)
+    private void CorrectAndSavePosition()
     {
-        _savePositionTimer?.Stop();
         CorrectCurrentPosition(fitWindow: false);
         SaveActiveWindowPosition();
     }

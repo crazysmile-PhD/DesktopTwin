@@ -17,6 +17,41 @@ namespace DesktopTwin.Tests;
 public sealed class DesktopViewportTests
 {
     [Theory]
+    [InlineData(300)]
+    [InlineData(6000)]
+    public void RepeatedChangesPostOneOperationAndWaitForTheLastChange(int milliseconds) => RunOnSta(() =>
+    {
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        var time = new ManualSessionTime();
+        var delay = TimeSpan.FromMilliseconds(milliseconds);
+        var calls = 0;
+        var posted = 0;
+        var aborted = 0;
+        var timer = new DispatcherDebounce(dispatcher, delay, () => calls++, time);
+        dispatcher.Hooks.OperationPosted += (_, _) => posted++;
+        dispatcher.Hooks.OperationAborted += (_, _) => aborted++;
+
+        timer.Queue();
+        time.Advance(delay - TimeSpan.FromMilliseconds(1));
+        for (var i = 0; i < 999; i++) timer.Queue();
+        Assert.Equal(1, posted);
+        Assert.Equal(0, aborted);
+
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        timer.Tick();
+        Assert.Equal(0, calls);
+        time.Advance(delay - TimeSpan.FromMilliseconds(1));
+        timer.Tick();
+        Assert.Equal(1, calls);
+
+        timer.Queue();
+        timer.Stop();
+        time.Advance(delay);
+        timer.Tick();
+        Assert.Equal(1, calls);
+    });
+
+    [Theory]
     [InlineData(960, 1000, 16, 9, 960, 540, 0, 230)]
     [InlineData(2560, 1080, 16, 9, 1920, 1080, 320, 0)]
     [InlineData(960, 1000, 16, 10, 960, 600, 0, 200)]

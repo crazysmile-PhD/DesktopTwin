@@ -12,8 +12,12 @@ namespace DesktopTwin.Services;
 
 internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTaskSource
 {
+    private enum Operation { Write, Read, ReadReply }
+    private const uint ReplyWaitMilliseconds = 1;
+    private const int IoPending = 997;
     private readonly object _gate = new();
     private readonly ManualResetEvent _completion = new(false);
+    private readonly IntPtr _completionHandle;
     private readonly byte[] _request, _status;
     private readonly CancellationToken _stop;
     private readonly SafePipeHandle _pipeHandle;
@@ -39,6 +43,7 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
             if (!pipe.IsConnected || !pipe.IsAsync) throw new ArgumentException("A connected overlapped pipe is required.", nameof(pipe));
             _pipeHandle.DangerousAddRef(ref _handleOwned);
             _handle = _pipeHandle.DangerousGetHandle();
+            _completionHandle = _completion.SafeWaitHandle.DangerousGetHandle();
             _requestPin = GCHandle.Alloc(request, GCHandleType.Pinned);
             _statusPin = GCHandle.Alloc(status, GCHandleType.Pinned);
             _requestAddress = _requestPin.AddrOfPinnedObject();
@@ -46,7 +51,7 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
             _overlapped = Marshal.AllocHGlobal(Marshal.SizeOf<OverlappedData>());
             Marshal.StructureToPtr(new OverlappedData
             {
-                Event = new IntPtr(_completion.SafeWaitHandle.DangerousGetHandle().ToInt64() | 1)
+                Event = new IntPtr(_completionHandle.ToInt64() | 1)
             }, _overlapped, false);
             _context = GCHandle.Alloc(this, GCHandleType.Weak);
             _wait = (createWait ?? CreateWait)(Marshal.GetFunctionPointerForDelegate(Callback), GCHandle.ToIntPtr(_context));
@@ -60,19 +65,24 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
     internal static bool IsIoWorker => _completingIo || Thread.CurrentThread.IsThreadPoolThread;
     internal bool IsIoPending { get { lock (_gate) return _inOperation; } }
 
+    internal ValueTask<int> ReadReplyAsync() => ReadCore(_status, Operation.ReadReply, _stop);
+
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        => ReadCore(buffer, Operation.Read, cancellationToken);
+
+    private ValueTask<int> ReadCore(ReadOnlyMemory<byte> buffer, Operation operation, CancellationToken cancellationToken)
     {
-        var pending = Begin(buffer, false, cancellationToken, out var bytes, out var version);
+        var pending = Begin(buffer, operation, cancellationToken, out var bytes, out var version);
         return pending ? new ValueTask<int>(this, version) : ValueTask.FromResult(bytes);
     }
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        var pending = Begin(buffer, true, cancellationToken, out _, out var version);
+        var pending = Begin(buffer, Operation.Write, cancellationToken, out _, out var version);
         return pending ? new ValueTask(this, version) : ValueTask.CompletedTask;
     }
 
-    private bool Begin(ReadOnlyMemory<byte> buffer, bool writing, CancellationToken token, out int bytes, out short version)
+    private bool Begin(ReadOnlyMemory<byte> buffer, Operation operation, CancellationToken token, out int bytes, out short version)
     {
         lock (_gate)
         {
@@ -80,6 +90,7 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
             if (_inOperation || _awaitingResult) throw new InvalidOperationException("Input IO must be serialized and consumed once.");
             if (token.CanBeCanceled && token != _stop) throw new ArgumentException("IO must use the transport token.", nameof(token));
             _stop.ThrowIfCancellationRequested();
+            var writing = operation == Operation.Write;
             if (!MemoryMarshal.TryGetArray(buffer, out var segment) || segment.Array != (writing ? _request : _status))
                 throw new ArgumentException("IO requires transport-owned buffers.", nameof(buffer));
             bytes = 0; version = 0;
@@ -92,13 +103,19 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
             var success = writing ? WriteFile(_handle, address, _length, IntPtr.Zero, _overlapped)
                 : ReadFile(_handle, address, _length, IntPtr.Zero, _overlapped);
             var error = success ? 0 : Marshal.GetLastWin32Error();
-            if (error == 997)
+            if (error == IoPending)
             {
-                _source.Reset();
-                _awaitingResult = true;
-                version = _source.Version;
-                SetThreadpoolWait(_wait, _completion.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero);
-                return true;
+                // CancelIoEx may have run before submission. The registration drains before the handles are released.
+                if (_stop.IsCancellationRequested) CancelPending();
+                if (operation != Operation.ReadReply || WaitForSingleObject(_completionHandle, ReplyWaitMilliseconds) != 0)
+                {
+                    _source.Reset();
+                    _awaitingResult = true;
+                    version = _source.Version;
+                    SetThreadpoolWait(_wait, _completionHandle, IntPtr.Zero);
+                    return true;
+                }
+                error = 0;
             }
             _inOperation = false;
             if (error == 0 && !GetOverlappedResult(_handle, _overlapped, out bytes, false)) error = Marshal.GetLastWin32Error();
@@ -141,10 +158,7 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
         else _source.SetException(failure);
     }
 
-    private void CancelPending()
-    {
-        lock (_gate) { if (_inOperation) CancelIoEx(_handle, _overlapped); }
-    }
+    private void CancelPending() => CancelIoEx(_handle, _overlapped);
 
     private static void CancelCallback(object? state) { if (state is InputPipeStream owner) owner.CancelPending(); }
 
@@ -156,7 +170,7 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
             if (_disposed) return;
             _disposed = true;
             pending = _inOperation;
-            if (pending) CancelIoEx(_handle, _overlapped);
+            if (pending) CancelPending();
         }
         _cancellation.Dispose();
         if (pending) { _completion.WaitOne(); CompletePending(disposing); }
@@ -231,6 +245,8 @@ internal sealed class InputPipeStream : Stream, IValueTaskSource<int>, IValueTas
     private static extern void CloseThreadpoolWait(IntPtr wait);
     [DllImport("kernel32.dll")]
     private static extern void DisassociateCurrentThreadFromCallback(IntPtr instance);
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadFile(IntPtr file, IntPtr bytes, int count, IntPtr read, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError = true)]
