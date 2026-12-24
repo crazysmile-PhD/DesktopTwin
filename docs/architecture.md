@@ -35,7 +35,9 @@ App 提供视窗工厂并保留具体 MainWindow 引用。会话服务只使用 
 
 默认的 `AutomaticDesktopSize` 根据内容区物理像素和本机 DPI 计算 `RdpDisplaySettings`，初次连接即使用该尺寸；联机变化通过 300 毫秒合并的 `UpdateSessionDisplaySettings` 请求处理，不触发设置重连。日志区分请求接受和 `OnRemoteDesktopSizeChange` 确认；界面始终按回报的实际尺寸显示，拒绝或两秒内未确认时提示一次。不会因为尺寸更新失败自动断开或注销。接口依据为微软的 [UpdateSessionDisplaySettings](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/mt703457(v=vs.85)) 和 [缩放属性](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property)。
 
-`RdpDisplayRequestController` 只缓存原生调用接受的请求。相同请求在两秒确认窗口内合并；确认缺失后允许后续窗口事件重试，已经确认且实际尺寸未变时继续去重。COM 失败会清除缓存，连接开始和登录完成时重置。时间由 `TimeProvider` 注入，回归测试不连接真实子会话。
+`RdpDisplayRequestController` 只缓存原生调用接受的请求。相同请求在两秒确认窗口内合并；确认缺失后允许后续窗口事件重试，已经确认且实际尺寸未变时继续去重。COM 失败会清除缓存，连接开始和登录完成时重置。只有需要提交新请求时才通过 COM 检查连接。回报尺寸吻合后取消确认计时，如果两秒内尺寸又变回旧值，则重新等待确认，期间避免重复提交。
+
+`DispatcherDebounce` 用单调时钟记录最后一次事件。计时器启用时，连续事件只更新时间戳。回调若早于最后一次事件的截止时间，就等完剩余时间再执行。桌面尺寸、确认提示、窗口位置保存和全屏工具栏分别保留自己的计时器和延迟。
 
 固定分辨率继续使用 `SmartSizing` 控制等比重采样或 1:1 显示。`WindowPlacement` 在物理像素坐标中处理工作区边界，允许其他显示器合法的负坐标。启动先恢复已有位置，再约束整个窗口；`WM_MOVING` 在拖动矩形生效前保留完整标题栏，显示器/DPI 改变与隐藏恢复也会检查位置。
 
@@ -113,21 +115,21 @@ UI 的连续采样只续租，授权改变才唤醒通道，不重复排队 Rese
 
 唤醒通知与输入队列分开：`InputWakeSignal` 只有一个读取者，使用容量 1 的 Channel 合并重复通知，已入队的输入仍由原来的 128 槽队列保序保存。重复状态请求只在标志从 0 变为 1 时唤醒，满通知缓冲不会以异常去重。一个复用的单次计时器取代每次等待创建的超时任务；活动循环按距上次交换的剩余时间重新设置它，撤权后停用。旧计时器回调即使已排队，也只提供一次通知，循环仍复核租约与交换截止时间。通知不允许在生产者线程同步执行后续 IO。
 
-通知读取不另建逐次取消注册；关闭先取消 IO，再显式唤醒唯一读取者，循环醒来先检查停止标志。`Completion` 表示收发循环已结束，资源在其后释放。`RelativeInputTransport.ExchangeAsync` 返回只消费一次的 ValueTask，并使用运行时的池化异步方法构建器；同步完成与实际挂起都保留写入、完整回复、身份检查的串行顺序。写入和全部分段读取共享一个 1 秒截止时间，取消或超时后不续用通道。编解码仍使用 BCL 完整帧读取，不新增并行 IO 循环。
+通知读取不另建逐次取消注册；关闭先取消 IO，再显式唤醒唯一读取者，循环醒来先检查停止标志。`Completion` 表示收发循环已结束，资源在其后释放。`RelativeInputTransport.ExchangeAsync` 返回只消费一次的 ValueTask，并使用运行时的池化异步方法构建器；同步完成与实际挂起都保留写入、完整回复、身份检查的串行顺序。写入和全部分段读取共享一个 1 秒截止时间，取消或超时后不续用通道。首读返回零字节按 EOF 处理，分段回复由 BCL 的 `ReadExactlyAsync` 继续读满剩余部分。
 
 主端和 Framework 接收端共用小端固定帧编解码：请求 9 字节、状态 36 字节、握手 12 字节，协议版本仍为 1。接收端在复用缓冲中完整读取一帧，分段读取和 EOF 都显式处理；删除中间内存流、BinaryReader/BinaryWriter 包装及逐字段读取。主端直接等待传输并发布状态，不再为每次交换包一层异步方法。
 
 `InputWakeSignal` 持有同一 TimeProvider 的单调时间和复用计时器；授权发布者与收发循环从这里读取毫秒数，避免不同精度／起点造成心跳余量反复检查或授权期限错位。名义心跳间隔仍为 50 ms，UI 授权仍为 250 ms，接收端仍使用 1500 ms 看门狗。已有通知直接消费，生产者通知停用旧超时；计时回调在锁内检查当前截止，旧回调不唤醒空闲或提前完成较新的等待。单读者 ValueTask 源合并通知；生产者完成等待时仍异步排队，计时到期则直接在现有托管计时器工作线程上接续收发，省去 Channel 的第二次排队。结果消费一次后才能复用；发布结果前结束旧计时状态，允许续体内重新等待或释放。
 
-主端握手仍使用 BCL 管道；首次交换后，`RelativeInputTransport` 为已连接的异步管道创建 `InputPipeStream`，其他 Stream 继续沿用既有路径。适配器借用调用者的 SafePipeHandle 引用，固定钉住传输者自有的请求／回复数组，复用一块 OVERLAPPED、一个完成事件和一个 Windows 线程池等待对象。事件句柄低位抑制该操作的 IOCP 通知，避免在原有完成回调之后再排队续体；同步完成直接返回，挂起操作注册该完成事件并返回只消费一次的 ValueTask。原生等待回调完成状态后直接接续串行循环，输入通知仍禁止在生产者线程运行 IO。传输层仅把任意外部线程交接到托管线程池；事件式 IO 不能由随后退出的短生命周期线程发起。托管池线程和原生完成回调内直接继续，正常查询不逐次交接。
+主端握手仍使用 BCL 管道；首次交换后，`RelativeInputTransport` 为已连接的异步管道创建 `InputPipeStream`，其他 Stream 继续沿用既有路径。适配器借用调用者的 SafePipeHandle 引用，固定钉住传输者自有的请求／回复数组，复用一块 OVERLAPPED、一个完成事件和一个 Windows 线程池等待对象。事件句柄低位抑制该操作的 IOCP 通知，避免在原有完成回调之后再排队续体；同步完成直接返回。状态帧首读挂起时，工作线程先对同一个手动复位事件调用一次 [WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject)，请求等待 1 ms。实际时间取决于 Windows 的计时精度和调度。事件已完成就直接取结果，其他情况为同一笔 IO 注册原生等待，不重复提交读请求。挂起的写入和后续分段读取直接注册原生等待。原生等待回调完成状态后直接接续串行循环，输入通知仍禁止在生产者线程运行 IO。传输层仅把任意外部线程交接到托管线程池；事件式 IO 不能由随后退出的短生命周期线程发起。托管池线程和原生完成回调内直接继续，正常查询不逐次交接。
 
-每连接只为永久的传输取消令牌注册一次取消动作。停止／超时取消当前原生 IO，完成事件排空后才能复用或释放 OVERLAPPED 与钉住缓冲；尚未消费的结果也禁止下一次 IO。关闭可与完成竞态，只有一次完成者发布结果。原生回调在接续调用者之前解除等待关联，允许续体内关闭自身；它在发布结果后不再访问旧操作的原生存储。适配器释放等待、上下文、缓冲和借用引用，原管道仍由会话持有。会话收发循环退出时先释放适配器的借用引用，再关闭原管道；即使上层尚未显式 Dispose，会话失败也立即向对端呈现 EOF。相关依据：[IOCP 低位约定](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus)、[SetThreadpoolWait](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-setthreadpoolwait) 与 [等待回调排空](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpoolwaitcallbacks)。
+每连接只为永久的传输取消令牌注册一次取消动作。停止或超时直接对本次 OVERLAPPED 调用 [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)，取消回调不等待提交锁。提交返回挂起后再检查取消令牌，覆盖取消早于提交的竞态。释放句柄前先[注销并排空取消回调](https://learn.microsoft.com/en-us/dotnet/api/system.threading.cancellationtokenregistration.dispose)。完成事件排空后才能复用或释放 OVERLAPPED 与钉住缓冲；尚未消费的结果也禁止下一次 IO。关闭可与完成竞态，只有一次完成者发布结果。原生回调在接续调用者之前解除等待关联，允许续体内关闭自身；它在发布结果后不再访问旧操作的原生存储。适配器释放等待、上下文、缓冲和借用引用，原管道仍由会话持有。会话收发循环退出时先释放适配器的借用引用，再关闭原管道；即使上层尚未显式 Dispose，会话失败也立即向对端呈现 EOF。相关依据：[IOCP 低位约定](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus)、[SetThreadpoolWait](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-setthreadpoolwait) 与 [等待回调排空](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpoolwaitcallbacks)。
 
 `InputExchangeDeadline` 每连接持有一个 Windows 线程池单次计时器和一个链接的取消来源。交换开始时记录单调截止时间，完成后以空 due time 停止安排回调，避免反复停用托管计时器后残留的计时器队列空唤醒。已排队的旧回调仍在锁内复核当前期限；真正到期先标记永久失效，再取消 IO，不能跨到下次交换。弱引用上下文允许空闲所有者回收；另一个复用的强引用句柄只在计时期间保留所有者，防止 GC 回收尚未完成的异步取消链。完成、到期和处置都在同一把锁内解除强引用，不增加逐交换分配。SafeHandle 依次停用、排空、关闭计时器并释放两个上下文句柄。回调在执行取消前解除与原生计时器的关联，防止 IO 内联完成并释放计时器时等待自身；这时上下文已读入强局部变量，后续只检查受锁保护的所有者状态。相关契约见 [SetThreadpoolTimer](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-setthreadpooltimer)、[回调排空](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpooltimercallbacks) 与 [解除回调关联](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-disassociatecurrentthreadfromcallback)。
 
 Framework 接收端的 `ReceiverPipeStream` 继续使用 overlapped 管道，由原来的单个接收线程串行读写；每连接固定两个已钉住的缓冲、一个完成事件和一块 OVERLAPPED 存储，握手复用状态缓冲的前 12 字节。事件句柄低位按 Win32 契约设置，抑制该句柄上的 IOCP 通知，直接等待内核完成；不再进入 Framework 的逐次 APM 结果、等待对象及完成回调路径。读写只能使用自有缓冲，分段读与短写按实际字节数推进。
 
-接收端专用 IO 线程用 `WaitForSingleObject(INFINITE)` 等待尚未完成的操作，同步完成直接取结果；不经过完成事件的托管 `WaitOne` 或同步上下文等待回调。事件原始句柄只在连接时读取一次，并由原事件对象持有；取消仍调用 CancelIoEx 并关闭管道，释放存储前继续等待当前操作排空。该线程只处理协议与原生输入，不承担窗口或 COM 消息分发；此等待方式不用于 UI 线程。依据：[原生单对象等待](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) 与 [overlapped 完成结果](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getoverlappedresult)。
+接收端专用 IO 线程用 `WaitForSingleObject(INFINITE)` 等待尚未完成的操作，同步完成在提交锁内直接取结果。只有挂起操作占用待完成状态，此时释放锁等待，唤醒后在同一把锁内清除状态并读取结果。等待不经过完成事件的托管 `WaitOne` 或同步上下文等待回调。事件原始句柄只在连接时读取一次，并由原事件对象持有；取消仍调用 CancelIoEx 并关闭管道，释放存储前继续等待当前操作排空。该线程只处理协议与原生输入，不承担窗口或 COM 消息分发；此等待方式不用于 UI 线程。依据：[原生单对象等待](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) 与 [overlapped 完成结果](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getoverlappedresult)。
 
 ReadFile／WriteFile 在开始操作时会复位 OVERLAPPED 的完成事件，因此接收端不再额外调用 ResetEvent；仍保留手动复位事件、串行操作和取消排空。真实管道回归先完成一次读取，再验证下一次读取不会消费旧完成状态。依据：[OVERLAPPED 的 hEvent 契约](https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-overlapped)。
 

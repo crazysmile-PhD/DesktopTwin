@@ -39,8 +39,8 @@ internal sealed class RelativeInputPump(RelativeInputTransport transport, InputP
                 armed = allowed;
                 exchangedAt = _now();
                 exchanged = true;
+                if (queue.RevocationVersion != acknowledgedRevocation) continue;
             }
-            if (queue.RevocationVersion != acknowledgedRevocation) continue;
             if (!armed)
             {
                 if (_now() < leaseUntil()) continue;
@@ -71,7 +71,6 @@ internal sealed class RelativeInputPump(RelativeInputTransport transport, InputP
             {
                 publish(await transport.ExchangeAsync(new(InputOperation.Heartbeat, armed ? 1 : 0), sessionId).ConfigureAwait(false));
                 exchangedAt = _now();
-                exchanged = true;
             }
             if (stop.IsCancellationRequested) break;
             var wait = armed ? (int)Math.Clamp(HeartbeatMilliseconds - (_now() - exchangedAt), 0, HeartbeatMilliseconds)

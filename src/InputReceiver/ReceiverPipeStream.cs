@@ -89,48 +89,38 @@ namespace DesktopTwinInputReceiver
 
         private int Transfer(bool write, IntPtr address, int count)
         {
-            int error;
             lock (_gate)
             {
                 ThrowIfStopped();
                 if (_inOperation) throw new InvalidOperationException("Receiver IO must be serialized.");
+                Marshal.WriteIntPtr(_overlapped, 0, IntPtr.Zero);
+                Marshal.WriteIntPtr(_overlapped, IntPtr.Size, IntPtr.Zero);
+                var success = write ? WriteFile(_handle, address, count, IntPtr.Zero, _overlapped)
+                    : ReadFile(_handle, address, count, IntPtr.Zero, _overlapped);
+                if (success) return GetResult(write);
+                var error = Marshal.GetLastWin32Error();
+                if (error != 997) return Failure(write, error);
                 _inOperation = true;
                 _writing = write;
-                try
-                {
-                    Marshal.WriteIntPtr(_overlapped, 0, IntPtr.Zero);
-                    Marshal.WriteIntPtr(_overlapped, IntPtr.Size, IntPtr.Zero);
-                    var success = write ? WriteFile(_handle, address, count, IntPtr.Zero, _overlapped)
-                        : ReadFile(_handle, address, count, IntPtr.Zero, _overlapped);
-                    error = success ? 0 : Marshal.GetLastWin32Error();
-                }
-                catch { _inOperation = false; throw; }
             }
-            try
+            var completed = WaitForSingleObject(_completionHandle, uint.MaxValue) == 0;
+            var waitError = completed ? 0 : Marshal.GetLastWin32Error();
+            lock (_gate)
             {
-                if (error == 997)
-                {
-                    if (WaitForSingleObject(_completionHandle, uint.MaxValue) != 0)
-                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Receiver pipe completion wait failed.");
-                }
-                else if (error != 0) return Failure(write, error);
-                lock (_gate)
-                {
-                    ThrowIfStopped();
-                    int transferred;
-                    if (!GetOverlappedResult(_handle, _overlapped, out transferred, false))
-                        return Failure(write, Marshal.GetLastWin32Error());
-                    return transferred;
-                }
+                _inOperation = false;
+                if (_disposeWaiting) Monitor.PulseAll(_gate);
+                if (!completed) throw new Win32Exception(waitError, "Receiver pipe completion wait failed.");
+                ThrowIfStopped();
+                return GetResult(write);
             }
-            finally
-            {
-                lock (_gate)
-                {
-                    _inOperation = false;
-                    if (_disposeWaiting) Monitor.PulseAll(_gate);
-                }
-            }
+        }
+
+        private int GetResult(bool write)
+        {
+            int transferred;
+            if (!GetOverlappedResult(_handle, _overlapped, out transferred, false))
+                return Failure(write, Marshal.GetLastWin32Error());
+            return transferred;
         }
 
         private static int Failure(bool write, int error)

@@ -35,7 +35,11 @@ internal sealed class RelativeInputTransport : IDisposable
         {
             RelativeInputProtocol.WritePacket(_requestBytes, packet);
             await io.WriteAsync(_requestBytes, _deadline.Token).ConfigureAwait(false);
-            await io.ReadExactlyAsync(_statusBytes, _deadline.Token).ConfigureAwait(false);
+            var received = io is InputPipeStream pipe ? await pipe.ReadReplyAsync().ConfigureAwait(false)
+                : await io.ReadAsync(_statusBytes, _deadline.Token).ConfigureAwait(false);
+            if (received == 0) throw new EndOfStreamException();
+            if (received < _statusBytes.Length)
+                await io.ReadExactlyAsync(_statusBytes.AsMemory(received), _deadline.Token).ConfigureAwait(false);
             var status = RelativeInputStatus.Read(_statusBytes);
             if (status.SessionId != sessionId) throw new IOException("Input receiver session changed.");
             return status;

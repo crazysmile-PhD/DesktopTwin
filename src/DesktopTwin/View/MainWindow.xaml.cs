@@ -50,15 +50,16 @@ public partial class MainWindow : FluentWindow
     private double _maxWidthBeforeFullscreen;
     private double _minHeightBeforeFullscreen;
     private double _maxHeightBeforeFullscreen;
-    private DispatcherTimer? _barAutoHideTimer;
+    private DispatcherDebounce? _barAutoHideTimer;
     private DispatcherTimer? _cursorWatchTimer;
-    private DispatcherTimer? _displayResizeTimer;
+    private readonly DispatcherDebounce _displayResizeTimer;
     private bool _displayResizeFailureNotified;
-    private DispatcherTimer? _displayConfirmationTimer;
+    private readonly DispatcherDebounce _displayConfirmationTimer;
     private System.Drawing.Size? _pendingDisplaySize;
 
     private bool _notificationReopenPending;
     private HwndSource? _windowSource;
+    private IntPtr WindowHandle => (_windowSource ?? PresentationSource.FromVisual(this) as HwndSource)?.Handle ?? IntPtr.Zero;
 
     internal RdpActiveXHost RdpHost { get; } = new();
     internal RelativeInputController RelativeInput { get; }
@@ -86,16 +87,9 @@ public partial class MainWindow : FluentWindow
             _rdpContainer = new RdpControlContainer(RdpHost);
             RdpFormsHost.Child = _rdpContainer;
         }
-        _displayResizeTimer = new DispatcherTimer(DispatcherPriority.Background)
-        {
-            Interval = TimeSpan.FromMilliseconds(300)
-        };
-        _displayResizeTimer.Tick += OnDisplayResizeTick;
-        _displayConfirmationTimer = new DispatcherTimer(DispatcherPriority.Background)
-        {
-            Interval = RdpDisplayRequestController.ConfirmationTimeout
-        };
-        _displayConfirmationTimer.Tick += OnDisplayConfirmationTick;
+        _displayResizeTimer = new DispatcherDebounce(Dispatcher, TimeSpan.FromMilliseconds(300), ResizeDesktop);
+        _displayConfirmationTimer = new DispatcherDebounce(
+            Dispatcher, RdpDisplayRequestController.ConfirmationTimeout, CheckDisplayConfirmation);
         DesktopArea.SizeChanged += OnDesktopAreaSizeChanged;
         RdpHost.LoginCompleted += OnDisplayLoginCompleted;
         RelativeInput = new RelativeInputController(this, settings, childSessionService);
@@ -156,9 +150,8 @@ public partial class MainWindow : FluentWindow
         StopCursorWatch();
         HideFullscreenBar();
         if (_cursorWatchTimer is not null) _cursorWatchTimer.Tick -= OnCursorWatchTick;
-        if (_barAutoHideTimer is not null) _barAutoHideTimer.Tick -= OnBarAutoHideTick;
-        _displayResizeTimer?.Stop();
-        _displayConfirmationTimer?.Stop();
+        _displayResizeTimer.Stop();
+        _displayConfirmationTimer.Stop();
         DesktopArea.SizeChanged -= OnDesktopAreaSizeChanged;
         RdpHost.LoginCompleted -= OnDisplayLoginCompleted;
         RelativeInput.Dispose();
@@ -183,8 +176,7 @@ public partial class MainWindow : FluentWindow
     {
         if (_windowSource is null)
         {
-            var handle = new WindowInteropHelper(this).Handle;
-            _windowSource = HwndSource.FromHwnd(handle);
+            _windowSource = PresentationSource.FromVisual(this) as HwndSource;
             _windowSource?.AddHook(OnWindowMessage);
         }
         QueueDisplayResize();
@@ -203,42 +195,53 @@ public partial class MainWindow : FluentWindow
     private void OnDisplayLoginCompleted(object? sender, EventArgs e)
     {
         _displayResizeFailureNotified = false;
+        CancelDisplayConfirmation();
         QueueDisplayResize();
     }
+
+    private bool CanResizeDesktop =>
+        _settings.Current.Session.AutomaticDesktopSize && IsVisible && WindowState != WindowState.Minimized;
 
     private void QueueDisplayResize()
     {
         RdpHost.DesktopScaleFactor = RdpDisplaySettings.GetScaleFactor(VisualTreeHelper.GetDpi(this).DpiScaleX);
-        if (_displayResizeTimer is null) return;
-        _displayResizeTimer.Stop();
-        if (_settings.Current.Session.AutomaticDesktopSize && IsVisible && WindowState != WindowState.Minimized)
-            _displayResizeTimer.Start();
+        if (CanResizeDesktop)
+            _displayResizeTimer.Queue();
+        else
+            _displayResizeTimer.Stop();
     }
 
-    private void OnDisplayResizeTick(object? sender, EventArgs e)
+    private void ResizeDesktop()
     {
-        _displayResizeTimer?.Stop();
-        if (!_settings.Current.Session.AutomaticDesktopSize || !IsVisible || WindowState == WindowState.Minimized) return;
+        if (!CanResizeDesktop) return;
         RdpHost.SetSmartSizing(true);
         var settings = GetWindowDisplaySettings();
-        if (!RdpHost.UpdateDesktopDisplay(settings))
+        if (!RdpHost.TryUpdateDesktopDisplay(settings, out var needsConfirmation))
         {
             NotifyDisplayResizeFailure();
             return;
         }
-        if (RdpHost.ConnectedState != 1 || RdpHost.ReportedDesktopSize == settings.DesktopSize) return;
-        _pendingDisplaySize = settings.DesktopSize;
-        _displayConfirmationTimer?.Stop();
-        _displayConfirmationTimer?.Start();
+        if (needsConfirmation)
+        {
+            _pendingDisplaySize = settings.DesktopSize;
+            _displayConfirmationTimer.Queue();
+        }
+        else CancelDisplayConfirmation();
     }
 
-    private void OnDisplayConfirmationTick(object? sender, EventArgs e)
+    private void CancelDisplayConfirmation()
     {
-        _displayConfirmationTimer?.Stop();
-        if (_settings.Current.Session.AutomaticDesktopSize && RdpHost.ConnectedState == 1
-            && _pendingDisplaySize is { } size && RdpHost.ReportedDesktopSize != size)
-            NotifyDisplayResizeFailure();
+        _displayConfirmationTimer.Stop();
         _pendingDisplaySize = null;
+    }
+
+    private void CheckDisplayConfirmation()
+    {
+        var pending = _pendingDisplaySize;
+        _pendingDisplaySize = null;
+        if (pending is { } size && RdpHost.ReportedDesktopSize != size
+            && _settings.Current.Session.AutomaticDesktopSize && RdpHost.ConnectedState == 1)
+            NotifyDisplayResizeFailure();
     }
 
     private void NotifyDisplayResizeFailure()
@@ -360,7 +363,7 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        if (!WindowNativeMethods.TryGetWindowRect(new WindowInteropHelper(this).Handle, out var bounds)) return;
+        if (!WindowNativeMethods.TryGetWindowRect(WindowHandle, out var bounds)) return;
         _boundsBeforeFullscreen = System.Drawing.Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
         _styleBeforeFullscreen = WindowStyle;
         _resizeBeforeFullscreen = ResizeMode;
@@ -445,7 +448,7 @@ public partial class MainWindow : FluentWindow
 
             WindowState = WindowState.Normal;
             var bounds = WindowPlacement.ConstrainToScreens(_boundsBeforeFullscreen, true);
-            WindowNativeMethods.SetWindowBounds(new WindowInteropHelper(this).Handle,
+            WindowNativeMethods.SetWindowBounds(WindowHandle,
                 bounds.Left, bounds.Top, bounds.Width, bounds.Height);
         }
         finally
@@ -461,14 +464,15 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        if (!WindowNativeMethods.TryGetMonitorRect(new WindowInteropHelper(this).Handle, out var monitor))
+        var handle = WindowHandle;
+        if (!WindowNativeMethods.TryGetMonitorRect(handle, out var monitor))
         {
             return;
         }
 
-        if (WindowNativeMethods.TryGetWindowRect(new WindowInteropHelper(this).Handle, out var current)
+        if (WindowNativeMethods.TryGetWindowRect(handle, out var current)
             && current.Equals(monitor)) return;
-        WindowNativeMethods.SetWindowBounds(new WindowInteropHelper(this).Handle,
+        WindowNativeMethods.SetWindowBounds(handle,
             monitor.Left, monitor.Top, monitor.Right - monitor.Left, monitor.Bottom - monitor.Top);
         QueueFullscreenBarPlacement();
     }
@@ -500,6 +504,8 @@ public partial class MainWindow : FluentWindow
 
     private void OnDesktopSizeChanged(object? sender, EventArgs e)
     {
+        if (_pendingDisplaySize is { } size && RdpHost.ReportedDesktopSize == size)
+            CancelDisplayConfirmation();
         QueueDisplayResize();
     }
 
@@ -602,22 +608,15 @@ public partial class MainWindow : FluentWindow
             QueueFullscreenBarPlacement();
         }
 
-        if (_barAutoHideTimer is null)
-        {
-            _barAutoHideTimer = new DispatcherTimer(DispatcherPriority.Background)
-            {
-                Interval = TimeSpan.FromSeconds(FullscreenBarAutoHideSeconds)
-            };
-            _barAutoHideTimer.Tick += OnBarAutoHideTick;
-        }
-        _barAutoHideTimer.Stop();
-
         if (_barPinned || FullscreenBarPopup.Child?.IsMouseOver == true)
         {
+            _barAutoHideTimer?.Stop();
             return;
         }
 
-        _barAutoHideTimer.Start();
+        _barAutoHideTimer ??= new DispatcherDebounce(
+            Dispatcher, TimeSpan.FromSeconds(FullscreenBarAutoHideSeconds), AutoHideFullscreenBar);
+        _barAutoHideTimer.Queue();
     }
 
     private void QueueFullscreenBarPlacement()
@@ -638,14 +637,9 @@ public partial class MainWindow : FluentWindow
 
     private void OnFullscreenBarMouseLeave(object sender, MouseEventArgs e) => ShowFullscreenBar();
 
-    private void OnBarAutoHideTick(object? sender, EventArgs e)
+    private void AutoHideFullscreenBar()
     {
-        _barAutoHideTimer?.Stop();
-
-        if (!_barPinned)
-        {
-            HideFullscreenBar();
-        }
+        if (!_barPinned) HideFullscreenBar();
     }
 
     private void HideFullscreenBar()
@@ -685,16 +679,13 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        var handle = new WindowInteropHelper(this).Handle;
-        if (!WindowNativeMethods.TryGetWindowRect(handle, out var rect))
+        if (!WindowNativeMethods.TryGetWindowRect(WindowHandle, out var rect))
         {
             return;
         }
 
-        var insideHorizontally = x >= rect.Left && x < rect.Right;
-        var nearTop = y >= rect.Top && y < rect.Top + FullscreenBarHotZone * VisualTreeHelper.GetDpi(this).DpiScaleY;
-
-        if (!insideHorizontally || !nearTop)
+        if (x < rect.Left || x >= rect.Right || y < rect.Top
+            || y >= rect.Top + FullscreenBarHotZone * VisualTreeHelper.GetDpi(this).DpiScaleY)
         {
             return;
         }
