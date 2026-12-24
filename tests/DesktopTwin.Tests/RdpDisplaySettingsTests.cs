@@ -6,7 +6,10 @@ public sealed class RdpDisplaySettingsTests
 {
     [Theory]
     [InlineData(954, 1005, 1, 954, 1005, 100)]
-    [InlineData(954, 650, 1.5, 1431, 975, 150)]
+    [InlineData(954, 650, 1.5, 1430, 975, 150)]
+    [InlineData(1274, 717, 1.5, 1910, 1075, 150)]
+    [InlineData(1274, 717, 1.25, 1592, 896, 125)]
+    [InlineData(1281, 721, 1, 1280, 721, 100)]
     [InlineData(750, 450, 2, 1500, 900, 200)]
     [InlineData(200, 100, 1, 640, 480, 100)]
     [InlineData(10000, 10000, 2, 7680, 4320, 200)]

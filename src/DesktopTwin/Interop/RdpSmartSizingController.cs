@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 
 namespace DesktopTwin.Interop;
 
@@ -22,6 +23,11 @@ internal sealed class RdpSmartSizingController(
         apply(enabled);
         _appliedValue = enabled;
         return true;
+    }
+
+    internal void ScheduleDesktopRefresh(Size? desktop, Size client)
+    {
+        if (desktop != client) ScheduleRefresh();
     }
 
     internal void ScheduleRefresh()

@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Forms.Integration;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using DesktopTwin.Interop;
 using DesktopTwin.View;
@@ -154,6 +155,95 @@ public sealed class DesktopViewportTests
         AssertClose(500, child.ActualHeight);
         AssertClose(800, fixture.Window.ActualWidth);
         AssertClose(500, fixture.Window.ActualHeight);
+    });
+
+    [Fact]
+    public void ConfirmedDesktopReachesTheNativeWindowWithoutLosingAnEdgePixel() => RunOnSta(() =>
+    {
+        using var rdp = new RdpActiveXHost();
+        using var container = new RdpControlContainer(rdp);
+        using var host = new WindowsFormsHost { Child = container };
+        var viewport = new DesktopViewport { Child = host };
+        using var fixture = new WindowFixture(new Canvas { Children = { viewport } });
+        var dpi = VisualTreeHelper.GetDpi(viewport);
+        foreach (var desktop in new[] { new System.Drawing.Size(1018, 697), new System.Drawing.Size(1280, 720) })
+        {
+            viewport.Width = desktop.Width / dpi.DpiScaleX;
+            viewport.Height = desktop.Height / dpi.DpiScaleY;
+            viewport.AspectRatio = (double)desktop.Width / desktop.Height;
+            viewport.ReportedDesktopSize = desktop;
+            DrainDispatcher();
+            Assert.Equal(desktop, rdp.ClientSize);
+            Assert.Equal(desktop, container.ClientSize);
+            Assert.True(WindowNativeMethods.TryGetWindowRect(rdp.Handle, out var bounds));
+            Assert.Equal(desktop.Width, bounds.Right - bounds.Left);
+            Assert.Equal(desktop.Height, bounds.Bottom - bounds.Top);
+            Assert.Equal(0, rdp.ConnectedState);
+        }
+        host.Child = null;
+    });
+
+    [Fact]
+    public void AutomaticResolutionAndNativeControlAgreeAcrossFractionalDpi() => RunOnSta(() =>
+    {
+        foreach (var scale in new[] { 1, 1.25, 1.5, 1.75, 2 })
+        {
+            using var rdp = new RdpActiveXHost();
+            using var container = new RdpControlContainer(rdp);
+            using var host = new WindowsFormsHost { Child = container };
+            var viewport = new DesktopViewport { Child = host };
+            VisualTreeHelper.SetRootDpi(viewport, new DpiScale(scale, scale));
+            foreach (var size in new[] { new Size(1274, 717), new Size(954, 650), new Size(1365, 767), new Size(1018, 697) })
+            {
+                var target = RdpDisplaySettings.FromViewport(size.Width, size.Height, scale).DesktopSize;
+                viewport.AspectRatio = (double)target.Width / target.Height;
+                viewport.ReportedDesktopSize = target;
+                viewport.Measure(size);
+                viewport.Arrange(new Rect(size));
+                Assert.Equal(0, target.Width % 2);
+                Assert.Equal(target, rdp.ClientSize);
+                Assert.True(target.Width <= size.Width * scale && target.Height <= size.Height * scale);
+            }
+            host.Child = null;
+        }
+    });
+
+    [Fact]
+    public void SameLogicalWindowUpdatesNativeBoundsOnEveryDpiTransition() => RunOnSta(() =>
+    {
+        using var rdp = new RdpActiveXHost();
+        using var container = new RdpControlContainer(rdp);
+        using var host = new WindowsFormsHost { Child = container };
+        var viewport = new DesktopViewport { Child = host };
+        var size = new Size(1280, 720);
+        foreach (var scale in new[] { 1, 1.5, 1.25, 2, 1.75, 1 })
+        {
+            VisualTreeHelper.SetRootDpi(viewport, new DpiScale(scale, scale));
+            var pixels = new System.Drawing.Size((int)(1280 * scale), (int)(720 * scale));
+            viewport.ReportedDesktopSize = pixels;
+            viewport.Measure(size);
+            viewport.Arrange(new Rect(size));
+            Assert.Equal(pixels, rdp.ClientSize);
+            Assert.Equal(pixels, container.ClientSize);
+            Assert.Equal(size, host.RenderSize);
+        }
+        host.Child = null;
+    });
+
+    [Fact]
+    public void UnconfirmedOrMismatchedDesktopStillFitsAndCenters() => RunOnSta(() =>
+    {
+        var child = new Border();
+        var viewport = new DesktopViewport { Child = child, AspectRatio = 16d / 9d };
+        var size = new Size(960, 720);
+        foreach (var desktop in new System.Drawing.Size?[] { null, new(1920, 1080), new(640, 360), null })
+        {
+            viewport.ReportedDesktopSize = desktop;
+            viewport.Measure(size);
+            viewport.Arrange(new Rect(size));
+            Assert.Equal(new Size(960, 540), child.RenderSize);
+            Assert.Equal(new Point(0, 90), child.TranslatePoint(new Point(), viewport));
+        }
     });
 
     [Fact]

@@ -470,7 +470,7 @@ internal sealed class RdpActiveXHost : AxHost
         _connectionFailureReported = false;
         _lastConnectionDiagnostic = null;
         LoginCompleted?.Invoke(this, EventArgs.Empty);
-        _smartSizing.ScheduleRefresh();
+        _smartSizing.ScheduleDesktopRefresh(ReportedDesktopSize, ClientSize);
     }
 
     private void OnDisconnected(int disconnectReason)
@@ -925,7 +925,7 @@ internal sealed class RdpActiveXHost : AxHost
             owner.ReportedDesktopSize = size;
             AppLog.Info($"RDP 确认桌面尺寸 {width}×{height}。");
             owner.DesktopSizeChanged?.Invoke(owner, EventArgs.Empty);
-            if (owner._displayReady) owner._smartSizing.ScheduleRefresh();
+            if (owner._displayReady) owner._smartSizing.ScheduleDesktopRefresh(size, owner.ClientSize);
         }
 
         public void OnIdleTimeoutNotification()
