@@ -41,7 +41,7 @@ ActiveX 连接时读取控件的 [DeviceDpi](https://learn.microsoft.com/en-us/d
 
 窗口变化只触发本地布局，已移除动态桌面请求及确认计时器。`DispatcherDebounce` 仍用于保存窗口位置和收起全屏工具栏。连续事件只更新最后一次事件的时间戳，回调若早于截止时间则等完剩余时间。
 
-固定分辨率继续使用 `SmartSizing` 控制等比重采样或 1:1 显示。`WindowPlacement` 在物理像素坐标中处理工作区边界，允许其他显示器合法的负坐标。启动先恢复已有位置，再约束整个窗口；`WM_MOVING` 在拖动矩形生效前保留完整标题栏，显示器/DPI 改变与隐藏恢复也会检查位置。
+固定分辨率继续使用 `SmartSizing` 控制等比重采样或 1:1 显示。`WindowPlacement` 在物理像素坐标中处理工作区边界，允许其他显示器合法的负坐标。启动先恢复已有位置，再约束整个窗口；`WM_MOVING` 直接读取 RECT 的四个有符号坐标，仅在标题栏不可达、位置需要修正时写回，显示器/DPI 改变与隐藏恢复也会检查位置。
 
 全屏只管理窗口边框、显示器边界与工具栏。进入前保存物理像素坐标及尺寸约束，进入后通过原生窗口定位使用显示器完整边界；还原时共用 `WindowPlacement` 的工作区约束。窗口位置、显示器和 DPI 事件合并后重新定位，不把显示器原点直接除以当前 DPI。普通与小窗的位置保存、延迟调整在全屏的不可调整大小状态下暂停，防止全屏坐标污染持久设置。
 
@@ -101,7 +101,9 @@ ActiveX 的 [EnableAutoReconnect](https://learn.microsoft.com/en-us/windows/win3
 
 游戏相对输入由 `RelativeInputController` 持有：前台、控制模式、画面内指针和远端隐藏光标共同决定捕获。捕获期间对子窗口原生输入进行替换，只发送 Raw Input 位移；普通坐标继续由 RDP 处理。Raw Input 的注册仅有一个进程内所有者，退出捕获时有条件恢复原注册；失焦释放自己的 ClipCursor，不覆盖其他应用取得的限制。
 
-控制器订阅现有会话状态与窗口激活/可见性事件。`RelativeInputActivity` 将实际捕获与被动发现分开：功能启用、已登录、接收端就绪且视窗位于前台控制状态时，未捕获最多每 250ms 请求一次状态，不授权输入；请求后由同一个计时器在 32ms 再检查一次快照，其余时间等待原有查询截止。回复不追加 Dispatcher 任务；若提前检查时回复尚未到达，不额外循环。本地输入窗口缺失时不查询远端状态、不授权输入，仅保留低频本地恢复检查，且不重置发现截止时间。实际捕获或显式测试接口持有按键时使用 32ms 检查和续租。停用、隐藏、最小化、失焦、观看模式与启动等待均停止计时器并撤权。子会话身份复用服务的采样结果，不再随捕获检查重复查询 WTS。
+控制器订阅现有会话状态与窗口激活/可见性事件。每次采样只查找并验证一次原生输入窗口，直接与 [GetFocus](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getfocus) 比较。满足捕获条件后再读取画面范围和指针位置。未捕获时，窗口过程直接转发无关消息，移动消息更新五个鼠标按键位。左键和键盘手势仍读取 Alt 状态，捕获期间保留即时释放检查。
+
+`RelativeInputActivity` 将实际捕获与被动发现分开：功能启用、已登录、接收端就绪且视窗位于前台控制状态时，未捕获最多每 250ms 请求一次状态，不授权输入；请求后由同一个计时器在 32ms 再检查一次快照，其余时间等待原有查询截止。回复不追加 Dispatcher 任务；若提前检查时回复尚未到达，不额外循环。本地输入窗口缺失时不查询远端状态、不授权输入，仅保留低频本地恢复检查，且不重置发现截止时间。实际捕获或显式测试接口持有按键时使用 32ms 检查和续租。停用、隐藏、最小化、失焦、观看模式与启动等待均停止计时器并撤权。子会话身份复用服务的采样结果，不再随捕获检查重复查询 WTS。
 
 `RelativeInputSession` 持有一个当前用户、同提升级别的管道，核对接收端 PID、路径、用户和会话。接收端为嵌入的 Framework 小程序，通过既有临时任务/启动代理进入会话；先查验任务删除再创建接收端。无窗口创建回执只证明进程创建，随后必须完成接收端自己的握手。启动与握手并行观察，启动失败即保留原始原因并取消、收尾管道等待；握手完成只发送一次未授权状态，创建核验结束前不授权输入。启动预算或调用方取消后关闭管道并停止等待，仍在系统内运行的启动任务由启动器继续追踪清理；取消等待不等于强制结束系统调用。主 UI 的授权 250ms 过期；接收端活动心跳 1500ms 超时即关闭并释放输入。队列有界，仅合并相邻移动，按钮和按键保持顺序，过载断开而不静默丢弃释放。
 
@@ -115,7 +117,7 @@ UI 的连续采样只续租，授权改变才唤醒通道，不重复排队 Rese
 
 授权改变仍先交换心跳。授权心跳完成前不将输入出队；等待期间撤权后又续租，也不能恢复已清除的旧输入，新授权下入队的输入仍可发送。已经授权且有输入时，输入回复取代该轮状态／到期心跳；每笔输入写入前消费已提出的状态请求，该次写入后到来的请求保留到下一轮。处理完输入直接等通知或原活动期限，不强制再跑一轮空状态检查；写入期间的新请求、队列空转非空、撤权和关闭均会留下通知。输入前仍逐笔复核短授权，授予心跳等待期间被撤权会丢弃未发送输入并撤权；取消在阻塞前再次复核。活动检查 50ms、本地授权 250ms、接收端租约 1500ms 继续沿用。
 
-唤醒通知与输入队列分开：`InputWakeSignal` 只有一个读取者，使用容量 1 的 Channel 合并重复通知，已入队的输入仍由原来的 128 槽队列保序保存。重复状态请求只在标志从 0 变为 1 时唤醒，满通知缓冲不会以异常去重。一个复用的单次计时器取代每次等待创建的超时任务；活动循环按距上次交换的剩余时间重新设置它，撤权后停用。旧计时器回调即使已排队，也只提供一次通知，循环仍复核租约与交换截止时间。通知不允许在生产者线程同步执行后续 IO。
+唤醒通知与输入队列分开：`InputWakeSignal` 只有一个读取者，使用待处理标志合并重复通知，已入队的输入仍由原来的 128 槽队列保序保存。重复状态请求只在标志从 0 变为 1 时唤醒，满通知缓冲不会以异常去重。一个复用的单次计时器取代每次等待创建的超时任务；活动循环按距上次交换的剩余时间重新设置它，撤权后停用。旧计时器回调即使已排队，也只提供一次通知，循环仍复核租约与交换截止时间。通知不允许在生产者线程同步执行后续 IO。
 
 通知读取不另建逐次取消注册；关闭先取消 IO，再显式唤醒唯一读取者，循环醒来先检查停止标志。`Completion` 表示收发循环已结束，资源在其后释放。`RelativeInputTransport.ExchangeAsync` 返回只消费一次的 ValueTask，并使用运行时的池化异步方法构建器；同步完成与实际挂起都保留写入、完整回复、身份检查的串行顺序。写入和全部分段读取共享一个 1 秒截止时间，取消或超时后不续用通道。首读返回零字节按 EOF 处理，分段回复由 BCL 的 `ReadExactlyAsync` 继续读满剩余部分。
 
@@ -127,7 +129,7 @@ UI 的连续采样只续租，授权改变才唤醒通道，不重复排队 Rese
 
 每连接只为永久的传输取消令牌注册一次取消动作。停止或超时直接对本次 OVERLAPPED 调用 [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)，取消回调不等待提交锁。提交返回挂起后再检查取消令牌，覆盖取消早于提交的竞态。释放句柄前先[注销并排空取消回调](https://learn.microsoft.com/en-us/dotnet/api/system.threading.cancellationtokenregistration.dispose)。完成事件排空后才能复用或释放 OVERLAPPED 与钉住缓冲；尚未消费的结果也禁止下一次 IO。关闭可与完成竞态，只有一次完成者发布结果。原生回调在接续调用者之前解除等待关联，允许续体内关闭自身；它在发布结果后不再访问旧操作的原生存储。适配器释放等待、上下文、缓冲和借用引用，原管道仍由会话持有。会话收发循环退出时先释放适配器的借用引用，再关闭原管道；即使上层尚未显式 Dispose，会话失败也立即向对端呈现 EOF。相关依据：[IOCP 低位约定](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus)、[SetThreadpoolWait](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-setthreadpoolwait) 与 [等待回调排空](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpoolwaitcallbacks)。
 
-`InputExchangeDeadline` 每连接持有一个 Windows 线程池单次计时器和一个链接的取消来源。交换开始时记录单调截止时间，完成后以空 due time 停止安排回调，避免反复停用托管计时器后残留的计时器队列空唤醒。已排队的旧回调仍在锁内复核当前期限；真正到期先标记永久失效，再取消 IO，不能跨到下次交换。弱引用上下文允许空闲所有者回收；另一个复用的强引用句柄只在计时期间保留所有者，防止 GC 回收尚未完成的异步取消链。完成、到期和处置都在同一把锁内解除强引用，不增加逐交换分配。SafeHandle 依次停用、排空、关闭计时器并释放两个上下文句柄。回调在执行取消前解除与原生计时器的关联，防止 IO 内联完成并释放计时器时等待自身；这时上下文已读入强局部变量，后续只检查受锁保护的所有者状态。相关契约见 [SetThreadpoolTimer](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-setthreadpooltimer)、[回调排空](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpooltimercallbacks) 与 [解除回调关联](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-disassociatecurrentthreadfromcallback)。
+`InputExchangeDeadline` 每连接持有一个 Windows 线程池单次计时器和一个链接的取消来源。每笔交换在提交写入前设置新的单调截止时间。成功的已授权交换在完成时清除期限，保留已安排的单次唤醒。若回调恰好落在两笔交换之间，清除已安排标志并返回，下一笔需要重新设定计时器。若新交换仍在等待，按剩余时间重新安排。真正到期时先标记永久失效，再取消 IO。被动查询、撤权及失败均在结束时停用计时器。弱引用上下文允许空闲所有者回收，强引用句柄只在写入和读取期间保留所有者。完成、到期和处置都在同一把锁内解除强引用，不增加逐交换分配。SafeHandle 依次停用、排空、关闭计时器并释放两个上下文句柄。回调在执行取消前解除与原生计时器的关联，防止 IO 内联完成并释放计时器时等待自身；这时上下文已读入强局部变量，后续只检查受锁保护的所有者状态。相关契约见 [SetThreadpoolTimer](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-setthreadpooltimer)、[回调排空](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-waitforthreadpooltimercallbacks) 与 [解除回调关联](https://learn.microsoft.com/en-us/windows/win32/api/threadpoolapiset/nf-threadpoolapiset-disassociatecurrentthreadfromcallback)。
 
 Framework 接收端的 `ReceiverPipeStream` 继续使用 overlapped 管道，由原来的单个接收线程串行读写；每连接固定两个已钉住的缓冲、一个完成事件和一块 OVERLAPPED 存储，握手复用状态缓冲的前 12 字节。事件句柄低位按 Win32 契约设置，抑制该句柄上的 IOCP 通知，直接等待内核完成；不再进入 Framework 的逐次 APM 结果、等待对象及完成回调路径。读写只能使用自有缓冲，分段读与短写按实际字节数推进。
 

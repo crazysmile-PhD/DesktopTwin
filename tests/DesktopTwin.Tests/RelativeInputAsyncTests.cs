@@ -89,7 +89,7 @@ public sealed class RelativeInputAsyncTests
 
     private static RelativeInputStatus ExchangeOnce(RelativeInputTransport transport, ControlledReplyStream stream)
     {
-        var exchange = transport.ExchangeAsync(new(InputOperation.Move, -90000, 60000), 17);
+        var exchange = transport.ExchangeAsync(new(InputOperation.Move, -90000, 60000), 17, armed: true);
         if (stream.Suspend)
         {
             if (exchange.IsCompleted || stream.ReadPending) throw new InvalidOperationException("Write was not awaited.");

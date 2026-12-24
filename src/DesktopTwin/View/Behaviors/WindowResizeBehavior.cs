@@ -373,10 +373,24 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
         BindingOperations.GetBindingExpression(this, positionProperty)?.UpdateSource();
     }
 
-    private DrawingRectangle ConstrainBounds(DrawingRectangle bounds, bool fitWindow)
+    private double VerticalDpiScale => _window is null ? 1 : VisualTreeHelper.GetDpi(_window).DpiScaleY;
+
+    private DrawingRectangle ConstrainBounds(DrawingRectangle bounds, bool fitWindow) =>
+        WindowPlacement.ConstrainToScreens(bounds, fitWindow, VerticalDpiScale);
+
+    internal static void ConstrainMovingRect(nint address, double dpiScale)
     {
-        var dpi = _window is null ? 1 : VisualTreeHelper.GetDpi(_window).DpiScaleY;
-        return WindowPlacement.ConstrainToScreens(bounds, fitWindow, dpi);
+        const int left = 0, top = 4, right = 8, bottom = 12;
+        var proposed = DrawingRectangle.FromLTRB(
+            Marshal.ReadInt32(address, left), Marshal.ReadInt32(address, top),
+            Marshal.ReadInt32(address, right), Marshal.ReadInt32(address, bottom));
+        var corrected = WindowPlacement.ConstrainToScreens(proposed, fitWindow: false, dpiScale);
+        if (corrected == proposed) return;
+
+        Marshal.WriteInt32(address, left, corrected.Left);
+        Marshal.WriteInt32(address, top, corrected.Top);
+        Marshal.WriteInt32(address, right, corrected.Right);
+        Marshal.WriteInt32(address, bottom, corrected.Bottom);
     }
 
     private void SchedulePositionCorrection(bool fitWindow)
@@ -409,12 +423,7 @@ public sealed class WindowResizeBehavior : Behavior<FrameworkElement>
     {
         if (message == 0x0216 && lParam != 0 && CanPositionWindow)
         {
-            var rect = Marshal.PtrToStructure<WindowNativeMethods.NativeRect>(lParam);
-            var proposed = DrawingRectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-            var corrected = ConstrainBounds(proposed, fitWindow: false);
-            rect.Left = corrected.Left; rect.Top = corrected.Top;
-            rect.Right = corrected.Right; rect.Bottom = corrected.Bottom;
-            Marshal.StructureToPtr(rect, lParam, false);
+            ConstrainMovingRect(lParam, VerticalDpiScale);
             handled = true;
             return 1;
         }

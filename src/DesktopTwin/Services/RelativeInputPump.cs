@@ -35,7 +35,7 @@ internal sealed class RelativeInputPump(RelativeInputTransport transport, InputP
             }
             if (allowed != armed)
             {
-                publish(await transport.ExchangeAsync(new(InputOperation.Heartbeat, allowed ? 1 : 0), sessionId).ConfigureAwait(false));
+                publish(await transport.ExchangeAsync(new(InputOperation.Heartbeat, allowed ? 1 : 0), sessionId, allowed).ConfigureAwait(false));
                 armed = allowed;
                 exchangedAt = _now();
                 exchanged = true;
@@ -61,7 +61,7 @@ internal sealed class RelativeInputPump(RelativeInputTransport transport, InputP
                     }
                     takeStatusRequest();
                     if (queue.RevocationVersion != acknowledgedRevocation) break;
-                    publish(await transport.ExchangeAsync(packet, sessionId).ConfigureAwait(false));
+                    publish(await transport.ExchangeAsync(packet, sessionId, armed: true).ConfigureAwait(false));
                     exchangedAt = _now();
                     exchanged = true;
                 }
@@ -69,7 +69,7 @@ internal sealed class RelativeInputPump(RelativeInputTransport transport, InputP
             if (queue.RevocationVersion != acknowledgedRevocation) continue;
             if (!exchanged && (requested || (armed && _now() - exchangedAt >= HeartbeatMilliseconds)))
             {
-                publish(await transport.ExchangeAsync(new(InputOperation.Heartbeat, armed ? 1 : 0), sessionId).ConfigureAwait(false));
+                publish(await transport.ExchangeAsync(new(InputOperation.Heartbeat, armed ? 1 : 0), sessionId, armed).ConfigureAwait(false));
                 exchangedAt = _now();
             }
             if (stop.IsCancellationRequested) break;

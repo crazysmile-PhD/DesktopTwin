@@ -14,6 +14,48 @@ public sealed class RdpCaptureGestureTests
     public void MessageFilterObservesNestedRdpMouseWindowsBeforeNativePreprocessing() => RunOnSta(CheckNestedFilter);
 
     [Fact]
+    public void PassiveObserverForwardsNonInputMessagesWithoutChangingTheGesture() => RunOnSta(() =>
+    {
+        using var window = new System.Windows.Forms.Control { Text = "capture" };
+        var observed = new List<int>();
+        using var capture = new RelativeMouseCapture(_ => throw new InvalidOperationException("Unexpected input"),
+            (message, _, _) => observed.Add(message));
+        capture.Observe(window.Handle, window.Handle);
+        SendMessage(window.Handle, 0x201, 1, 0);
+        Assert.Equal(window.Text.Length, (int)SendMessage(window.Handle, 0x000E, 0, 0));
+        Assert.True(capture.HasLegacyButtons);
+        SendMessage(window.Handle, 0x202, 0, 0);
+        Assert.False(capture.HasLegacyButtons);
+        Assert.Equal(new[] { 0x201 }, observed);
+    });
+
+    [Fact]
+    public void PassiveMovesTrackAllLegacyButtonsWithoutSuppressingMessagesOrObservingGestures() => RunOnSta(() =>
+    {
+        using var host = new System.Windows.Forms.Control();
+        using var child = new System.Windows.Forms.Control { Parent = host };
+        var gestures = 0;
+        var injections = 0;
+        using var capture = new RelativeMouseCapture(_ => { injections++; return false; }, (_, _, _) => gestures++);
+        capture.Observe(host.Handle, host.Handle);
+        foreach (var button in new[] { 1, 2, 0x10, 0x20, 0x40 })
+        {
+            var move = System.Windows.Forms.Message.Create(child.Handle, 0x200, button, 0);
+            Assert.False(capture.PreFilterMessage(ref move));
+            Assert.True(capture.HasLegacyButtons);
+            SendMessage(host.Handle, 0x200, 0x0C, 0);
+            Assert.False(capture.HasLegacyButtons);
+            SendMessage(host.Handle, 0x200, button, 0);
+            Assert.True(capture.HasLegacyButtons);
+            move.WParam = 0;
+            Assert.False(capture.PreFilterMessage(ref move));
+            Assert.False(capture.HasLegacyButtons);
+        }
+        Assert.Equal(0, gestures);
+        Assert.Equal(0, injections);
+    });
+
+    [Fact]
     public void CachedInputLookupAllocatesNothingAndRejectsReparentedWindows() => RunOnSta(() =>
     {
         using var host = new System.Windows.Forms.Control();

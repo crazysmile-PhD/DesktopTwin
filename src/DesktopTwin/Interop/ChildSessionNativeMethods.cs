@@ -298,11 +298,10 @@ internal static class ChildSessionNativeMethods
 
     internal static IntPtr GetRdpInputWindow(IntPtr rdpHostWindow) => FindRdpInputWindow(rdpHostWindow, out _);
 
-    internal static bool IsRdpInputWindowFocused(IntPtr rdpHostWindow)
-    {
-        var inputWindow = FindRdpInputWindow(rdpHostWindow, out _);
-        return inputWindow != IntPtr.Zero && GetFocus() == inputWindow;
-    }
+    internal static bool IsRdpInputWindowFocused(IntPtr rdpHostWindow) =>
+        HasKeyboardFocus(GetRdpInputWindow(rdpHostWindow));
+
+    internal static bool HasKeyboardFocus(IntPtr window) => window != IntPtr.Zero && GetFocus() == window;
 
     internal static void SetRdpInputWindowEnabled(IntPtr rdpHostWindow, bool enabled)
     {

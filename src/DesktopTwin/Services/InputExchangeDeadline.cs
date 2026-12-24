@@ -13,7 +13,7 @@ internal sealed class InputExchangeDeadline : IDisposable
     private readonly NativeTimer _timer;
     private readonly int _milliseconds;
     private long _expiresAt;
-    private bool _expired, _disposed;
+    private bool _scheduled, _expired, _disposed;
     internal CancellationToken Token => _source.Token;
 
     internal InputExchangeDeadline(CancellationToken stop, int milliseconds = 1000,
@@ -35,20 +35,24 @@ internal sealed class InputExchangeDeadline : IDisposable
             if (_expired) throw new OperationCanceledException(Token);
             Token.ThrowIfCancellationRequested();
             _expiresAt = Stopwatch.GetTimestamp() + _milliseconds * Stopwatch.Frequency / 1000;
-            var due = -_milliseconds * 10000L;
             _timer.RetainPendingOwner(this);
+            if (_scheduled) return;
+            var due = -_milliseconds * 10000L;
             SetThreadpoolTimer(_timer, ref due, 0, 0);
+            _scheduled = true;
         }
     }
 
-    internal void End()
+    internal void End(bool keepTimer = false)
     {
         lock (_gate)
         {
             if (_disposed) return;
             _expiresAt = 0;
-            StopTimer(_timer, IntPtr.Zero, 0, 0);
             _timer.ReleasePendingOwner();
+            if (keepTimer) return;
+            StopTimer(_timer, IntPtr.Zero, 0, 0);
+            _scheduled = false;
         }
     }
 
@@ -56,12 +60,15 @@ internal sealed class InputExchangeDeadline : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || _expiresAt == 0) return;
+            if (_disposed) return;
+            _scheduled = false;
+            if (_expiresAt == 0) return;
             var remaining = _expiresAt - Stopwatch.GetTimestamp();
             if (remaining > 0)
             {
                 var due = -(remaining * 10000000 / Stopwatch.Frequency + 1);
                 SetThreadpoolTimer(_timer, ref due, 0, 0);
+                _scheduled = true;
                 return;
             }
             _expiresAt = 0;
