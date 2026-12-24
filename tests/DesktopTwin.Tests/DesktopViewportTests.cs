@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -155,6 +156,68 @@ public sealed class DesktopViewportTests
         AssertClose(500, child.ActualHeight);
         AssertClose(800, fixture.Window.ActualWidth);
         AssertClose(500, fixture.Window.ActualHeight);
+    });
+
+    [Fact]
+    public void ReconnectReplacesOnlyTheOcxAndDropsEventsFromRetiredControls() => RunOnSta(() =>
+    {
+        using var container = new RdpControlContainer(new RdpActiveXHost());
+        using var host = new WindowsFormsHost { Child = container };
+        using var fixture = new WindowFixture(host);
+        var original = container.Host;
+        Assert.Same(original, container.PrepareHost());
+        container.SetSmartSizing(false);
+        container.SetAudioMuted(true);
+        container.SetSendSystemShortcutsToRemote(false);
+        container.SetInputBlocked(true);
+        var changes = 0;
+        var states = 0;
+        var failures = 0;
+        container.DesktopSizeChanged += (_, _) => changes++;
+        container.ConnectionStateChanged += (_, _) => states++;
+        container.ConnectionFailed += (_, _) => failures++;
+
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        static object Read(RdpActiveXHost client, string field) =>
+            typeof(RdpActiveXHost).GetField(field, flags)!.GetValue(client)!;
+        static void Notify(object sink, int width)
+        {
+            sink.GetType().GetMethod("OnConnecting")!.Invoke(sink, null);
+            sink.GetType().GetMethod("OnRemoteDesktopSizeChange")!.Invoke(sink, [width, 720]);
+            sink.GetType().GetMethod("OnFatalError")!.Invoke(sink, [1]);
+        }
+
+        for (var i = 0; i < 3; i++)
+        {
+            var old = container.Host;
+            var staleSink = Read(old, "_eventSink");
+            if (i == 1) fixture.Window.Hide();
+            var next = Assert.IsType<RdpActiveXHost>(container.PrepareHost());
+            Assert.True(old.IsDisposed);
+            Assert.NotSame(old, next);
+            Assert.True(next.IsHandleCreated);
+            Assert.Equal(0, container.ConnectedState);
+            Assert.Same(next, Assert.Single(container.Controls.Cast<System.Windows.Forms.Control>()));
+            Assert.Null(next.ReportedDesktopSize);
+            Assert.False(next.LoginComplete);
+            Assert.False((bool)Read(next, "_smartSizingEnabled"));
+            Assert.False((bool)Read(next, "_sendSystemShortcutsToRemote"));
+            Assert.True((bool)Read(next, "_audioMuted"));
+            Assert.True((bool)Read(next, "_inputBlocked"));
+            Notify(staleSink, 1600);
+            Notify(Read(next, "_eventSink"), 1280);
+            Assert.Equal(i + 1, changes);
+            Assert.Equal(i + 1, states);
+            Assert.Equal(i + 1, failures);
+            Assert.Equal(new System.Drawing.Size(1280, 720), next.ReportedDesktopSize);
+            if (i == 1) fixture.Window.Show();
+            DrainDispatcher();
+            Assert.Equal(container.ClientSize, next.ClientSize);
+        }
+        host.Child = null;
+        container.Dispose();
+        Assert.True(container.Host.IsDisposed);
+        Assert.Throws<ObjectDisposedException>(() => container.PrepareHost());
     });
 
     [Fact]
