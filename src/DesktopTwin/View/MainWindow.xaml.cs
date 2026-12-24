@@ -32,7 +32,6 @@ public partial class MainWindow : FluentWindow
 
     private readonly ChildSessionService _childSessionService;
     private readonly SettingsService _settings;
-    private readonly RdpControlContainer _rdpContainer;
     private bool _closeRequestInProgress;
 
     private bool _isFullscreen;
@@ -57,7 +56,8 @@ public partial class MainWindow : FluentWindow
     private HwndSource? _windowSource;
     private IntPtr WindowHandle => (_windowSource ?? PresentationSource.FromVisual(this) as HwndSource)?.Handle ?? IntPtr.Zero;
 
-    internal RdpActiveXHost RdpHost { get; } = new();
+    internal RdpControlContainer RdpContainer { get; }
+    internal RdpActiveXHost RdpHost => RdpContainer.Host;
     internal RelativeInputController RelativeInput { get; }
 
     internal bool AllowClose { get; set; }
@@ -80,8 +80,8 @@ public partial class MainWindow : FluentWindow
             InitializeComponent();
         using (new PerformanceTrace("RDP 宿主挂载"))
         {
-            _rdpContainer = new RdpControlContainer(RdpHost);
-            RdpFormsHost.Child = _rdpContainer;
+            RdpContainer = new RdpControlContainer(new RdpActiveXHost());
+            RdpFormsHost.Child = RdpContainer;
         }
         RelativeInput = new RelativeInputController(this, settings, childSessionService);
 
@@ -98,7 +98,7 @@ public partial class MainWindow : FluentWindow
         IsVisibleChanged += OnWindowVisibilityChanged;
         LocationChanged += OnWindowLocationChanged;
 
-        RdpHost.DesktopSizeChanged += OnDesktopSizeChanged;
+        RdpContainer.DesktopSizeChanged += OnDesktopSizeChanged;
 
         NotificationPopup.Opened += OnNotificationPopupOpened;
     }
@@ -137,14 +137,14 @@ public partial class MainWindow : FluentWindow
             _windowSource = null;
         }
 
-        RdpHost.DesktopSizeChanged -= OnDesktopSizeChanged;
+        RdpContainer.DesktopSizeChanged -= OnDesktopSizeChanged;
         StopCursorWatch();
         HideFullscreenBar();
         if (_cursorWatchTimer is not null) _cursorWatchTimer.Tick -= OnCursorWatchTick;
         RelativeInput.Dispose();
 
         RdpFormsHost.Child = null;
-        _rdpContainer.Dispose();
+        RdpContainer.Dispose();
         base.OnClosed(e);
     }
 

@@ -7,7 +7,7 @@
 | 组件 | 职责 |
 | --- | --- |
 | `MainWindow` / `MainWindowViewModel` | 显示、命令、用户提示和服务组装 |
-| `WpfDesktopSessionView` / `RdpSessionClient` | 将具体窗口与原生控件适配到 UI 无关的会话端口 |
+| `WpfDesktopSessionView` / `RdpControlContainer` | 将窗口与 RDP 控件适配到会话端口。容器保持订阅并管理每次连接的 ActiveX 实例 |
 | `DesktopSessionHost` | 延迟创建一个视窗，配置初值、转发事件并负责关闭前解除订阅 |
 | `TrayIconController` | 托盘菜单与具体窗口的呈现交互，属于 View 层 |
 | `ChildSessionService` | 通过注入的依赖编排启动、注销、程序启动与状态发布 |
@@ -24,6 +24,8 @@
 | `DiagnosticIssueHistory` | 独立维护诊断历史与已解决证据；DiagnosticsWindow 负责渲染 |
 
 App 提供视窗工厂并保留具体 MainWindow 引用。会话服务只使用 `IDesktopSessionView`、`IRdpSessionClient`，不创建或引用具体窗口和 ActiveX 控件。视窗配置失败会关闭部分创建的视窗，重试时重新创建；关闭前先解除事件订阅。
+
+首次连接使用已经挂载的 ActiveX。断开后再次连接时，`RdpControlContainer` 等到控件进入断开状态才创建新实例，避免复用上次连接的图形资源。新实例沿用缩放、音频、系统快捷键和输入屏蔽设置。容器先解绑旧实例的事件，确认新句柄就绪后再释放旧实例，避免在 COM 断开回调中销毁控件。窗口调整大小、切换全屏和普通输入不更换实例。
 
 架构测试禁止任何服务依赖具体窗口，没有豁免名单；契约和 DesktopSessionHost 也不能依赖 WPF 或 Interop。会话编排、连接状态机和注销观察不依赖 WPF、Interop 或注册表。App 显式注入 Windows 平台适配器、UI 调度器和 `TimeProvider`。会话端口不暴露环境诊断或修复动作；检查与修复只由诊断面板请求。ViewModel 通过幂等 `Dispose` 释放资源；WPF 窗口在关闭时调用。发布门禁见 [质量门禁](quality-gates.md)。
 

@@ -49,7 +49,7 @@ internal sealed class RelativeInputController : IDisposable
             () => _session?.RequestStatus(), TimeProvider.System);
         _poll = new DispatcherTimer(DispatcherPriority.Input) { Interval = RelativeInputActivity.DiscoveryInterval };
         _poll.Tick += Poll;
-        window.RdpHost.LoginCompleted += OnLogin;
+        window.RdpContainer.LoginCompleted += OnLogin;
         service.StateChanged += OnActivityChanged;
         window.Activated += OnActivityChanged;
         window.Deactivated += OnActivityChanged;
@@ -200,7 +200,7 @@ internal sealed class RelativeInputController : IDisposable
         _disposed = true;
         _poll.Stop();
         _poll.Tick -= Poll;
-        _window.RdpHost.LoginCompleted -= OnLogin;
+        _window.RdpContainer.LoginCompleted -= OnLogin;
         _service.StateChanged -= OnActivityChanged;
         _window.Activated -= OnActivityChanged;
         _window.Deactivated -= OnActivityChanged;

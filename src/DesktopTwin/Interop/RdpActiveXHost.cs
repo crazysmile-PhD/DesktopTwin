@@ -72,13 +72,16 @@ internal sealed class RdpActiveXHost : AxHost
         }
     }
 
+    internal RdpActiveXHost CreateReplacement() => new()
+    {
+        _audioMuted = _audioMuted,
+        _sendSystemShortcutsToRemote = _sendSystemShortcutsToRemote,
+        _smartSizingEnabled = _smartSizingEnabled,
+        _inputBlocked = _inputBlocked
+    };
+
     internal void ConnectToChildSession(DrawingSize desktopSize)
     {
-        if (ConnectedState != 0)
-        {
-            return;
-        }
-
         ChildSessionNativeMethods.ClearRdpInputWindowCache(Handle);
         var client = GetRequiredOcx();
         LoginComplete = false;
