@@ -112,6 +112,23 @@ jobs:
           -p:RestoreLockedMode=true
           -o artifacts/publish/framework
 
+      - name: 验证两个发布文件可启动并初始化 WPF
+        shell: pwsh
+        run: |
+          foreach ($variant in 'standalone', 'framework') {
+            $exe = (Resolve-Path "artifacts/publish/$variant/DesktopTwin.exe").Path
+            $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N')))
+            $app = Start-Process -FilePath $exe -ArgumentList '--export-lng' -WorkingDirectory $dir.FullName -PassThru -WindowStyle Hidden
+            if (-not $app.WaitForExit(30000)) {
+              $app.Kill()
+              throw "$variant startup timed out"
+            }
+            $result = Join-Path $dir.FullName 'DesktopTwin.lng'
+            if ($app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result) -or (Get-Item -LiteralPath $result).Length -eq 0) {
+              throw "$variant failed to start or export its language template (exit $($app.ExitCode))"
+            }
+          }
+
       - name: 剔除调试符号
         run: Get-ChildItem artifacts/publish -Filter *.pdb -Recurse | Remove-Item -Force
 

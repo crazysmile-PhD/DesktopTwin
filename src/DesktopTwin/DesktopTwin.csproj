@@ -25,6 +25,13 @@
 		<SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
 	</PropertyGroup>
 
+	<!-- .NET 11 WPF's mixed-mode DirectWriteForwarder and System.Printing must
+	     load from disk. Revisit when dotnet/sdk#57465 ships in the pinned SDK. -->
+	<PropertyGroup Condition="'$(PublishSingleFile)' == 'true' And '$(SelfContained)' == 'true'">
+		<IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+		<NoWarn>$(NoWarn);NETSDK1244</NoWarn>
+	</PropertyGroup>
+
 	<ItemGroup>
 		<PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
 		<PackageReference Include="Microsoft.NET.ILLink.Tasks" Version="11.0.1" PrivateAssets="all" />
