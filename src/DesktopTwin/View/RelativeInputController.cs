@@ -120,20 +120,22 @@ internal sealed class RelativeInputController : IDisposable
     private bool UpdateCapture()
     {
         var alt = RawMouseNative.GetAsyncKeyState(0x12) < 0;
-        _gesture.ObserveModifiers(alt, RawMouseNative.GetAsyncKeyState(0x11) < 0);
+        if (alt) _gesture.ObserveModifiers(true, RawMouseNative.GetAsyncKeyState(0x11) < 0);
         var host = _window.RdpHost.Handle;
         var inputWindow = ChildSessionNativeMethods.GetRdpInputWindow(host);
         if (inputWindow == 0) { Release(); return false; }
         _capture.Observe(inputWindow, host);
-        WindowNativeMethods.TryGetWindowRect(host, out var bounds);
-        var point = DiagnosticInput.Cursor();
-        var inside = point.X >= bounds.Left && point.X < bounds.Right && point.Y >= bounds.Top && point.Y < bounds.Bottom;
-        var capture = !alt && !_gesture.Released && Status?.CursorVisible == false && inside
-            && (Captured || !_capture.HasLegacyButtons)
-            && ChildSessionNativeMethods.IsRdpInputWindowFocused(host);
-        if (!capture) { ReleasePointer(); return true; }
-        _capture.Start(inputWindow, bounds);
+        if (!alt && !_gesture.Released && Status?.CursorVisible == false
+            && (Captured || !_capture.HasLegacyButtons) && ChildSessionNativeMethods.HasKeyboardFocus(inputWindow)
+            && WindowNativeMethods.TryGetWindowRect(host, out var bounds) && ContainsCursor(bounds))
+            _capture.Start(inputWindow, bounds);
+        else ReleasePointer();
         return true;
+    }
+    private static bool ContainsCursor(WindowNativeMethods.NativeRect bounds)
+    {
+        var point = DiagnosticInput.Cursor();
+        return point.X >= bounds.Left && point.X < bounds.Right && point.Y >= bounds.Top && point.Y < bounds.Bottom;
     }
     private async Task StartSessionAsync(uint id)
     {

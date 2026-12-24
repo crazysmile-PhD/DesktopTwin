@@ -315,9 +315,14 @@
     ]
   },
   "INPUT008": {
-    "description": "Completed exchanges stop their native deadline without empty managed timer-queue wakes; one deadline still covers write and read, stale callbacks cannot expire newer IO, callback disposal cannot deadlock, passive queries do not force an empty state scan, and reused receiver completion events retain blocking and cleanup contracts.",
+    "description": "Each exchange has its own write and read deadline. Successful armed exchanges share a native wake. Passive requests, disarm and errors stop the timer. Stale callbacks cannot cancel newer IO or strand a pending exchange. Disposal and receiver cleanup remain bounded.",
     "tests": [
       "DesktopTwin.Tests.InputExchangeDeadlineTests.CompletedExchangesDisarmTheDeadlineAndLeaveIdleUncancelled",
+      "DesktopTwin.Tests.InputExchangeDeadlineTests.ArmedTrafficKeepsOneWakeAndDisarmStopsIt",
+      "DesktopTwin.Tests.InputExchangeDeadlineTests.ASharedWakeDoesNotKeepACompletedExchangeAlive",
+      "DesktopTwin.Tests.InputExchangeDeadlineTests.SuccessfulArmedExchangesReuseTheWakeUntilAnErrorOrDisarm",
+      "DesktopTwin.Tests.InputExchangeDeadlineTests.WakeConsumedBetweenExchangesCannotLeaveTheNextExchangeWithoutATimeout",
+      "DesktopTwin.Tests.RelativeInputTransportTests.ArmedBurstStillTimesOutWhenTheFinalReplyIsMissing",
       "DesktopTwin.Tests.InputExchangeDeadlineTests.NativeAllocationFailuresAreReportedWithoutRetainingTheOwner",
       "DesktopTwin.Tests.InputExchangeDeadlineTests.NativeContextDoesNotRootAnAbandonedOwnerAndItsCallbackIsHarmless",
       "DesktopTwin.Tests.InputExchangeDeadlineTests.RenewalSurvivesTheOldDeadlineButStillExpires",
@@ -473,6 +478,9 @@
       "DesktopTwin.Tests.WindowPlacementTests.RepeatedDragAndCorrectionUseNoTemporaryCollections",
       "DesktopTwin.Tests.DesktopViewportTests.TitleBarRespectsCollapseOrderMarginsAndChangingChildren",
       "DesktopTwin.Tests.PresentationLifecycleTests.EachResolutionChangePublishesOneSetOfNotifications",
+      "DesktopTwin.Tests.WindowMovingTests.MovingRectPreservesAndCorrectsBoundsWithoutAllocating",
+      "DesktopTwin.Tests.RdpCaptureGestureTests.PassiveObserverForwardsNonInputMessagesWithoutChangingTheGesture",
+      "DesktopTwin.Tests.RdpCaptureGestureTests.PassiveMovesTrackAllLegacyButtonsWithoutSuppressingMessagesOrObservingGestures",
       "DesktopTwin.Tests.EnvironmentCheckTests.ShallowTaskScanSkipsOnlyMicrosoftContentsAndStillChecksTaskNames",
       "DesktopTwin.Tests.SessionLaunchIntegrationTests.ReusingInstalledProgramStillVerifiesEveryByte(name: \"DesktopTwin.LaunchWorker.exe\")",
       "DesktopTwin.Tests.SessionLaunchIntegrationTests.ReusingInstalledProgramStillVerifiesEveryByte(name: \"DesktopTwin.InputReceiver.exe\")"

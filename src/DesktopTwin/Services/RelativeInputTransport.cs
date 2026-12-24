@@ -25,11 +25,12 @@ internal sealed class RelativeInputTransport : IDisposable
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<RelativeInputStatus> ExchangeAsync(InputPacket packet, uint sessionId)
+    internal async ValueTask<RelativeInputStatus> ExchangeAsync(InputPacket packet, uint sessionId, bool armed = false)
     {
         var io = _io ??= new InputPipeStream((PipeStream)_stream, _requestBytes, _statusBytes, _deadline.Token);
         if (io is InputPipeStream && !InputPipeStream.IsIoWorker)
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        var keepTimer = false;
         _deadline.Begin();
         try
         {
@@ -42,9 +43,10 @@ internal sealed class RelativeInputTransport : IDisposable
                 await io.ReadExactlyAsync(_statusBytes.AsMemory(received), _deadline.Token).ConfigureAwait(false);
             var status = RelativeInputStatus.Read(_statusBytes);
             if (status.SessionId != sessionId) throw new IOException("Input receiver session changed.");
+            keepTimer = armed;
             return status;
         }
-        finally { _deadline.End(); }
+        finally { _deadline.End(keepTimer); }
     }
 
     public void Dispose()

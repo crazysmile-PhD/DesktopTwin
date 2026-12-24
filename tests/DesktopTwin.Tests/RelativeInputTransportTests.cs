@@ -86,6 +86,25 @@ public sealed class RelativeInputTransportTests
     });
 
     [Fact]
+    public Task ArmedBurstStillTimesOutWhenTheFinalReplyIsMissing() => WithPipeAsync(async (server, peer) =>
+    {
+        using var transport = new RelativeInputTransport(server, default);
+        var request = new byte[RelativeInputProtocol.PacketBytes];
+        var packet = new InputPacket(InputOperation.Move, 1, 1);
+        for (var i = 0; i < 8; i++)
+        {
+            var next = transport.ExchangeAsync(packet, 17, armed: true).AsTask();
+            await peer.ReadExactlyAsync(request);
+            await peer.WriteAsync(Status(session: 17, moves: i));
+            Assert.Equal(i, (await next).InjectedMoves);
+        }
+        var pending = transport.ExchangeAsync(packet, 17, armed: true).AsTask();
+        await peer.ReadExactlyAsync(request);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transport.ExchangeAsync(packet, 17, armed: true).AsTask());
+    });
+
+    [Fact]
     public Task MissingReplyTimesOutAndCannotRenewACanceledTransport() => WithPipeAsync(async (server, peer) =>
     {
         using var transport = new RelativeInputTransport(server, default);

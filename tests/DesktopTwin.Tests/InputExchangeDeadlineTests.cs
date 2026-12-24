@@ -3,6 +3,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using DesktopTwin.Input;
 using DesktopTwin.Services;
 
 namespace DesktopTwin.Tests;
@@ -38,10 +39,10 @@ public sealed class InputExchangeDeadlineTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (WeakReference Owner, SafeHandle Handle) AbandonOwner(bool completedExchange = false)
+    private static (WeakReference Owner, SafeHandle Handle) AbandonOwner(bool completedExchange = false, bool keepTimer = false)
     {
         var deadline = new InputExchangeDeadline(default);
-        if (completedExchange) { deadline.Begin(); deadline.End(); }
+        if (completedExchange) { deadline.Begin(); deadline.End(keepTimer); }
         var timer = Assert.IsAssignableFrom<SafeHandle>(Field(typeof(InputExchangeDeadline), "_timer").GetValue(deadline));
         return (new WeakReference(deadline), timer);
     }
@@ -96,6 +97,81 @@ public sealed class InputExchangeDeadlineTests
         var deadline = Assert.IsType<InputExchangeDeadline>(owner.Target);
         Field(typeof(InputExchangeDeadline), "_expiresAt").SetValue(deadline, 1L);
         deadline.Observe();
+    }
+
+    [Fact]
+    public void ASharedWakeDoesNotKeepACompletedExchangeAlive()
+    {
+        var abandoned = AbandonOwner(completedExchange: true, keepTimer: true);
+        using var handle = abandoned.Handle;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(abandoned.Owner.IsAlive);
+        GC.KeepAlive(handle);
+    }
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsThreadpoolTimerSet(SafeHandle timer);
+
+    [Fact]
+    public void ArmedTrafficKeepsOneWakeAndDisarmStopsIt()
+    {
+        using var deadline = new InputExchangeDeadline(default, 60000);
+        var timer = Assert.IsAssignableFrom<SafeHandle>(Field(typeof(InputExchangeDeadline), "_timer").GetValue(deadline));
+        for (var i = 0; i < 100; i++)
+        {
+            deadline.Begin();
+            deadline.End(keepTimer: true);
+            Assert.True(IsThreadpoolTimerSet(timer));
+        }
+        deadline.Begin();
+        deadline.End();
+        Assert.False(IsThreadpoolTimerSet(timer));
+        deadline.Observe();
+        Assert.False(deadline.Token.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task SuccessfulArmedExchangesReuseTheWakeUntilAnErrorOrDisarm()
+    {
+        var reply = new byte[RelativeInputProtocol.StatusBytes];
+        RelativeInputProtocol.WriteInt32(reply, 0, 17);
+        using var stream = new MemoryStream();
+        for (var i = 0; i < 4; i++)
+        {
+            stream.Position += RelativeInputProtocol.PacketBytes;
+            stream.Write(reply);
+        }
+        stream.Position = 0;
+        using var transport = new RelativeInputTransport(stream, default);
+        var deadline = Field(typeof(RelativeInputTransport), "_deadline").GetValue(transport);
+        var timer = Assert.IsAssignableFrom<SafeHandle>(Field(typeof(InputExchangeDeadline), "_timer").GetValue(deadline));
+        var arm = new InputPacket(InputOperation.Heartbeat, 1);
+        await transport.ExchangeAsync(arm, 17, armed: true);
+        Assert.True(IsThreadpoolTimerSet(timer));
+        await transport.ExchangeAsync(new(InputOperation.Heartbeat), 17);
+        Assert.False(IsThreadpoolTimerSet(timer));
+        await transport.ExchangeAsync(arm, 17, armed: true);
+        Assert.True(IsThreadpoolTimerSet(timer));
+        await Assert.ThrowsAsync<IOException>(() => transport.ExchangeAsync(arm, 18, armed: true).AsTask());
+        Assert.False(IsThreadpoolTimerSet(timer));
+    }
+
+    [Fact]
+    public async Task WakeConsumedBetweenExchangesCannotLeaveTheNextExchangeWithoutATimeout()
+    {
+        using var deadline = new InputExchangeDeadline(default, 100);
+        deadline.Begin();
+        deadline.End(keepTimer: true);
+        deadline.Observe();
+        Assert.False(Assert.IsType<bool>(Field(typeof(InputExchangeDeadline), "_scheduled").GetValue(deadline)));
+        Assert.False(deadline.Token.IsCancellationRequested);
+        deadline.Begin();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Task.Delay(Timeout.Infinite, deadline.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+        deadline.End();
     }
 
     [Fact]

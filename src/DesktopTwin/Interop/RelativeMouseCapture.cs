@@ -90,18 +90,25 @@ internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<
     }
     public bool PreFilterMessage(ref Message message)
     {
-        if (message.Msg is not (>= 0x200 and <= 0x20E) && !CaptureReleaseGesture.IsKeyMessage(message.Msg)) return false;
+        if (!IsInputMessage(message.Msg)) return false;
         if (_surface == 0 || (message.HWnd != _surface && !RawMouseNative.IsChild(_surface, message.HWnd))) return false;
-        var alt = RawMouseNative.GetAsyncKeyState(0x12) < 0;
+        var alt = Active && AltDown;
         ObserveMessage(message, alt);
         return Active && !alt && FilterMouse(message);
     }
+    private static bool AltDown => RawMouseNative.GetAsyncKeyState(0x12) < 0;
+    private static bool IsInputMessage(int message) =>
+        message is >= 0x200 and <= 0x20E || CaptureReleaseGesture.IsKeyMessage(message);
+
     private void ObserveMessage(Message message, bool alt)
     {
         if (!Active)
         {
             if (message.Msg == 0x200)
+            {
                 _legacyButtons = ((uint)message.WParam & 3) | (((uint)message.WParam & 0x70) >> 2);
+                return;
+            }
             var button = ButtonNumber(message);
             if (button != 0)
             {
@@ -113,11 +120,16 @@ internal sealed class RelativeMouseCapture(Func<InputPacket, bool> send, Action<
         if (message.Msg is 0x201 or 0x203) ObservedClicks++;
         else if (CaptureReleaseGesture.IsKeyMessage(message.Msg)) ObservedKeys++;
         else return;
-        observe(message.Msg, (int)message.WParam, alt);
+        observe(message.Msg, (int)message.WParam, Active ? alt : AltDown);
     }
     protected override void WndProc(ref Message message)
     {
-        var alt = RawMouseNative.GetAsyncKeyState(0x12) < 0;
+        if (!Active && !IsInputMessage(message.Msg))
+        {
+            base.WndProc(ref message);
+            return;
+        }
+        var alt = Active && AltDown;
         if (message.Msg == 0xFF && Active && !alt)
         {
             if (RawMouseNative.Read(message.LParam, out var packet))
