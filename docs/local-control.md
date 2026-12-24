@@ -31,6 +31,7 @@ $response | ConvertTo-Json -Depth 20
 | 请求 | 行为 |
 | --- | --- |
 | `{"command":"state"}` | 读取连接、窗口/原生画面边界、远端实际尺寸、焦点、光标和鼠标模式证据 |
+| `{"command":"fps"}` | 在后台采样一秒，读取已登录分身的 RemoteFX 图形计数器。无需前台焦点，也不会启动连接、发送输入或更改设置 |
 | `{"command":"connect"}` | 调用既有启动连接流程；不会代替用户处理凭据提示 |
 | `{"command":"focus"}` | 激活宿主并尝试聚焦 RDP 输入窗口，返回焦点结果 |
 | `{"command":"probe_focus"}` | 短暂打开应用自己的测试窗口，返回失焦前、失焦中、恢复后的状态；不操控其他应用 |
@@ -40,6 +41,16 @@ $response | ConvertTo-Json -Depth 20
 | `{"command":"click","x":400,"y":300,"alt":true}` | 在原生 RDP 画面内的物理像素坐标左击，可短暂按住 Alt；先等坐标传递，再按住按钮 `milliseconds`（默认 100ms，0 可测试瞬时点击） |
 | `{"command":"mouse","x":100,"y":0}` | 从已位于画面内的光标位置发送相对移动，每轴最多 500；结果仍受系统指针加速和 RDP 模式影响 |
 | `{"command":"key","key":"W","milliseconds":200}` | 按住允许键，最长 1000 毫秒，结束或取消后释放 |
+
+`fps` 沿用管道的五秒期限。采样前后都会核对登录状态、RDP 控件和子会话 ID。连接发生变化时丢弃结果。后台采样期间可继续操作其他窗口，当前管道要等本次回复结束才能处理下一条请求。
+
+在已登录分身且只有一个 RemoteFX 图形实例的 Windows 上，可用 PowerShell 7 从仓库根目录手动验证实际管道。脚本仅向指定的测试实例发送一次 `fps` 请求，核对样本数为 1、时长在 0.5 至 1.5 秒之间、输入和输出帧率均为非负有限数，然后打印结果。验证失败时脚本会报错。常规单元测试无需连接真实分身。
+
+```powershell
+& ./build/test-live-fps.ps1 -PipeName $pipeName
+```
+
+结果中的 `inputFps` 和 `outputFps` 分别是 RDP 图形输入和输出帧率。窗口被遮挡或最小化时，传输速率可能变化。这些计数无法证明游戏提交帧率或本机实际显示了多少不同画面。`elapsedSeconds` 和 `sampleCount` 表示实测时长和样本数，`encodeMs` 表示平均编码毫秒数。`serverSkippedPerSecond`、`clientSkippedPerSecond` 和 `networkSkippedPerSecond` 分别记录服务器、客户端和网络资源不足时每秒跳过的帧数。缺失值不能按零计算。
 
 允许键只有 W/A/S/D、Escape、Enter、Tab、Alt、Space，另有独立的固定 Ctrl+Alt 释放手势。没有路径、脚本、任意组合键、系统设置、注销或退出命令。输入与失焦测试、目标启动要求 RDP 已登录、处于控制模式、宿主是前台窗口，且输入焦点得到确认。用户切换到其他窗口后应停止输入测试。失焦测试只激活自己的临时窗口并自动关闭、恢复主窗口。
 

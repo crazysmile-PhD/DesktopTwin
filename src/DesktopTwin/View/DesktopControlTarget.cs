@@ -20,12 +20,13 @@ internal sealed class DesktopControlTarget(MainWindow window, SettingsService se
             return await window.Dispatcher.InvokeAsync(() => HandleControlRequestAsync(request, cancellationToken)).Task.Unwrap().ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         request.Validate();
-        if (!window.IsEnabled && request.Command != "state")
+        if (!window.IsEnabled && request.Command is not ("state" or "fps"))
             throw new InvalidOperationException("Close the local prompt before sending test commands.");
         var viewModel = window.DataContext as MainWindowViewModel ?? throw new InvalidOperationException("View model is unavailable.");
         switch (request.Command)
         {
             case "state": return CaptureControlState();
+            case "fps": return await MeasureFpsAsync(cancellationToken);
             case "connect":
                 _ = window.Dispatcher.BeginInvoke(new Action(() => viewModel.StartCommand.Execute(null)));
                 return new { accepted = true };
@@ -61,6 +62,40 @@ internal sealed class DesktopControlTarget(MainWindow window, SettingsService se
                 return CaptureControlState();
             default: throw new InvalidOperationException("Unknown control command.");
         }
+    }
+
+    private async Task<object> MeasureFpsAsync(CancellationToken cancellationToken)
+    {
+        // Access the ActiveX control only on its dispatcher. A reconnect may reuse the session ID.
+        var host = RdpHost;
+        var changed = false;
+        void OnConnectionChanged(object? sender, EventArgs args) => changed = true;
+        host.ConnectionStateChanged += OnConnectionChanged;
+        try
+        {
+            var sessionId = RequireLoggedInSession(host);
+            var reading = await Task.Run(() => RdpFrameMeter.Measure(1, cancellationToken), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(host, RdpHost) || RequireLoggedInSession(host) != sessionId || changed)
+                throw new InvalidOperationException("The RDP connection changed during frame sampling.");
+            return reading;
+        }
+        catch (System.Runtime.InteropServices.COMException error)
+        {
+            throw new InvalidOperationException("Cannot verify the RDP connection for frame sampling.", error);
+        }
+        finally
+        {
+            host.ConnectionStateChanged -= OnConnectionChanged;
+        }
+    }
+
+    private static uint RequireLoggedInSession(RdpActiveXHost host)
+    {
+        if (host.IsDisposed || !host.LoginComplete || host.ConnectedState != 1
+            || ChildSessionNativeMethods.TryGetChildSessionId() is not uint id || id == 0)
+            throw new InvalidOperationException("A logged-in RDP child session is required for frame sampling.");
+        return id;
     }
 
     private async Task ApplyControlInputAsync(DesktopControlRequest request, CancellationToken cancellationToken)

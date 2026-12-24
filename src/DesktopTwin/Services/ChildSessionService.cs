@@ -135,7 +135,7 @@ public sealed class ChildSessionService : IDisposable
         _connection = new SessionConnection(dispatcher, timeProvider,
             () => EnsureDesktopWindow().RdpHost, () => DesktopSize,
             () => _platform.TryGetChildSessionId() is { } id && _platform.IsSessionActive(id),
-            CreateConnectionTimeoutFailure);
+            CreateConnectionTimeoutFailure, _platform.TryBeginSessionFrameGuard);
         _connection.Failed += (_, error) => CompleteConnectionFailure(error);
         _connection.Retrying += OnConnectionRetrying;
         SendSystemShortcutsToRemote = settings.Current.Session.SendSystemShortcutsToRemote;

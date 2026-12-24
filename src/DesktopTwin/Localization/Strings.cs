@@ -274,7 +274,7 @@ internal static class Strings
         Pair("Dialog.SelectProgram.Title", "选择要在桌面分身中启动的程序"),
         Pair("Dialog.SelectProgram.Filter", "Windows 程序 (*.exe)|*.exe"),
         Pair("Startup.FirstRun.Title", "首次使用说明"),
-        Pair("Startup.FirstRun.Message", "启动桌面分身之前，请先了解它会做什么：\n\n1. 本程序以管理员权限运行，并会启用 Windows 子会话功能；退出程序时不会主动关闭该系统功能。\n2. 可在「控制中心 → 诊断 → 关闭 Child Sessions」中请求关闭。\n3. 分身是与当前账户关联的另一个桌面，会使用本机资源并共享可访问的文件；它不提供沙盒隔离。目标程序的运行权限取决于启动设置。\n\n是否继续？"),
+        Pair("Startup.FirstRun.Message", "启动桌面分身之前，请先了解它会做什么：\n\n1. 本程序以管理员权限运行，并会启用 Windows 子会话功能；退出程序时不会主动关闭该系统功能。\n2. 可在「控制中心 → 诊断 → 关闭 Child Sessions」中请求关闭。\n3. 分身是与当前账户关联的另一个桌面，会使用本机资源并共享可访问的文件；它不提供沙盒隔离。目标程序的运行权限取决于启动设置。\n4. 新建分身时会将全机 RDP 帧间隔暂设为 15 毫秒，可能影响同时新建的远程会话。登录后还原，如遇断电等中断，下次启动时检查并恢复。\n\n是否继续？"),
         Pair("Startup.Blocked.Title", "无法启动桌面分身"),
         Pair("Startup.NeedTarget.Title", "还需要选择目标程序"),
         Pair("Startup.NeedTarget.Message", "请先选择程序，再开启管理员自动启动。"),

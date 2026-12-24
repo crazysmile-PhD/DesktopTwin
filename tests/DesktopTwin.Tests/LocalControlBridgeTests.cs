@@ -44,6 +44,56 @@ public sealed class LocalControlBridgeTests
     }
 
     [Fact]
+    public async Task FpsRequestUsesTheBridgeDeadlineAndReportsUnavailableSessions()
+    {
+        var name = "DesktopTwin.Control." + Guid.NewGuid().ToString("N");
+        var calls = 0;
+        using var bridge = new LocalControlBridge(name, (request, cancellation) =>
+        {
+            calls++;
+            if (request.Command != "fps" || !cancellation.CanBeCanceled)
+                throw new InvalidOperationException("Unexpected command or missing deadline.");
+            if (calls == 1) throw new InvalidOperationException("No active child session.");
+            return Task.FromResult<object>(new { InputFps = 32, OutputFps = 31 });
+        });
+        using var unavailable = await SendAsync(name, "{\"command\":\"fps\"}");
+        Assert.False(unavailable.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal("No active child session.", unavailable.RootElement.GetProperty("error").GetString());
+        using var response = await SendAsync(name, "{\"command\":\"fps\"}");
+        Assert.True(response.RootElement.GetProperty("ok").GetBoolean());
+        var result = response.RootElement.GetProperty("result");
+        Assert.Equal(32, result.GetProperty("inputFps").GetInt32());
+        Assert.Equal(31, result.GetProperty("outputFps").GetInt32());
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3601)]
+    public void RdpFrameMeterRefusesInvalidDuration(int seconds) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => RdpFrameMeter.Measure(seconds, CancellationToken.None));
+
+    [Fact]
+    public void RdpFrameMeterHonorsCancellationBeforeOpeningCounters()
+    {
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => RdpFrameMeter.Measure(1, stop.Token));
+    }
+
+    [Fact]
+    public void RdpFrameMeterNormalizesByActualTimeAndPreservesZero()
+    {
+        var reading = new RdpFrameMeter.Reading([90, 60, 3, 30, 0, 0], 2, 2);
+        Assert.Equal(45, reading.InputFps);
+        Assert.Equal(30, reading.OutputFps);
+        Assert.Equal(1.5, reading.EncodeMs);
+        Assert.Equal(15, reading.ServerSkippedPerSecond);
+        Assert.Equal(0, reading.ClientSkippedPerSecond);
+        Assert.Equal(0, reading.NetworkSkippedPerSecond);
+    }
+
+    [Fact]
     public async Task MalformedClientDoesNotStopTheNextValidRequest()
     {
         var name = "DesktopTwin.Control." + Guid.NewGuid().ToString("N");

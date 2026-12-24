@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -8,6 +9,7 @@ internal interface IChildSessionPlatform
     bool IsChildSessionsEnabled();
     uint? TryGetChildSessionId();
     bool IsSessionActive(uint sessionId);
+    IDisposable? TryBeginSessionFrameGuard() => null;
     void EnableChildSessions();
     void DisableChildSessions();
     (string State, string StartType) QueryTermService();
