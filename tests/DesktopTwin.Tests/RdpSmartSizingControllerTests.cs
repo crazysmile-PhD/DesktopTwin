@@ -1,9 +1,35 @@
 using DesktopTwin.Interop;
+using System.Drawing;
 
 namespace DesktopTwin.Tests;
 
 public sealed class RdpSmartSizingControllerTests
 {
+    [Fact]
+    public void MatchingDesktopKeepsNativeBoundsButExplicitModeChangesStillRefresh()
+    {
+        var callbacks = new Queue<Action>();
+        var refreshes = 0;
+        var controller = new RdpSmartSizingController(_ => { }, callbacks.Enqueue, () => refreshes++);
+        var client = new Size(1920, 1080);
+        controller.Apply(true);
+        for (var i = 0; i < 100; i++) controller.ScheduleDesktopRefresh(client, client);
+        Assert.Empty(callbacks);
+
+        Set(controller, false);
+        controller.ScheduleDesktopRefresh(client, client);
+        Assert.Single(callbacks);
+        callbacks.Dequeue()();
+        Assert.Equal(1, refreshes);
+
+        controller.ScheduleDesktopRefresh(null, client);
+        controller.ScheduleDesktopRefresh(new Size(1920, 1079), client);
+        controller.ScheduleDesktopRefresh(new Size(1919, 1080), client);
+        Assert.Single(callbacks);
+        callbacks.Dequeue()();
+        Assert.Equal(2, refreshes);
+    }
+
     [Fact]
     public void RepeatedSettingWritesOnceAndQueuesOneRefresh()
     {

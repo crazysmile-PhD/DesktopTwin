@@ -185,9 +185,18 @@ public partial class MainWindow : FluentWindow
     internal RdpDisplaySettings GetWindowDisplaySettings()
     {
         var dpi = VisualTreeHelper.GetDpi(this);
+        if (RdpViewport.IsVisible && RdpViewport.IsArrangeValid)
+            return RdpDisplaySettings.FromViewport(RdpViewport.ActualWidth, RdpViewport.ActualHeight, dpi.DpiScaleX);
+        var margin = RdpViewport.Margin;
         return RdpDisplaySettings.FromViewport(
-            Math.Max(0, DesktopArea.ActualWidth - (_isFullscreen ? 0 : 6)),
-            Math.Max(0, DesktopArea.ActualHeight - (_isFullscreen ? 0 : 3)), dpi.DpiScaleX);
+            DesktopArea.ActualWidth - margin.Left - margin.Right,
+            DesktopArea.ActualHeight - margin.Top - margin.Bottom, dpi.DpiScaleX);
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (IsLoaded) QueueDisplayResize();
     }
 
     private void OnDesktopAreaSizeChanged(object sender, SizeChangedEventArgs e) => QueueDisplayResize();
@@ -504,6 +513,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnDesktopSizeChanged(object? sender, EventArgs e)
     {
+        RdpViewport.ReportedDesktopSize = RdpHost.ReportedDesktopSize;
         if (_pendingDisplaySize is { } size && RdpHost.ReportedDesktopSize == size)
             CancelDisplayConfirmation();
         QueueDisplayResize();

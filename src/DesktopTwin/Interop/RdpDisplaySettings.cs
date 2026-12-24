@@ -12,9 +12,10 @@ internal readonly record struct RdpDisplaySettings(Size DesktopSize, uint ScaleF
     internal static RdpDisplaySettings FromViewport(double width, double height, double dpiScale)
     {
         if (!double.IsFinite(dpiScale) || dpiScale <= 0) dpiScale = 1;
-        var pixelWidth = (int)Math.Clamp(Math.Round(width * dpiScale),
-            SessionSettings.MinDesktopWidth, SessionSettings.MaxDesktopWidth);
-        var pixelHeight = (int)Math.Clamp(Math.Round(height * dpiScale),
+        // MS-RDPEDISP 2.2.2.2.1 requires an even monitor width.
+        var pixelWidth = (int)Math.Clamp(Math.BitIncrement(width * dpiScale),
+            SessionSettings.MinDesktopWidth, SessionSettings.MaxDesktopWidth) & ~1;
+        var pixelHeight = (int)Math.Clamp(Math.BitIncrement(height * dpiScale),
             SessionSettings.MinDesktopHeight, SessionSettings.MaxDesktopHeight);
         return new(new Size(pixelWidth, pixelHeight), GetScaleFactor(dpiScale));
     }

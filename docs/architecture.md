@@ -31,9 +31,13 @@ App 提供视窗工厂并保留具体 MainWindow 引用。会话服务只使用 
 
 `DesktopViewport` 根据 `DesktopAspectRatio` 测量并安排 `WindowsFormsHost` 的实际矩形，不使用视觉变换缩放原生 HWND。窗口贴边、调整尺寸、隐藏恢复及分辨率变更均由 WPF 布局重新计算；多余空间露出父容器的黑色背景，不再改写系统分屏给出的外层窗口尺寸。比例固定跟随分身分辨率，旧版 `KeepAspectRatio` 设置不再参与运行。
 
-`WindowsFormsHost` 安排 `RdpControlContainer`，由容器的 Dock 布局保持 ActiveX 的原点与填充尺寸，容器负责释放其子控件。直接承载 ActiveX 时，控件自行改变原生尺寸后，WPF 相同的布局约束可能不会再覆盖该尺寸；对应实现见 [.NET WPF 的 ArrangeOverride](https://github.com/dotnet/wpf/blob/main/src/Microsoft.DotNet.Wpf/src/WindowsFormsIntegration/System/Windows/Integration/WindowsFormsHost.cs)。新回归测试覆盖纵向/横向比例往返和控件自行偏移；远端分辨率变化与登录完成也会排队刷新原生缩放，即使属性值或宿主矩形没变。
+`WindowsFormsHost` 安排 `RdpControlContainer`，由容器的 Dock 布局保持 ActiveX 的原点与填充尺寸，容器负责释放其子控件。直接承载 ActiveX 时，控件自行改变原生尺寸后，WPF 相同的布局约束可能不会再覆盖该尺寸；对应实现见 [.NET WPF 的 ArrangeOverride](https://github.com/dotnet/wpf/blob/main/src/Microsoft.DotNet.Wpf/src/WindowsFormsIntegration/System/Windows/Integration/WindowsFormsHost.cs)。新回归测试覆盖纵向/横向比例往返和控件自行偏移；登录或尺寸回调中，只有远端回报尺寸未知或与 ActiveX 客户区不同时才排队刷新原生缩放。用户切换缩放方式仍触发刷新，已排队的显式切换不会被尺寸确认取消。
 
-默认的 `AutomaticDesktopSize` 根据内容区物理像素和本机 DPI 计算 `RdpDisplaySettings`，初次连接即使用该尺寸；联机变化通过 300 毫秒合并的 `UpdateSessionDisplaySettings` 请求处理，不触发设置重连。日志区分请求接受和 `OnRemoteDesktopSizeChange` 确认；界面始终按回报的实际尺寸显示，拒绝或两秒内未确认时提示一次。不会因为尺寸更新失败自动断开或注销。接口依据为微软的 [UpdateSessionDisplaySettings](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/mt703457(v=vs.85)) 和 [缩放属性](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property)。
+自动模式按整个视口计算目标，不能从已留黑边的子控件反推下一次请求。布局未就绪时从内容区扣除实际边距。DPI 改变后也合并更新请求。由于 WindowsFormsHost 可能沿用相同逻辑尺寸下的旧约束，视口在 DPI 改变后的首次布局中同步一次 WinForms 容器像素尺寸。依据 [MS-RDPEDISP 2.2.2.2.1](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c)，自动宽度向下对齐到偶数，高度保留完整像素，仍遵守现有分辨率上下限。手动分辨率不经过该换算。
+
+[WindowsFormsHost 的尺寸换算](https://github.com/dotnet/wpf/blob/main/src/Microsoft.DotNet.Wpf/src/WindowsFormsIntegration/System/Windows/Integration/Convert.cs#L244-L291) 会截去像素小数。确认的桌面完整放得下，且剩余宽度不足两个像素或剩余高度不足一个像素时，直接用确认的宽高换算布局尺寸。用 `Math.BitIncrement` 补偿浮点运算把整数像素算到前一个可表示值的情况。其余情况仍按比例居中。
+
+默认的 `AutomaticDesktopSize` 根据内容区物理像素和本机 DPI 计算 `RdpDisplaySettings`，初次连接即使用该尺寸。联机变化通过 300 毫秒合并的 `UpdateSessionDisplaySettings` 请求处理，不触发设置重连。日志区分请求接受和 `OnRemoteDesktopSizeChange` 确认；界面始终按回报的实际尺寸显示，拒绝或两秒内未确认时提示一次。不会因为尺寸更新失败自动断开或注销。接口依据为微软的 [UpdateSessionDisplaySettings](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/mt703457(v=vs.85)) 和 [缩放属性](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property)。
 
 `RdpDisplayRequestController` 只缓存原生调用接受的请求。相同请求在两秒确认窗口内合并；确认缺失后允许后续窗口事件重试，已经确认且实际尺寸未变时继续去重。COM 失败会清除缓存，连接开始和登录完成时重置。只有需要提交新请求时才通过 COM 检查连接。回报尺寸吻合后取消确认计时，如果两秒内尺寸又变回旧值，则重新等待确认，期间避免重复提交。
 
