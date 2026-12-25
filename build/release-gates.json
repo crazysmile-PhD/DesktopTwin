@@ -30,6 +30,7 @@
     "description": "Opt-in child desktop control validates commands, isolates diagnostics, suppresses credential prompts and checks the confirmed session before logoff.",
     "tests": [
       "DesktopTwin.Tests.AgentBridgeTests.AgentModeIsExclusiveAndLeavesDiagnosticsRestricted",
+      "DesktopTwin.Tests.SessionLogoffOperationTests.ConcurrentTimerRegistrationAndClockAdvancesFireEachTimerOnce",
       "DesktopTwin.Tests.AgentBridgeTests.ExitCommitsOnceOnlyAfterPositiveAcknowledgement",
       "DesktopTwin.Tests.AgentBridgeTests.RejectedRequestsDoNotBlockValidChildActions",
       "DesktopTwin.Tests.AgentBridgeTests.LargeScreenshotReplySurvivesFramingAndReconnect",

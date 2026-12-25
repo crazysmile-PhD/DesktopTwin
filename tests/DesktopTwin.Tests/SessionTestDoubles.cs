@@ -8,33 +8,45 @@ namespace DesktopTwin.Tests;
 
 internal sealed class ManualSessionTime : TimeProvider
 {
+    private readonly Lock _gate = new();
     private readonly List<ManualTimer> _timers = [];
     private long _timestamp;
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-    public override long GetTimestamp() => _timestamp;
-    public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(_timestamp);
-    internal int TimerCount => _timers.Count(timer => !timer.Disposed && timer.Due != long.MaxValue);
+    public override long GetTimestamp() { lock (_gate) return _timestamp; }
+    public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(GetTimestamp());
+    internal int TimerCount
+    {
+        get { lock (_gate) return _timers.Count(timer => !timer.Disposed && timer.Due != long.MaxValue); }
+    }
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var timer = new ManualTimer(this, callback, state);
-        _timers.Add(timer);
-        timer.Change(dueTime, period);
+        lock (_gate)
+        {
+            timer.Change(dueTime, period);
+            _timers.Add(timer);
+        }
         return timer;
     }
 
     internal void Advance(TimeSpan amount)
     {
-        var target = _timestamp + amount.Ticks;
-        while (true)
+        // Synchronous callbacks may re-enter this clock. Async delay continuations
+        // must observe the completed advance before scheduling another timer.
+        lock (_gate)
         {
-            var next = _timers.Where(timer => !timer.Disposed && timer.Due <= target).MinBy(timer => timer.Due);
-            if (next is null) break;
-            _timestamp = next.Due;
-            next.Due = next.Period > 0 ? _timestamp + next.Period : long.MaxValue;
-            next.Fire();
+            var target = _timestamp + amount.Ticks;
+            while (true)
+            {
+                var next = _timers.Where(timer => !timer.Disposed && timer.Due <= target).MinBy(timer => timer.Due);
+                if (next is null) break;
+                _timestamp = next.Due;
+                next.Due = next.Period > 0 ? _timestamp + next.Period : long.MaxValue;
+                next.Fire();
+            }
+            _timestamp = target;
         }
-        _timestamp = target;
     }
 
     private sealed class ManualTimer(ManualSessionTime owner, TimerCallback callback, object? state) : ITimer
@@ -45,12 +57,15 @@ internal sealed class ManualSessionTime : TimeProvider
         internal void Fire() => callback(state);
         public bool Change(TimeSpan dueTime, TimeSpan period)
         {
-            if (Disposed) return false;
-            Due = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : owner._timestamp + dueTime.Ticks;
-            Period = period.Ticks;
-            return true;
+            lock (owner._gate)
+            {
+                if (Disposed) return false;
+                Due = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : owner._timestamp + dueTime.Ticks;
+                Period = period.Ticks;
+                return true;
+            }
         }
-        public void Dispose() => Disposed = true;
+        public void Dispose() { lock (owner._gate) Disposed = true; }
         public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
     }
 }
