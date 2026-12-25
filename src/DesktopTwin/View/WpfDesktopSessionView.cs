@@ -29,7 +29,7 @@ internal sealed class WpfDesktopSessionView : IDesktopSessionView
     {
         if (!_window.IsVisible) _window.Show();
         if (_window.WindowState == WindowState.Minimized) _window.WindowState = WindowState.Normal;
-        _window.Activate();
+        if (_window.ShowActivated) _window.Activate();
     }
 
     public void Hide() => _window.Hide();

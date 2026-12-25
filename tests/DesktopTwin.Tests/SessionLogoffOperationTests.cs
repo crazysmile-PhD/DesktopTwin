@@ -5,6 +5,22 @@ namespace DesktopTwin.Tests;
 public sealed class SessionLogoffOperationTests
 {
     [Fact]
+    public void ConcurrentTimerRegistrationAndClockAdvancesFireEachTimerOnce()
+    {
+        var time = new ManualSessionTime();
+        var step = TimeSpan.FromMilliseconds(200);
+        var calls = new int[256];
+        Parallel.For(0, calls.Length, index =>
+        {
+            using var timer = time.CreateTimer(_ => Interlocked.Increment(ref calls[index]), null, step, Timeout.InfiniteTimeSpan);
+            time.Advance(step);
+        });
+        Assert.All(calls, count => Assert.Equal(1, count));
+        Assert.Equal(step.Ticks * calls.Length, time.GetTimestamp());
+        Assert.Equal(0, time.TimerCount);
+    }
+
+    [Fact]
     public async Task ExitCanFinishAfterRequestWhileWindowsIsStillCleaningUp()
     {
         var request = Task.FromResult<uint?>(17);

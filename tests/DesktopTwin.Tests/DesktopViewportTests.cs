@@ -158,6 +158,32 @@ public sealed class DesktopViewportTests
         AssertClose(500, fixture.Window.ActualHeight);
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyUnattendedConnectionsSuppressNativeCredentialPromptsOnEveryHost(bool unattended) => RunOnSta(() =>
+    {
+        using var container = new RdpControlContainer(
+            unattended ? new RdpActiveXHost(suppressCredentialPrompts: true) : new RdpActiveXHost());
+        using var host = new WindowsFormsHost { Child = container };
+        using var fixture = new WindowFixture(host);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var current = Assert.IsType<RdpActiveXHost>(container.PrepareHost());
+            var ocx = current.GetOcx();
+            Assert.NotNull(ocx);
+            var client = (RdpActiveXHost.IMsRdpClientNonScriptable5)ocx;
+            foreach (var initial in new[] { false, true })
+            {
+                client.put_AllowPromptingForCredentials(initial);
+                Assert.Equal(initial, client.get_AllowPromptingForCredentials());
+                current.ApplyCredentialPromptPolicy();
+                Assert.Equal(initial && !unattended, client.get_AllowPromptingForCredentials());
+                Assert.Equal(0, current.ConnectedState);
+            }
+        }
+    });
+
     [Fact]
     public void ReconnectReplacesOnlyTheOcxAndDropsEventsFromRetiredControls() => RunOnSta(() =>
     {

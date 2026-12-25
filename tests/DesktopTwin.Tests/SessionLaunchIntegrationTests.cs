@@ -14,6 +14,7 @@ public sealed class SessionLaunchIntegrationTests : IClassFixture<SessionLaunchF
 
     [Theory]
     [InlineData("DesktopTwin.InputReceiver.exe")]
+    [InlineData("DesktopTwin.AgentReceiver.exe")]
     [InlineData("DesktopTwin.LaunchWorker.exe")]
     public void ReusingInstalledProgramStillVerifiesEveryByte(string name)
     {

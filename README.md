@@ -2,6 +2,12 @@
 
 在窗口里连接 Windows 自带的子会话，让另一组桌面程序在同一台电脑上运行。
 
+## 无需操作主桌面
+
+分身已连接时，双击 `DesktopTwin.FrameRecorder.exe` 即可记录 60 秒的分身传输帧率。也可由 AI 直接运行 `DesktopTwin.FrameRecorder.exe --seconds 10 --process example.exe`，取得逐秒 CSV 和 JSON 摘要。程序名只用于附加分身内的进程号与内存用量。记录器不截图、不发送键鼠，也不需要打开控制接口。
+
+需要从启动到退出操作分身时，使用独立的 `agent.ps1`。它可以在后台查询窗口、截取分身画面、点击一般对话框和输入中文。用 `pwsh -File build/publish-agent.ps1` 构建，或从 Actions 的 `DesktopTwin-win-x64` 产物解压 `agent` 目录。详见[示例和授权范围](docs/agent.md)。
+
 本仓库延续 [batvbs/DesktopTwin](https://github.com/batvbs/DesktopTwin) 的实现；桌面分身代码最初来自 [BetterGI](https://github.com/babalae/better-genshin-impact)。许可证为 GPL-3.0，第三方说明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## 当前工具与依赖版本

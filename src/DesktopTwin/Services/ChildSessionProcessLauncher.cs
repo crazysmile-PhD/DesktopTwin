@@ -71,10 +71,13 @@ public static class ChildSessionProcessLauncher
     }
 
     internal static Task LaunchInputReceiverAsync(uint sessionId, string path, string arguments, CancellationToken token)
+        => LaunchReceiverAsync(sessionId, path, arguments, true, token);
+
+    internal static Task LaunchReceiverAsync(uint sessionId, string path, string arguments, bool elevated, CancellationToken token)
     {
         var fullPath = ValidateExecutablePath(path);
         return TrackLaunch(cancel => LaunchWithTemporaryTaskAsync(sessionId, fullPath, arguments,
-            Path.GetDirectoryName(fullPath) ?? AppContext.BaseDirectory, true, TaskNamePrefix,
+            Path.GetDirectoryName(fullPath) ?? AppContext.BaseDirectory, elevated, TaskNamePrefix,
             ChildSessionNativeMethods.TryGetChildSessionId, cancel, requireWindow: false), token);
     }
 

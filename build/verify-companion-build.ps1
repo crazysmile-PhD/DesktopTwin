@@ -25,7 +25,7 @@ function Invoke-CheckedBuild([string]$Name, [switch]$Rebuild) {
 
 function Read-Companions {
     $snapshot = @{}
-    foreach ($name in @('DesktopTwin.LaunchWorker.exe','DesktopTwin.InputReceiver.exe')) {
+    foreach ($name in @('DesktopTwin.LaunchWorker.exe','DesktopTwin.InputReceiver.exe','DesktopTwin.AgentReceiver.exe')) {
         $file = Get-Item -LiteralPath (Join-Path $repo "src/DesktopTwin/obj/$Configuration/net11.0-windows/$name")
         $snapshot[$name] = [ordered]@{
             sha256=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash

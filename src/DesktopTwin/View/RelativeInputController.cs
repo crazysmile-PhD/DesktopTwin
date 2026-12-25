@@ -89,7 +89,8 @@ internal sealed class RelativeInputController : IDisposable
     }
     private void Update()
     {
-        var enabled = _settings.Current.Session.RelativeMouseMode;
+        var enabled = _settings.Current.Session.RelativeMouseMode
+            && _window.DataContext is not MainWindowViewModel { Agent: not null };
         if (!enabled) { _failed = false; Failure = null; StopSession(); return; }
         var id = _service.ChildSessionId;
         if (!_window.RdpHost.LoginComplete || _service.ConnectedState != 1 || id is null)

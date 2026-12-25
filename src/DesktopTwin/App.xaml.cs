@@ -29,6 +29,8 @@ public partial class App : Application
     private ChildSessionService? _childSessionService;
     private MainWindow? _mainWindow;
     private LocalControlBridge? _controlBridge;
+    private AgentSession? _agent;
+    private AgentControlTarget? _agentTarget;
     private TrayIconController? _trayIcon;
     private Mutex? _singleInstanceMutex;
     private bool _ownsSingleInstanceMutex;
@@ -39,6 +41,9 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+#if AGENT_BUILD
+        if (e.Args is not ["--agent-pipe", _]) { Shutdown(2); return; }
+#endif
         if (e.Args is [SessionFrameGuard.Command, ..])
         {
             _isFrameGuard = true;
@@ -48,6 +53,11 @@ public partial class App : Application
 
         using var timing = new PerformanceTrace("应用初始化（OnStartup）");
         base.OnStartup(e);
+
+        string? pipe;
+        try { pipe = LocalControlBridge.ReadPipeArgument(e.Args); }
+        catch (ArgumentException error) { AppLog.Warn("控制管道参数无效。", error); Shutdown(2); return; }
+        if (e.Args is ["--agent-pipe", _]) _agent = new AgentSession();
 
         if (LocalizationCommandLine.TryHandle(e.Args))
         {
@@ -63,6 +73,12 @@ public partial class App : Application
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
             AppLog.Info("进程退出（ProcessExit 回调触发：正常退出路径）");
 
+        if (!AcquireInstance()) return;
+        InitializeDesktop(pipe);
+    }
+
+    private bool AcquireInstance()
+    {
         var createdNew = false;
         try
         {
@@ -78,10 +94,11 @@ public partial class App : Application
 
         if (!createdNew)
         {
+            if (_agent is not null) { Shutdown(3); return false; }
             if (TrySignalExistingInstance())
             {
                 Shutdown();
-                return;
+                return false;
             }
 
             MessageBox.Show(
@@ -90,11 +107,16 @@ public partial class App : Application
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
             Shutdown();
-            return;
+            return false;
         }
 
         _ownsSingleInstanceMutex = true;
-        SessionFrameInterval.RecoverPending();
+        return true;
+    }
+
+    private void InitializeDesktop(string? pipe)
+    {
+        if (_agent is null) SessionFrameInterval.RecoverPending();
 
         var assembly = typeof(App).Assembly;
         var build = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
@@ -104,7 +126,7 @@ public partial class App : Application
 
         _settings = new SettingsService();
 
-        if (_settings.SettingsFileProtected)
+        if (_settings.SettingsFileProtected && _agent is null)
         {
             MessageBox.Show(
                 AppLocale.Format("App.SettingsProtected", _settings.SettingsPath),
@@ -130,17 +152,28 @@ public partial class App : Application
         using (new PerformanceTrace("主窗口构造与显示"))
             _childSessionService.ShowWindow();
         MainWindow = _mainWindow;
-        StartControlBridge(e.Args);
+        try { StartControlBridge(pipe); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Error("无法启用本地控制。", error);
+            Shutdown(4);
+            return;
+        }
         if (_mainWindow is not null)
             _mainWindow.ContentRendered += OnFirstContentRendered;
 
         _trayIcon = new TrayIconController(_childSessionService, () => _mainWindow);
     }
 
-    private void StartControlBridge(string[] args)
+    private void StartControlBridge(string? pipe)
     {
-        var pipe = LocalControlBridge.ReadPipeArgument(args);
         if (pipe is null || _mainWindow is null || _settings is null) return;
+        if (_agent is not null)
+        {
+            _agentTarget = new AgentControlTarget(_mainWindow, _agent, _settings);
+            _controlBridge = LocalControlBridge.StartAgent(pipe, _agentTarget.HandleAsync);
+            return;
+        }
         var target = new DesktopControlTarget(_mainWindow, _settings);
         _controlBridge = new LocalControlBridge(pipe, target.HandleControlRequestAsync);
     }
@@ -149,6 +182,7 @@ public partial class App : Application
     {
         if (sender is Window window) window.ContentRendered -= OnFirstContentRendered;
         AppLog.Info($"性能计时：App 创建至首帧 = {Stopwatch.GetElapsedTime(_startupTick).TotalMilliseconds:F0} ms");
+        if (_agent is not null) return;
         _ = Task.Run(() =>
         {
             LegacyUuAgentCleanup.Run();
@@ -160,9 +194,9 @@ public partial class App : Application
     {
         return new ChildSessionService(settings, service =>
         {
-            _mainWindow = new MainWindow(service, settings, new MainWindowViewModel(service, settings));
+            _mainWindow = new MainWindow(service, settings, new MainWindowViewModel(service, settings, _agent));
             return new WpfDesktopSessionView(_mainWindow);
-        }, new WindowsChildSessionPlatform(),
+        }, new WindowsChildSessionPlatform(agent: _agent is not null),
             new WpfSessionDispatcher(Dispatcher), TimeProvider.System);
     }
 
@@ -183,6 +217,8 @@ public partial class App : Application
         _trayIcon = null;
         _controlBridge?.Dispose();
         _controlBridge = null;
+        _agentTarget?.Dispose();
+        _agentTarget = null;
 
         _childSessionService?.Dispose();
         _settings?.Dispose();
@@ -292,7 +328,7 @@ public partial class App : Application
         window.SetCurrentValue(Window.TopmostProperty, original);
     }
 
-    private static void OnDispatcherUnhandledException(
+    private void OnDispatcherUnhandledException(
         object sender,
         DispatcherUnhandledExceptionEventArgs e)
     {
@@ -304,6 +340,13 @@ public partial class App : Application
         }
 
         AppLog.Error("界面线程未处理异常。", e.Exception);
+        if (_agent is not null)
+        {
+            _agent.ReportError(e.Exception.GetBaseException().Message);
+            e.Handled = true;
+            if (_controlBridge is null) Shutdown(5);
+            return;
+        }
 
         MessageBox.Show(
             Locale.Format("App.UnhandledError", e.Exception.GetBaseException().Message),

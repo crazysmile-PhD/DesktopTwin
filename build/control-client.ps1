@@ -25,7 +25,7 @@ function Read-Exactly([IO.Stream]$Stream, [int]$Count, [Threading.CancellationTo
     return ,$buffer
 }
 
-$pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+$pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous, [Security.Principal.TokenImpersonationLevel]::Identification)
 $deadline = [Threading.CancellationTokenSource]::new($TimeoutMilliseconds)
 try {
     $token = $deadline.Token
@@ -36,7 +36,7 @@ try {
     $null = $pipe.FlushAsync($token).GetAwaiter().GetResult()
     $replyHeader = Read-Exactly $pipe 4 $token
     $length = [BitConverter]::ToInt32($replyHeader, 0)
-    if ($length -lt 1 -or $length -gt 1048576) { throw 'Invalid response length.' }
+    if ($length -lt 1 -or $length -gt 64MB) { throw 'Invalid response length.' }
     $reply = Read-Exactly $pipe $length $token
     $ack = [byte[]]@(1)
     $null = $pipe.WriteAsync($ack, 0, 1, $token).GetAwaiter().GetResult()

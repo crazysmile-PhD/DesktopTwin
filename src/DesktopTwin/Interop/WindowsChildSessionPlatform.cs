@@ -8,12 +8,12 @@ using Microsoft.Win32;
 
 namespace DesktopTwin.Interop;
 
-internal sealed class WindowsChildSessionPlatform : IChildSessionPlatform
+internal sealed class WindowsChildSessionPlatform(bool agent = false) : IChildSessionPlatform
 {
     public bool IsChildSessionsEnabled() => ChildSessionNativeMethods.IsChildSessionsEnabled();
     public uint? TryGetChildSessionId() => ChildSessionNativeMethods.TryGetChildSessionId();
     public bool IsSessionActive(uint sessionId) => ChildSessionNativeMethods.IsSessionActive(sessionId);
-    public IDisposable? TryBeginSessionFrameGuard() => SessionFrameGuard.TryBegin();
+    public IDisposable? TryBeginSessionFrameGuard() => agent ? null : SessionFrameGuard.TryBegin();
     public void EnableChildSessions() => ChildSessionNativeMethods.EnableChildSessions();
     public void DisableChildSessions() => ChildSessionNativeMethods.DisableChildSessions();
     public (string State, string StartType) QueryTermService() => ChildSessionEnvironmentCheck.QueryTermService();

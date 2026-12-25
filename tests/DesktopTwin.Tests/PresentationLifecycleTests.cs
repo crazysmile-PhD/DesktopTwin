@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Threading;
 using DesktopTwin.Services;
+using DesktopTwin.View;
 using DesktopTwin.ViewModel;
 
 namespace DesktopTwin.Tests;
@@ -12,6 +13,114 @@ namespace DesktopTwin.Tests;
 [Collection(WindowsDesktopTestGroup.Name)]
 public sealed class PresentationLifecycleTests
 {
+    [Fact]
+    public void AgentRequiresFirstUseConsentAndReportsConnectionErrorsWithoutPrompts() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        var agent = new AgentSession();
+        using var vm = new MainWindowViewModel(rig.Service, rig.Settings, agent);
+        var idle = agent.GetState(vm, false);
+        Assert.Equal("idle", idle.Status);
+        Assert.Null(idle.SessionId);
+        var error = Assert.Throws<InvalidOperationException>(() => agent.Start(vm, false));
+        Assert.Contains("-EnableChildSessions", error.Message);
+        Assert.Equal(error.Message, agent.GetState(vm, false).Error);
+        Assert.Equal(0, rig.Platform.EnableCalls);
+        Assert.Empty(rig.View.Client.Connections);
+
+        rig.View.Client.ConnectError = new ArgumentException("synthetic failure");
+        agent.Start(vm, true);
+        Assert.Equal("connecting", agent.GetState(vm, false).Status);
+        PumpUntil(() => !vm.StartCommand.IsRunning);
+        var failed = agent.GetState(vm, false);
+        Assert.Equal("error", failed.Status);
+        Assert.Contains("synthetic failure", failed.Error);
+        Assert.False(vm.IsNotificationOpen);
+        Assert.False(rig.Settings.Current.ChildSessionNoticeAccepted);
+        Assert.Equal(1, rig.Platform.EnableCalls);
+
+        rig.View.Client.ConnectError = null;
+        agent.Start(vm, false);
+        PumpUntil(() => rig.View.Client.Connections.Count == 2);
+        rig.Platform.SessionId = 17;
+        rig.View.Client.Login();
+        PumpUntil(() => !vm.StartCommand.IsRunning);
+        var ready = agent.GetState(vm, true);
+        Assert.Equal("ready", ready.Status);
+        Assert.Null(ready.Error);
+        Assert.Equal(17u, ready.SessionId);
+    });
+
+    [Fact]
+    public void AgentClosingCancelsAQueuedConnectionBeforeEnablingChildSessions() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        var agent = new AgentSession();
+        using var vm = new MainWindowViewModel(rig.Service, rig.Settings, agent);
+        agent.Start(vm, true);
+        vm.IsSessionClosing = true;
+        PumpUntil(() => !vm.StartCommand.IsRunning);
+        Assert.Equal("closing", agent.GetState(vm, false).Status);
+        Assert.Empty(rig.View.Client.Connections);
+        Assert.Equal(0, rig.Platform.EnableCalls);
+    });
+
+    [Fact]
+    public void AgentNeverAutoLaunchesOrLogsOffDuringUnrequestedTeardown() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        rig.Settings.Update(s => s with
+        {
+            ChildSessionNoticeAccepted = true,
+            Launch = s.Launch with
+            {
+                TargetPath = TargetPath, TargetArguments = TargetArguments, RunAsAdministrator = true,
+                AutoLaunchOnConnect = true, ElevatedAutoLaunchConsent = ElevatedLaunchConsent.Issue(TargetPath, TargetArguments)
+            }
+        });
+        var agent = new AgentSession();
+        using var vm = new MainWindowViewModel(rig.Service, rig.Settings, agent);
+        agent.Start(vm, false);
+        PumpUntil(() => rig.View.Client.Connections.Count == 1);
+        rig.Platform.SessionId = 17;
+        Dispatcher.CurrentDispatcher.Invoke(() => rig.View.Client.Login(), DispatcherPriority.Normal);
+        PumpUntil(() => !vm.StartCommand.IsRunning);
+        Assert.Empty(rig.Platform.Launches);
+        rig.Service.Dispose();
+        Assert.Empty(rig.Platform.Logoffs);
+    });
+
+    [Fact]
+    public void AgentExitBindsConfirmationToSessionAndGenerationEvenWithNoSession() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        var agent = new AgentSession();
+        using var vm = new MainWindowViewModel(rig.Service, rig.Settings, agent);
+        Assert.Throws<InvalidOperationException>(() => agent.ConfirmExit(vm, null, true));
+        var idle = agent.GetState(vm, false);
+        Assert.Null(agent.ConfirmExit(vm, idle.ExitToken, false).SessionId);
+        rig.Platform.SessionId = 17;
+        Assert.Throws<InvalidOperationException>(() => agent.ConfirmExit(vm, idle.ExitToken, true));
+        var ready = agent.GetState(vm, true);
+        Assert.NotEqual(idle.ExitToken, ready.ExitToken);
+        Assert.Equal(ready.ExitToken, agent.GetState(vm, true).ExitToken);
+        Assert.Throws<InvalidOperationException>(() => agent.ConfirmExit(vm, ready.ExitToken, false));
+        var snapshot = agent.ConfirmExit(vm, ready.ExitToken, true);
+        Assert.Empty(rig.Platform.Logoffs);
+        AssertImmediate(rig.Service.LogoffConfirmedSessionAsync(snapshot));
+        rig.Platform.SessionId = 17;
+        Assert.Throws<InvalidOperationException>(() => agent.ConfirmExit(vm, ready.ExitToken, true));
+        Assert.NotEqual(ready.ExitToken, agent.GetState(vm, true).ExitToken);
+        Assert.Equal(17u, Assert.Single(rig.Platform.Logoffs));
+    });
+
+    [Fact]
+    public async Task AgentExitRejectsReplacementAndKeepsUnsavedSettingsWithoutDialogs()
+    {
+        var result = await BoundedProcessRunner.RunAsync("dotnet", $"\"{NativeSmokePath()}\" --agent-lifecycle", TimeSpan.FromSeconds(30));
+        Assert.True(result.ExitCode == 0, result.Output ?? "Agent lifecycle probe failed or exceeded its deadline.");
+    }
+
     [Fact]
     public void EachResolutionChangePublishesOneSetOfNotifications() => RunOnSta(() =>
     {

@@ -112,6 +112,12 @@ jobs:
           -p:RestoreLockedMode=true
           -o artifacts/publish/framework
 
+      - name: 构建本地 AI 控制工具并验证独立帧率记录器
+        shell: pwsh
+        run: |
+          ./build/publish-agent.ps1
+          ./build/test-frame-recorder.ps1 -Recorder artifacts/publish/agent/DesktopTwin.FrameRecorder.exe
+
       - name: 验证两个发布文件可启动并初始化 WPF
         shell: pwsh
         run: |

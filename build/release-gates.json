@@ -26,6 +26,29 @@
       "DesktopTwin.Tests.FullscreenWindowTests.SmallFullscreenRoundTripsKeepPlacementAndUserDisplayPreferences"
     ]
   },
+  "AGENT001": {
+    "description": "Opt-in child desktop control validates commands, isolates diagnostics, suppresses credential prompts and checks the confirmed session before logoff.",
+    "tests": [
+      "DesktopTwin.Tests.AgentBridgeTests.AgentModeIsExclusiveAndLeavesDiagnosticsRestricted",
+      "DesktopTwin.Tests.SessionLogoffOperationTests.ConcurrentTimerRegistrationAndClockAdvancesFireEachTimerOnce",
+      "DesktopTwin.Tests.AgentBridgeTests.ExitCommitsOnceOnlyAfterPositiveAcknowledgement",
+      "DesktopTwin.Tests.AgentBridgeTests.RejectedRequestsDoNotBlockValidChildActions",
+      "DesktopTwin.Tests.AgentBridgeTests.LargeScreenshotReplySurvivesFramingAndReconnect",
+      "DesktopTwin.Tests.AgentActionTests.MissingPointDoesNotBecomeAnUpperLeftClick",
+      "DesktopTwin.Tests.AgentActionTests.MousePointsAndDragEndpointsMustFitTheCurrentScreenshot",
+      "DesktopTwin.Tests.AgentActionTests.ButtonsRepetitionAndWheelAreBounded",
+      "DesktopTwin.Tests.AgentActionTests.UnicodeTextAcceptsPairsAndRejectsUnsupportedControlCharacters",
+      "DesktopTwin.Tests.AgentActionTests.OnlyNamedDesktopActionsAndExplicitKeySequencesAreAccepted",
+      "DesktopTwin.Tests.AgentActionTests.WindowActivationRequiresBothWindowAndProcessIdentity",
+      "DesktopTwin.Tests.DesktopViewportTests.OnlyUnattendedConnectionsSuppressNativeCredentialPromptsOnEveryHost(unattended: False)",
+      "DesktopTwin.Tests.DesktopViewportTests.OnlyUnattendedConnectionsSuppressNativeCredentialPromptsOnEveryHost(unattended: True)",
+      "DesktopTwin.Tests.PresentationLifecycleTests.AgentRequiresFirstUseConsentAndReportsConnectionErrorsWithoutPrompts",
+      "DesktopTwin.Tests.PresentationLifecycleTests.AgentClosingCancelsAQueuedConnectionBeforeEnablingChildSessions",
+      "DesktopTwin.Tests.PresentationLifecycleTests.AgentNeverAutoLaunchesOrLogsOffDuringUnrequestedTeardown",
+      "DesktopTwin.Tests.PresentationLifecycleTests.AgentExitBindsConfirmationToSessionAndGenerationEvenWithNoSession",
+      "DesktopTwin.Tests.PresentationLifecycleTests.AgentExitRejectsReplacementAndKeepsUnsavedSettingsWithoutDialogs"
+    ]
+  },
   "CTRL001": {
     "description": "Local diagnostics are opt-in, accept only bounded actions and recover from rejected clients.",
     "tests": [

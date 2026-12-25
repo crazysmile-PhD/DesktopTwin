@@ -14,6 +14,9 @@
 | `SessionConnection` | 唯一的连接阶段、重连合并、重试预算和截止时间所有者 |
 | `SessionFrameGuard` / `SessionFrameInterval` | 仅新建分身时由独立进程暂设系统 RDP 帧间隔。登录、失败、取消、主进程退出或超时后还原，异常中断后按[恢复记录](session-frame-interval.md)补救 |
 | `RdpFrameMeter` | 为[本地测试接口](local-control.md)读取 RemoteFX 图形计数器，不依赖前台焦点 |
+| `DesktopTwin.FrameRecorder` | 独立编译同一采样器，检查活动子会话，逐秒写入 CSV 并输出 JSON。无需启动控制端 |
+| `AgentSession` / `AgentControlTarget` | 管理[显式启用的 AI 模式](agent.md)、会话确认和本地命令。宿主仅在自己的调度线程访问 ActiveX |
+| `AgentChannel` / `AgentReceiver` | 按需启动普通权限的子会话接收端，核对程序、用户和会话。窗口、截图和输入都在子会话执行，主端断开后退出 |
 | `IChildSessionPlatform` / `WindowsChildSessionPlatform` | Windows 会话、服务状态读取与程序启动操作的边界和生产适配器 |
 | `ISessionDispatcher` / `WpfSessionDispatcher` | 将状态转换及控件命令串行调度到宿主 UI 线程 |
 | `RdpActiveXHost` | MsRdpClient10 COM 配置、连接/断开命令及原生回调 |
@@ -32,6 +35,8 @@ App 提供视窗工厂并保留具体 MainWindow 引用。会话服务只使用 
 架构测试禁止任何服务依赖具体窗口，没有豁免名单；契约和 DesktopSessionHost 也不能依赖 WPF 或 Interop。会话编排、连接状态机和注销观察不依赖 WPF、Interop 或注册表。App 显式注入 Windows 平台适配器、UI 调度器和 `TimeProvider`。会话端口不暴露环境诊断或修复动作；检查与修复只由诊断面板请求。ViewModel 通过幂等 `Dispose` 释放资源；WPF 窗口在关闭时调用。发布门禁见 [质量门禁](quality-gates.md)。
 
 ## 画面布局
+
+AI 版以当前权限启动。连接前通过 [AllowPromptingForCredentials](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpclientnonscriptable5-allowpromptingforcredentials) 禁用 ActiveX 凭据弹窗并读回核对。首次握手与每次重建均应用该设置。接收端在子会话的默认交互桌面使用 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)，保留 Windows 对高权限窗口的限制。
 
 `DesktopViewport` 根据 `DesktopAspectRatio` 测量并安排 `WindowsFormsHost` 的实际矩形，不使用视觉变换缩放原生 HWND。窗口贴边、调整尺寸、隐藏恢复及分辨率变更均由 WPF 布局重新计算；多余空间露出父容器的黑色背景，不再改写系统分屏给出的外层窗口尺寸。比例固定跟随分身分辨率，旧版 `KeepAspectRatio` 设置不再参与运行。
 
