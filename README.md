@@ -10,7 +10,9 @@
 .\DesktopTwin.FrameRecorder.exe --game example.exe --seconds 60
 ```
 
-结果保存到记录器旁的 `FPS` 文件夹。逐秒 CSV 和 JSON 摘要区分游戏提交帧率 `gameFps`、分身传输输入 `inputFps` 和输出 `outputFps`。若有多个同名进程，用 `--list` 查询分身内的 PID，再用 `--game-pid 123` 替换 `--game example.exe`。双击原程序默认只记录 60 秒分身帧率。记录器无需控制接口，不截图、不发送键鼠、不自动提权。游戏数据缺失时请查看[记录器说明](docs/agent.md#只记录帧率)中的权限与错误处理。
+结果保存到记录器旁的 `FPS` 文件夹。逐秒 CSV 和 JSON 摘要区分游戏提交帧率 `gameFps`、分身传输输入 `inputFps` 和输出 `outputFps`。若有多个同名进程，用 `--list` 查询分身内的 PID，再用 `--game-pid 123` 替换 `--game example.exe`。双击原程序默认只记录 60 秒分身帧率。
+
+分身里已用管理员权限启动的游戏也可用同一快捷方式尝试记录。记录器以当前权限核对进程身份，无需控制接口，不截图、不发送键鼠、不自动提权。无法确认游戏身份时仍保留可用的分身数据。详见[权限和缺失数据](docs/agent.md#权限和缺失数据)。
 
 需要从启动到退出操作分身时，使用独立的 `agent.ps1`。它可以在后台查询窗口、截取分身画面、点击一般对话框和输入中文。用 `pwsh -File build/publish-agent.ps1` 构建，或从 Actions 的 `DesktopTwin-win-x64` 产物解压 `agent` 目录。详见[示例和授权范围](docs/agent.md)。
 
