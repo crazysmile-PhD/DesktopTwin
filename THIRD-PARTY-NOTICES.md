@@ -31,6 +31,12 @@
 | [CommunityToolkit.Mvvm](https://github.com/CommunityToolkit/dotnet) | MIT | `ObservableProperty` / `RelayCommand` 源生成器 |
 | [Microsoft.Xaml.Behaviors.Wpf](https://github.com/microsoft/XamlBehaviorsWpf) | MIT | XAML 行为（拖拽、宽高比、尺寸记忆） |
 
+## 帧率记录器随附工具
+
+记录器工具包在 `PresentMon` 子目录分发 Intel 的 [PresentMon 2.6.1](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.1) 官方独立程序 `PresentMon-2.6.1-x64.exe`。仅指定游戏目标时调用该程序读取帧提交事件。构建脚本按固定 SHA-256 核对程序与两份许可文件。
+
+PresentMon © 2017–2024 Intel Corporation，使用 [MIT 许可证](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/LICENSE.txt)。其第三方组件的声明见 [THIRD_PARTY.txt](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/THIRD_PARTY.txt)。分发记录器工具包时请同时保留 `PresentMon/LICENSE.txt` 和 `PresentMon/THIRD_PARTY.txt`。
+
 ## 系统组件
 
 - **Remote Desktop ActiveX Control**（`MsRdpClient10`，CLSID `A0C63C30-F08D-4AB4-907C-34905D770C7D`）：

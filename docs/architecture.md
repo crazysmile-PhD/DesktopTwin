@@ -14,7 +14,7 @@
 | `SessionConnection` | 唯一的连接阶段、重连合并、重试预算和截止时间所有者 |
 | `SessionFrameGuard` / `SessionFrameInterval` | 仅新建分身时由独立进程暂设系统 RDP 帧间隔。登录、失败、取消、主进程退出或超时后还原，异常中断后按[恢复记录](session-frame-interval.md)补救 |
 | `RdpFrameMeter` | 为[本地测试接口](local-control.md)读取 RemoteFX 图形计数器，不依赖前台焦点 |
-| `DesktopTwin.FrameRecorder` | 独立编译同一采样器，检查活动子会话，逐秒写入 CSV 并输出 JSON。无需启动控制端 |
+| `DesktopTwin.FrameRecorder` | 核对活动子会话，独立采样 RemoteFX。指定游戏时，由随包的 PresentMon 采集该进程的提交事件，按 QPC 与分身采样区间对齐，在结束时生成[逐秒 CSV 和 JSON 摘要](agent.md#读取结果)。无需启动控制端 |
 | `AgentSession` / `AgentControlTarget` | 管理[显式启用的 AI 模式](agent.md)、会话确认和本地命令。宿主仅在自己的调度线程访问 ActiveX |
 | `AgentChannel` / `AgentReceiver` | 按需启动普通权限的子会话接收端，核对程序、用户和会话。窗口、截图和输入都在子会话执行，主端断开后退出 |
 | `IChildSessionPlatform` / `WindowsChildSessionPlatform` | Windows 会话、服务状态读取与程序启动操作的边界和生产适配器 |

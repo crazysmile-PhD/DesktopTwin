@@ -4,7 +4,13 @@
 
 ## 无需操作主桌面
 
-分身已连接时，双击 `DesktopTwin.FrameRecorder.exe` 即可记录 60 秒的分身传输帧率。也可由 AI 直接运行 `DesktopTwin.FrameRecorder.exe --seconds 10 --process example.exe`，取得逐秒 CSV 和 JSON 摘要。程序名只用于附加分身内的进程号与内存用量。记录器不截图、不发送键鼠，也不需要打开控制接口。
+**同时记录游戏和分身帧率。** 先连接分身并在里面启动游戏。将下面的 `example.exe` 换成实际游戏进程名，交给 AI 运行，或把参数加到记录器快捷方式的“目标”末尾。保留记录器旁的 `PresentMon` 文件夹。
+
+```powershell
+.\DesktopTwin.FrameRecorder.exe --game example.exe --seconds 60
+```
+
+结果保存到记录器旁的 `FPS` 文件夹。逐秒 CSV 和 JSON 摘要区分游戏提交帧率 `gameFps`、分身传输输入 `inputFps` 和输出 `outputFps`。若有多个同名进程，用 `--list` 查询分身内的 PID，再用 `--game-pid 123` 替换 `--game example.exe`。双击原程序默认只记录 60 秒分身帧率。记录器无需控制接口，不截图、不发送键鼠、不自动提权。游戏数据缺失时请查看[记录器说明](docs/agent.md#只记录帧率)中的权限与错误处理。
 
 需要从启动到退出操作分身时，使用独立的 `agent.ps1`。它可以在后台查询窗口、截取分身画面、点击一般对话框和输入中文。用 `pwsh -File build/publish-agent.ps1` 构建，或从 Actions 的 `DesktopTwin-win-x64` 产物解压 `agent` 目录。详见[示例和授权范围](docs/agent.md)。
 
@@ -37,7 +43,7 @@
 
 ## 使用
 
-新建分身时，程序会尝试将系统 RDP 帧间隔暂设为 15 毫秒，登录完成即还原。重连已有分身时会跳过此步骤。这个设置对全机生效，短时间内其他新建的远程会话也可能受影响。请查看[还原机制与限制](docs/session-frame-interval.md)和[读取 FPS](docs/local-control.md)。
+新建分身时，程序会尝试将系统 RDP 帧间隔暂设为 15 毫秒，登录完成即还原。重连已有分身时会跳过此步骤。这个设置对全机生效，短时间内其他新建的远程会话也可能受影响。请查看[还原机制与限制](docs/session-frame-interval.md)和[读取 FPS](docs/agent.md#只记录帧率)。
 
 1. 在 Windows 上运行构建产物。程序清单要求管理员权限；首次连接前会说明启用系统 Child Sessions 功能。
 2. 点击“启动并连接”。连接完成后，在分身窗口内运行程序，或从控制中心选择要启动的本地 `.exe`。

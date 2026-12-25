@@ -8,7 +8,8 @@ $repo = Split-Path -Parent $PSScriptRoot
 $artifacts = (New-Item -ItemType Directory -Path (Join-Path $repo 'artifacts') -Force).FullName
 $scratch = (New-Item -ItemType Directory -Path (Join-Path $artifacts ('meter-' + [guid]::NewGuid().ToString('N')))).FullName
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$sources = @((Join-Path $repo 'src\FrameRecorder\Program.cs'), (Join-Path $repo 'src\DesktopTwin\Diagnostics\RdpFrameMeter.cs'))
+$sources = @((Join-Path $repo 'src\DesktopTwin\Diagnostics\RdpFrameMeter.cs'))
+$sources += Get-ChildItem -LiteralPath (Join-Path $repo 'src/FrameRecorder') -Filter '*.cs' -File | Sort-Object Name | Select-Object -ExpandProperty FullName
 $flags = @('/nologo','/langversion:5','/warnaserror+','/platform:x64','/target:exe','/r:System.Web.Extensions.dll')
 
 function Invoke-RecorderTest([string]$Path, [int]$Code, [string[]]$Arguments) {
@@ -20,6 +21,21 @@ function Invoke-RecorderTest([string]$Path, [int]$Code, [string[]]$Arguments) {
     return $reply
 }
 
+function Assert-GameUnavailable($Result, [string]$Status) {
+    $rows = @(Import-Csv -LiteralPath $Result.csv)
+    $saved = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($Result.csv, '.json')) -Raw | ConvertFrom-Json
+    if ($Result.gameStatus -cne $Status -or $null -ne $Result.gameFps -or
+        $saved.ok -or $saved.gameStatus -cne $Status -or $null -ne $saved.gameFps -or !$saved.error -or
+        $Result.sampleCount -ne 2 -or $Result.inputFps -ne 45.5 -or $Result.outputFps -ne 40 -or $rows.Count -ne 2) {
+        throw "Missing game data must retain both RDP samples and report $Status."
+    }
+    foreach ($row in $rows) {
+        if ($row.inputFps -ne '45.5' -or $row.outputFps -ne '40' -or $row.gameFps -ne '' -or $row.gameStatus -cne $Status) {
+            throw 'Unavailable game FPS must be blank in the CSV, with valid RDP counters.'
+        }
+    }
+}
+
 try {
     $cli = Join-Path $scratch 'FrameRecorder.exe'
     if ($Recorder) {
@@ -28,20 +44,28 @@ try {
         & $csc @flags "/out:$cli" @sources
         if ($LASTEXITCODE) { throw 'Failed to compile the recorder.' }
     }
-    foreach ($invalid in @(
+    $invalidCases = @(
         @('--seconds','0'), @('--seconds','3601'), @('--seconds','0.5'), @('--seconds','1','--seconds','2'),
         @('--process','C:\test.exe'), @('--process','*'), @('--process','.exe'), @('--out','--seconds'),
-        @('--command','connect'), @('--out')
-    )) {
+        @('--command','connect'), @('--out'),
+        @('--game'), @('--game','C:\test.exe'), @('--game','*.exe'), @('--game','.exe'),
+        @('--game','a.exe','--game','b.exe'), @('--game-pid'), @('--game-pid','0'), @('--game-pid','-1'),
+        @('--game-pid','3.5'), @('--game-pid','2147483648'), @('--game-pid','42','--game-pid','42'),
+        @('--game','a.exe','--game-pid','42'), @('--process','a','--game','b.exe'),
+        @('--game-pid','42','--process','a'), @('--list','--seconds','2'), @('--list','--list')
+    )
+    foreach ($invalid in $invalidCases) {
         $null = Invoke-RecorderTest $cli 2 $invalid
     }
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $scratch 'FPS') -Filter '*.json')
-    if ($logs.Count -ne 10) { throw 'Argument failures must write distinct logs next to the executable.' }
+    if ($logs.Count -ne $invalidCases.Count) { throw 'Argument failures must write distinct logs next to the executable.' }
 
-    $probeSource = Join-Path $scratch 'Probe.cs'
-    $probe = Join-Path $scratch 'Probe.exe'
+    $probeDir = (New-Item -ItemType Directory -Path (Join-Path $scratch 'fixture')).FullName
+    $probeSource = Join-Path $probeDir 'Probe.cs'
+    $probe = Join-Path $probeDir 'Probe.exe'
     @'
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -49,14 +73,66 @@ using DesktopTwin.FrameRecorder;
 using Reading = DesktopTwin.Diagnostics.RdpFrameMeter.Reading;
 class Probe
 {
+    static int CheckFrames()
+    {
+        var frames = new GameFrames(42);
+        frames.Accept("Application,ProcessID,SwapChainAddress,PresentRuntime,FrameType,TimeInQPC,MsBetweenPresents");
+        frames.Accept("Game,DX.exe,42,0xA,DXGI,Application,5000000070,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Application,5000000000,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Application,4999999999,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Application,5000000100,16.4");
+        frames.Accept("Game.exe,42,0xB,DXGI,Application,5000000030,16.4");
+        frames.Accept("Game.exe,43,0xA,DXGI,Application,5000000040,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Intel XeSS-FG,5000000041,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,AMD AFMF,5000000042,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Unknown,5000000043,16.4");
+        frames.AddInterval(5000000000L, 5000000100L);
+        frames.AddInterval(5000000100L, 5000000200L);
+        frames.AddInterval(5000000200L, 5000000300L);
+        if (frames.Count(0) != 2 || frames.Count(1) != 1 || frames.Count(2) != 0) return 1;
+
+        frames.Accept("Game.exe,42,0xB,DXGI,Application,5000000199,16.4");
+        frames.Accept("Game.exe,42,0xB,DXGI,Application,5000000105,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Application,5000000070,16.4");
+        frames.Accept("Game.exe,42,0xA,DXGI,Application,5000000099,16.4");
+        frames.Accept("Game.exe,42,0xB,DXGI,Application,5000000105,16.4");
+        frames.Accept("Game.exe,42,0xB,DXGI,Application,5000000300,16.4");
+        if (frames.Count(0) != 3 || frames.Count(1) != 2 || frames.Count(2) != 0 || frames.Failure != null) return 2;
+
+        var malformed = new GameFrames(42);
+        malformed.Accept("Application,ProcessID,SwapChainAddress,FrameType,CPUStartQPC");
+        if (malformed.Failure != "invalidTrace") return 3;
+        var reordered = new GameFrames(42);
+        reordered.Accept("Application,TimeInQPC,FrameType,SwapChainAddress,ProcessID");
+        reordered.AddInterval(100, 200);
+        reordered.Accept("Game.exe,150,Application,0xFF,42");
+        if (reordered.Count(0) != 1) return 4;
+        reordered.Accept("Game.exe,NA,Application,0xFF,42");
+        if (reordered.Failure != "invalidTrace") return 5;
+        return 0;
+    }
+
     static int Main(string[] args)
     {
         Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
+        if (args[0] == "frames") return CheckFrames();
         int check = 0;
-        return Program.Run(args.Skip(1).ToArray(), delegate {
+        string[] options = args.Skip(1).ToArray();
+        uint session = 30;
+        if (args[0] == "list") session = int.MaxValue;
+        if (args[0] == "self")
+        {
+            using (var process = Process.GetCurrentProcess())
+            {
+                session = (uint)process.SessionId;
+                options = options.Concat(new[] { "--game-pid", process.Id.ToString(CultureInfo.InvariantCulture) }).ToArray();
+            }
+        }
+        return Program.Run(options, delegate {
             if (args[0] == "missing") throw new InvalidOperationException("no session");
-            return args[0] == "changed" && ++check > 2 ? 31u : 30u;
+            return args[0] == "changed" && ++check > 2 ? 31u : session;
         }, delegate(int seconds, Action<Reading> emit, CancellationToken token) {
+            if (args[0] == "list") throw new InvalidOperationException("listing must not sample counters");
             if (args[0] == "ambiguous") throw new InvalidOperationException("multiple counters");
             double[] counters = { 45.5, 40, 1.5, 0, 1, 2 };
             for (int i = 0; i < seconds; i++) emit(new Reading(counters, 1, 1));
@@ -70,6 +146,24 @@ class Probe
 '@ | Set-Content -LiteralPath $probeSource -Encoding utf8
     & $csc @flags "/out:$probe" /main:Probe @sources $probeSource
     if ($LASTEXITCODE) { throw 'Failed to compile the synthetic sampler.' }
+
+    & $probe frames
+    if ($LASTEXITCODE) { throw "PresentMon frame attribution failed in phase $LASTEXITCODE." }
+    $list = Invoke-RecorderTest $probe 0 @('list','--list')
+    if ($list.sessionId -ne [int]::MaxValue -or $list.processes.Count -ne 0 -or
+        (Get-ChildItem -LiteralPath $probeDir -Force | Where-Object Name -NotIn 'Probe.cs','Probe.exe')) {
+        throw 'Listing an empty synthetic session must return only stdout and leave no files or directories.'
+    }
+    $missingGame = 'DesktopTwin-Missing-' + [guid]::NewGuid().ToString('N') + '.exe'
+    $noMatch = Invoke-RecorderTest $probe 1 @('game','--game',$missingGame,'--seconds','2')
+    Assert-GameUnavailable $noMatch 'notFound'
+    if (Test-Path -LiteralPath (Join-Path $probeDir 'PresentMon')) { throw 'The synthetic fixture must not contain PresentMon.' }
+    $noMeter = Invoke-RecorderTest $probe 1 @('self','--seconds','2')
+    Assert-GameUnavailable $noMeter 'presentMonMissing'
+    $sidecar = (New-Item -ItemType Directory -Path (Join-Path $probeDir 'PresentMon')).FullName
+    Set-Content -LiteralPath (Join-Path $sidecar 'PresentMon-2.6.1-x64.exe') -Value 'invalid package' -Encoding ascii
+    $wrongDigest = Invoke-RecorderTest $probe 1 @('self','--seconds','2')
+    Assert-GameUnavailable $wrongDigest 'presentMonMismatch'
 
     $default = Invoke-RecorderTest $probe 0 @('default')
     if ($default.sampleCount -ne 60 -or @(Import-Csv -LiteralPath $default.csv).Count -ne 60) { throw 'Incorrect default duration.' }
