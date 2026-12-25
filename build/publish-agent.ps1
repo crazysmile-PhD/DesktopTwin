@@ -57,7 +57,7 @@ try {
     $compile = @(
         $compiler, '/nologo', '/noconfig', '/nostdlib', '/langversion:5', '/target:exe', '/platform:x64',
         '/warnaserror', '/deterministic', '/optimize+', "/r:$fx\mscorlib.dll", "/r:$fx\System.dll",
-        "/r:$fx\System.Core.dll", "/r:$fx\System.Web.Extensions.dll",
+        "/r:$fx\System.Core.dll", "/r:$fx\System.Web.Extensions.dll", "/r:$fx\System.Management.dll",
         '/win32icon:src/DesktopTwin/Assets/DesktopTwin.ico', "/out:$recorder",
         'src/DesktopTwin/Diagnostics/RdpFrameMeter.cs'
     )

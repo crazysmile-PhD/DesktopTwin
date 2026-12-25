@@ -9,10 +9,12 @@ namespace DesktopTwin.FrameRecorder
     // Place events by Present time, never by the time a line reached the reader.
     internal sealed class GameFrames
     {
+        private const int FrameLimit = 65536;
+
         private sealed class Interval
         {
             internal long Start, End;
-            internal int Maximum;
+            internal int Maximum, Total;
             internal Dictionary<ulong, HashSet<long>> Chains = new Dictionary<ulong, HashSet<long>>();
         }
 
@@ -20,6 +22,7 @@ namespace DesktopTwin.FrameRecorder
         private readonly List<Interval> intervals = new List<Interval>();
         private readonly List<KeyValuePair<long, ulong>> pending = new List<KeyValuePair<long, ulong>>();
         private int columns, process, chain, time, type;
+        private int retained, oldest;
         internal string Failure { get; private set; }
         internal bool HasFrames { get { return pending.Count != 0; } }
 
@@ -62,7 +65,7 @@ namespace DesktopTwin.FrameRecorder
             }
             if (intervals.Count == 0 || qpc >= intervals[intervals.Count - 1].End)
             {
-                if (pending.Count >= 65536) Failure = "traceOverflow";
+                if (pending.Count >= FrameLimit) Failure = "traceOverflow";
                 else pending.Add(new KeyValuePair<long, ulong>(qpc, swapChain));
                 return;
             }
@@ -81,15 +84,25 @@ namespace DesktopTwin.FrameRecorder
             if (!interval.Chains.TryGetValue(swapChain, out times))
                 interval.Chains.Add(swapChain, times = new HashSet<long>());
             // A game may have separate presentation chains for menus or video.
-            if (times.Add(qpc)) interval.Maximum = Math.Max(interval.Maximum, times.Count);
+            if (!times.Add(qpc)) return;
+            interval.Maximum = Math.Max(interval.Maximum, times.Count);
+            ++interval.Total;
+            ++retained;
+
+            // A batch can arrive many seconds late. Limit stored timestamps rather
+            // than discarding an interval after a fixed number of seconds.
+            while (retained > FrameLimit)
+            {
+                var expired = intervals[oldest++];
+                retained -= expired.Total;
+                expired.Chains = null;
+            }
         }
 
         internal void AddInterval(long startQpc, long endQpc)
         {
             var interval = new Interval { Start = startQpc, End = endQpc };
             intervals.Add(interval);
-            // Keep only counts for older seconds, even on an hour-long capture.
-            if (intervals.Count > 8) intervals[intervals.Count - 9].Chains = null;
             int keep = 0;
             for (int i = 0; i < pending.Count; ++i)
             {

@@ -69,7 +69,9 @@ ActiveX 的 `Connected` 属性和 WTS 状态可能在切换中短暂不一致。
 | `gameStatus` | 排查方法 |
 | --- | --- |
 | `notFound`、`ambiguous`、`exited` | 用 `--list` 确认游戏仍在活动分身中运行。其他会话的 PID 不可用。同名目标用 `--game-pid` 指定 |
-| `inaccessible`、`traceUnavailable` | 核对进程访问及[事件跟踪权限](agent.md#权限和缺失数据)。工具不会自行提权 |
+| `inaccessible` | 本机 WMI 查询不可用或未取得可信的进程身份。确认游戏仍在分身中运行，并检查当前账户能否读取 `Win32_Process` 的创建时间 |
+| `identityChanged` | PID、进程名、会话号或创建时间在核对时不一致。用 `--list` 重新确认目标，等游戏稳定运行后再记录 |
+| `traceUnavailable` | 检查 PresentMon 能否运行以及当前账户的[事件跟踪权限](agent.md#权限和缺失数据)。记录器不会自行提权 |
 | `presentMonMissing`、`presentMonMismatch` | 从同一构建产物重新解压完整的 `PresentMon` 文件夹，放在记录器旁边 |
 | `noFrames` | 该区间没有可计数的提交。核对选择的 PID 是否属于游戏渲染进程，检查游戏是否暂停或处于静止画面 |
 | `traceLost`、`traceInterrupted`、`traceDelayed`、`traceOverflow`、`invalidTrace` | 跟踪数据不完整或格式不符。确认使用随包版本，在稳定场景重新记录 |

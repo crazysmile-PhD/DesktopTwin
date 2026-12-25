@@ -10,7 +10,7 @@ $scratch = (New-Item -ItemType Directory -Path (Join-Path $artifacts ('meter-' +
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $sources = @((Join-Path $repo 'src\DesktopTwin\Diagnostics\RdpFrameMeter.cs'))
 $sources += Get-ChildItem -LiteralPath (Join-Path $repo 'src/FrameRecorder') -Filter '*.cs' -File | Sort-Object Name | Select-Object -ExpandProperty FullName
-$flags = @('/nologo','/langversion:5','/warnaserror+','/platform:x64','/target:exe','/r:System.Web.Extensions.dll')
+$flags = @('/nologo','/langversion:5','/warnaserror+','/platform:x64','/target:exe','/r:System.Web.Extensions.dll','/r:System.Management.dll')
 
 function Invoke-RecorderTest([string]$Path, [int]$Code, [string[]]$Arguments) {
     $lines = @(& $Path @Arguments)
@@ -71,8 +71,51 @@ using System.Linq;
 using System.Threading;
 using DesktopTwin.FrameRecorder;
 using Reading = DesktopTwin.Diagnostics.RdpFrameMeter.Reading;
+using Snapshot = DesktopTwin.FrameRecorder.GameIdentity.Snapshot;
 class Probe
 {
+    static int CheckIdentity()
+    {
+        const string created = "20260101120000.123456+000";
+        var original = new Snapshot(30, 42, "GAME.ExE", created);
+        Snapshot current = original;
+        int reads = 0, checks = 0;
+        bool exists = true;
+        Func<GameIdentity> create = () => new GameIdentity(30, 42, "Game",
+            pid => { reads++; return pid == 42 ? current : null; },
+            (sid, name, pid) => { checks++; return exists && sid == 30 && pid == 42 && string.Equals(name, "Game", StringComparison.OrdinalIgnoreCase); });
+
+        var identity = create();
+        if (identity.Begin() != null || reads != 1) return 1;
+        for (int i = 0; i < 60; i++) if (identity.Check() != null) return 2;
+        if (reads != 1 || checks < 60) return 3;
+        current = new Snapshot(30, 42, "Game.exe", created);
+        if (identity.Finish() != null || reads != 2) return 4;
+
+        foreach (string date in new[] { null, "", "invalid", "20260230120000.123456+000", "20260101120000.******+000" })
+        {
+            current = new Snapshot(30, 42, "Game.exe", date);
+            if (create().Begin() != "inaccessible") return 5;
+        }
+        current = null;
+        if (create().Begin() != "inaccessible") return 6;
+        foreach (var replacement in new Snapshot[] {
+            new Snapshot(31, 42, "Game.exe", created), new Snapshot(30, 43, "Game.exe", created),
+            new Snapshot(30, 42, "Other.exe", created), new Snapshot(30, 42, "Game.exe", "20260101120000.123457+000"), null })
+        {
+            current = original;
+            identity = create();
+            if (identity.Begin() != null) return 7;
+            current = replacement;
+            if (identity.Finish() != (replacement == null ? "inaccessible" : "identityChanged")) return 8;
+        }
+        current = original;
+        identity = create();
+        if (identity.Begin() != null) return 9;
+        exists = false;
+        return identity.Check() == "identityChanged" ? 0 : 10;
+    }
+
     static int CheckFrames()
     {
         var frames = new GameFrames(42);
@@ -107,8 +150,34 @@ class Probe
         reordered.AddInterval(100, 200);
         reordered.Accept("Game.exe,150,Application,0xFF,42");
         if (reordered.Count(0) != 1) return 4;
+        reordered.Accept("<unknown>,160,Application,0xFF,43");
+        if (reordered.Count(0) != 1) return 5;
+        reordered.Accept("<unknown>,170,Application,0xFF,42");
+        if (reordered.Count(0) != 2) return 6;
         reordered.Accept("Game.exe,NA,Application,0xFF,42");
-        if (reordered.Failure != "invalidTrace") return 5;
+        if (reordered.Failure != "invalidTrace") return 7;
+
+        var delayed = new GameFrames(42);
+        delayed.Accept("Application,ProcessID,SwapChainAddress,FrameType,TimeInQPC");
+        for (int i = 0; i < 60; ++i) delayed.AddInterval(i * 100, (i + 1) * 100);
+        delayed.Accept("<unknown>,42,0xA,Application,25");
+        delayed.Accept("<unknown>,42,0xA,Application,25");
+        delayed.Accept("<unknown>,42,0xA,Application,5999");
+        if (delayed.Failure != null || delayed.Count(0) != 1 || delayed.Count(59) != 1) return 8;
+
+        // Long captures retain finalized counts. Once deduplication data has
+        // been evicted a late event must not silently double count a frame.
+        var full = new GameFrames(42);
+        full.Accept("Application,ProcessID,SwapChainAddress,FrameType,TimeInQPC");
+        for (int i = 0; i < 257; i++)
+        {
+            full.AddInterval(1 + i * 256, 257 + i * 256);
+            for (int j = 1; j <= 256; j++)
+                full.Accept("Game.exe,42,0xA,Application," + (i * 256 + j).ToString(CultureInfo.InvariantCulture));
+        }
+        if (full.Failure != null || full.Count(0) != 256 || full.Count(256) != 256) return 9;
+        full.Accept("Game.exe,42,0xA,Application,1");
+        if (full.Failure != "traceDelayed") return 10;
         return 0;
     }
 
@@ -116,6 +185,7 @@ class Probe
     {
         Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
         if (args[0] == "frames") return CheckFrames();
+        if (args[0] == "identity") return CheckIdentity();
         int check = 0;
         string[] options = args.Skip(1).ToArray();
         uint session = 30;
@@ -149,6 +219,8 @@ class Probe
 
     & $probe frames
     if ($LASTEXITCODE) { throw "PresentMon frame attribution failed in phase $LASTEXITCODE." }
+    & $probe identity
+    if ($LASTEXITCODE) { throw "Game identity fallback failed in phase $LASTEXITCODE." }
     $list = Invoke-RecorderTest $probe 0 @('list','--list')
     if ($list.sessionId -ne [int]::MaxValue -or $list.processes.Count -ne 0 -or
         (Get-ChildItem -LiteralPath $probeDir -Force | Where-Object Name -NotIn 'Probe.cs','Probe.exe')) {

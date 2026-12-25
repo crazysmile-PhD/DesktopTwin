@@ -49,6 +49,10 @@ $job = Start-Process -FilePath .\DesktopTwin.FrameRecorder.exe -WindowStyle Hidd
 
 ### 权限和缺失数据
 
+**游戏已在分身中以管理员权限运行时，仍用原来的 `--game` 或 `--game-pid`。** 游戏启动所需的授权由启动流程处理。记录器只识别已运行的进程，不读取游戏内存、不代答 UAC，也不修改游戏或用户设置。
+
+如果 Windows 拒绝 `OpenProcess(SYNCHRONIZE)`，记录器会在采样开始前和结束后通过本机 WMI 的 [Win32_Process](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process) 核对 PID、进程名、分身会话号和创建时间 `CreationDate`。采样期间每秒只复核 PID、名称和会话号。若 WMI 无法提供可靠身份或前后身份不一致，整次记录的游戏帧率作废，CSV 的 `gameFps` 留空，JSON 中为 `null`，可用的 RDP 数据仍保留。
+
 指定游戏后，记录器会核对随包提供的 `PresentMon\PresentMon-2.6.1-x64.exe` 的 SHA-256，在后台独立运行它。使用 `--no_track_input --no_track_gpu --track_frame_type --qpc_time`，关闭输入和 GPU 耗时跟踪，读取帧类型和高精度时间。Windows 事件跟踪（ETW）可能要求当前账户具备 [Performance Log Users 组等跟踪权限](https://learn.microsoft.com/en-us/windows/win32/etw/controlling-event-tracing-sessions)。工具不会自动提权或更改账户权限。
 
 - 完整成功的退出码为 `0`，采样失败或不完整为 `1`，参数错误为 `2`。AI 应检查 `ok`、`error`、`gameStatus` 和有效样本数。

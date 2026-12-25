@@ -23,6 +23,7 @@ namespace DesktopTwin.FrameRecorder
         private readonly List<string> rows = new List<string>();
         private readonly List<double> elapsed = new List<double>();
         private SafeWaitHandle target;
+        private GameIdentity identity;
         private FileStream verified;
         private Process monitor;
         private GameFrames frames;
@@ -69,13 +70,24 @@ namespace DesktopTwin.FrameRecorder
                 int pid = requestedPid == 0 ? choices.Keys.First() : requestedPid;
                 // Retain the identity without requiring VM access or opening game memory.
                 target = OpenProcess(0x00100000 /* SYNCHRONIZE */, false, pid);
-                if (target.IsInvalid) { failure = "inaccessible"; return; }
-                uint current;
-                if (!ProcessIdToSessionId(pid, out current) || current != sessionId ||
-                    WaitForSingleObject(target, 0) != 258 /* WAIT_TIMEOUT */)
+                int error = Marshal.GetLastWin32Error();
+                if (target.IsInvalid)
                 {
-                    failure = "exited";
-                    return;
+                    const int AccessDenied = 5;
+                    if (error != AccessDenied) { failure = "inaccessible"; return; }
+                    identity = new GameIdentity(sessionId, pid, choices[pid]);
+                    failure = identity.Begin();
+                    if (failure != null) return;
+                }
+                else
+                {
+                    uint current;
+                    if (!ProcessIdToSessionId(pid, out current) || current != sessionId ||
+                        WaitForSingleObject(target, 0) != 258 /* WAIT_TIMEOUT */)
+                    {
+                        failure = "exited";
+                        return;
+                    }
                 }
                 Pid = pid;
                 if (!File.Exists(tool)) { failure = "presentMonMissing"; return; }
@@ -91,7 +103,7 @@ namespace DesktopTwin.FrameRecorder
                 frames = new GameFrames(pid);
                 // Leave time for trace startup and delayed ETW buffers. A hard time limit
                 // also bounds the lifetime of the trace if the recorder itself is closed.
-                const int setupAndDrainSeconds = 6;
+                int setupAndDrainSeconds = identity == null ? 6 : 9;
                 earliestStop = Stopwatch.GetTimestamp() + (seconds + setupAndDrainSeconds) * Stopwatch.Frequency;
                 monitor = Process.Start(ToolInfo(string.Format(CultureInfo.InvariantCulture,
                     "--process_id {0} --output_stdout --qpc_time --no_console_stats --no_track_input " +
@@ -142,7 +154,12 @@ namespace DesktopTwin.FrameRecorder
             rows.Add(row);
             elapsed.Add(sample.ElapsedSeconds);
             if (failure != null) return;
-            if (WaitForSingleObject(target, 0) != 258) { failure = "exited"; return; }
+            if (identity != null)
+            {
+                failure = identity.Check();
+                if (failure != null) return;
+            }
+            else if (WaitForSingleObject(target, 0) != 258) { failure = "exited"; return; }
             if (monitor.HasExited) { failure = "traceUnavailable"; return; }
             if (sample.EndQpc > earliestStop - Stopwatch.Frequency) { failure = "traceDelayed"; return; }
             lock (frames) frames.AddInterval(sample.StartQpc, sample.EndQpc);
@@ -156,9 +173,12 @@ namespace DesktopTwin.FrameRecorder
 
         internal void Finish(StreamWriter writer, bool completed)
         {
+            // Verify before draining PresentMon so a normal exit during teardown
+            // does not invalidate the last sample. Unverified rows retain RDP only.
+            if (completed && identity != null && failure == null) failure = identity.Finish();
             if (monitor != null)
             {
-                if (!completed || !monitor.WaitForExit(8000))
+                if (!completed || !monitor.WaitForExit(identity == null ? 8000 : 14000))
                 {
                     Stop();
                     failure = "traceInterrupted";
@@ -216,7 +236,7 @@ namespace DesktopTwin.FrameRecorder
         }
 
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [DllImport("kernel32.dll", ExactSpelling = true)]
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern SafeWaitHandle OpenProcess(uint access, bool inherit, int pid);
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [DllImport("kernel32.dll", ExactSpelling = true)]
