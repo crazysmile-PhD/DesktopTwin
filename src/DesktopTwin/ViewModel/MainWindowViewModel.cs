@@ -32,6 +32,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private bool _startRequested;
     private bool _disposed;
     private bool _showingSettingsSaveFailure;
+    private bool _agentNoticeAccepted;
+
+    private const string AgentNotice = "First connection requires -EnableChildSessions. "
+        + "Windows Child Sessions can remain enabled after exit. The child desktop shares account access to files.";
+
+    internal AgentSession? Agent { get; }
+    internal bool IsStarting => _startRequested;
+    internal ChildSessionService.SessionSnapshot CaptureSession() => _childSessionService.CaptureSession();
 
     [ObservableProperty]
     private Brush _connectionStatusBrush = Brushes.Red;
@@ -130,8 +138,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private bool _isAudioReconnectPending;
 
     public MainWindowViewModel(ChildSessionService childSessionService, SettingsService settings)
+        : this(childSessionService, settings, null)
+    {
+    }
+
+    internal MainWindowViewModel(ChildSessionService childSessionService, SettingsService settings, AgentSession? agent)
     {
         using var timing = new PerformanceTrace("界面服务组装（ViewModel）");
+        Agent = agent;
+        if (agent is not null) childSessionService.RequireExplicitSessionActions = true;
         _childSessionService = childSessionService;
         _settings = settings;
         _menuLaunch = settings.Current.Launch;
@@ -277,6 +292,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(AdministratorText));
     }
 
+    internal void StartFromAgent(bool enableChildSessions)
+    {
+        if (Agent is null || _disposed || IsSessionClosing)
+            throw new InvalidOperationException("Agent connection is unavailable.");
+        _agentNoticeAccepted |= enableChildSessions;
+        if (!IsNoticeAccepted) throw new InvalidOperationException(AgentNotice);
+        if (StartCommand.CanExecute(null)) StartCommand.Execute(null);
+    }
+
+    private bool IsNoticeAccepted => _agentNoticeAccepted || _settings.Current.ChildSessionNoticeAccepted;
+
     [RelayCommand]
     private async Task StartAsync()
     {
@@ -293,7 +319,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             await Dispatcher.Yield(DispatcherPriority.Background);
-
+            if (_disposed || IsSessionClosing) return;
             await _childSessionService.StartAsync(startGeneration);
         }
         catch (Exception exception)
@@ -309,9 +335,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task<bool> EnsureSystemChangeDisclosedAsync()
     {
-        if (_settings.Current.ChildSessionNoticeAccepted)
+        if (IsNoticeAccepted)
         {
             return true;
+        }
+
+        if (Agent is not null)
+        {
+            Agent.ReportError(AgentNotice);
+            return false;
         }
 
         var accepted = await Dialogs.ConfirmAsync(
@@ -823,7 +855,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ChildSessionConnectionFailedEventArgs e)
     {
         if (_disposed) return;
-        _ = Application.Current.Dispatcher.BeginInvoke(
+        Agent?.ReportError(e.Message);
+        _ = _uiDispatcher.BeginInvoke(
             DispatcherPriority.Normal,
             new Action(() =>
             {
@@ -831,6 +864,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 IsSystemShortcutsReconnectPending = false;
                 IsAudioReconnectPending = false;
                 UpdateConnectionStatus();
+                if (Agent is not null) return;
                 ShowNotification(
                 Locale.Get("Notify.RdpFailed.Title"),
                 e.Message + Locale.Get("Notify.RdpFailed.Suffix"),
@@ -1023,7 +1057,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ConnectionStatusToolTip = _childSessionService.StatusText;
     }
 
-    private static void ShowError(Exception exception)
+    private void ShowError(Exception exception)
     {
         var actualException = exception.GetBaseException();
         var suggestion = actualException is System.ComponentModel.Win32Exception { NativeErrorCode: 5 }
@@ -1031,6 +1065,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             : string.Empty;
 
         AppLog.Error("界面操作失败。", actualException);
+        if (Agent is not null)
+        {
+            Agent.ReportError(actualException.Message + suggestion);
+            return;
+        }
         Dialogs.ShowError(
             $"{actualException.Message}{suggestion}",
                 Locale.Get("Main.Title"));

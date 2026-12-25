@@ -13,6 +13,8 @@
 		<LangVersion>15.0</LangVersion>
 		<ImplicitUsings>disable</ImplicitUsings>
 		<ApplicationManifest>app.manifest</ApplicationManifest>
+		<ApplicationManifest Condition="'$(AgentBuild)' == 'true'">app.agent.manifest</ApplicationManifest>
+		<DefineConstants Condition="'$(AgentBuild)' == 'true'">$(DefineConstants);AGENT_BUILD</DefineConstants>
 		<ApplicationIcon>Assets\DesktopTwin.ico</ApplicationIcon>
 		<NoWarn>$(NoWarn);WFO0003</NoWarn>
 		<Version>0.5.0</Version>
@@ -50,6 +52,7 @@
 		<Compile Include="..\Shared\ProcessCreationIdentity.cs" Link="Launching\ProcessCreationIdentity.cs" />
 		<Compile Include="..\Shared\RelativeInputProtocol.cs" Link="Input\RelativeInputProtocol.cs" />
 		<Compile Include="..\Shared\InputLease.cs" Link="Input\InputLease.cs" />
+		<Compile Include="..\Shared\AgentAction.cs" Link="Agent\AgentAction.cs" />
 	</ItemGroup>
 
 	<!-- Dependabot may update this project's lock file without refreshing projects that reference it. -->
@@ -68,6 +71,11 @@
 		       Text="找不到 .NET Framework 系统程序集，无法构建会话代理。" />
 		<ItemGroup>
 			<SessionFrameworkReference Include="$(SessionFrameworkDirectory)\mscorlib.dll;$(SessionFrameworkDirectory)\System.dll;$(SessionFrameworkDirectory)\System.Core.dll" />
+			<SessionFrameworkReference Include="$(SessionFrameworkDirectory)\System.Drawing.dll;$(SessionFrameworkDirectory)\System.Web.Extensions.dll" />
+			<SessionProgram Include="DesktopTwin.AgentReceiver.exe">
+				<Sources>$(MSBuildProjectDirectory)\..\AgentReceiver\Program.cs;$(MSBuildProjectDirectory)\..\AgentReceiver\AgentDesktop.cs;$(MSBuildProjectDirectory)\..\Shared\AgentAction.cs</Sources>
+				<BinaryPath>$(IntermediateOutputPath)DesktopTwin.AgentReceiver.exe</BinaryPath>
+			</SessionProgram>
 			<SessionProgram Include="DesktopTwin.LaunchWorker.exe">
 				<Sources>$(MSBuildProjectDirectory)\..\SessionLaunchWorker\SessionLaunchProgram.cs;$(MSBuildProjectDirectory)\..\SessionLaunchWorker\SessionLaunchWorker.cs;$(MSBuildProjectDirectory)\..\Shared\SessionLaunchProtocol.cs;$(MSBuildProjectDirectory)\..\Shared\ProcessCreationIdentity.cs</Sources>
 				<Icon>$(MSBuildProjectDirectory)\Assets\DesktopTwin.ico</Icon>

@@ -76,11 +76,12 @@ public partial class MainWindow : FluentWindow
         _settings = settings;
         _barPinned = settings.Current.Window.FullscreenBarPinned;
         DataContext = viewModel;
+        if (viewModel.Agent is not null) ShowActivated = false;
         using (new PerformanceTrace("主窗口 XAML 加载"))
             InitializeComponent();
         using (new PerformanceTrace("RDP 宿主挂载"))
         {
-            RdpContainer = new RdpControlContainer(new RdpActiveXHost());
+            RdpContainer = new RdpControlContainer(new RdpActiveXHost(suppressCredentialPrompts: viewModel.Agent is not null));
             RdpFormsHost.Child = RdpContainer;
         }
         RelativeInput = new RelativeInputController(this, settings, childSessionService);
@@ -634,6 +635,7 @@ public partial class MainWindow : FluentWindow
     }
 
     private bool _exitRequestInProgress;
+    private AgentSession? Agent => (DataContext as MainWindowViewModel)?.Agent;
 
     internal async Task ExitImmediatelyAsync(ChildSessionService.SessionSnapshot? session = null)
     {
@@ -657,7 +659,8 @@ public partial class MainWindow : FluentWindow
         {
             if (DataContext is MainWindowViewModel viewModel) viewModel.IsSessionClosing = false;
             AppLog.Error("退出未完成。", error);
-            await Dialogs.ErrorAsync(error.Message, Locale.Get("Main.Title"));
+            if (Agent is { } agent) agent.ReportError(error.Message);
+            else await Dialogs.ErrorAsync(error.Message, Locale.Get("Main.Title"));
         }
         finally { _exitRequestInProgress = false; }
     }
@@ -667,10 +670,11 @@ public partial class MainWindow : FluentWindow
         try
         {
             if (await _settings.FlushPendingAsync(TimeSpan.FromSeconds(10))) return true;
+            if (Agent is not null) throw new TimeoutException(Locale.Get("Notify.SettingsExitTimeout"));
             await Dialogs.ErrorAsync(Locale.Get("Notify.SettingsExitTimeout"), Locale.Get("Notify.SettingsSaveFailed.Title"));
             return false;
         }
-        catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException)
+        catch (Exception error) when (Agent is null && error is (System.IO.IOException or UnauthorizedAccessException))
         {
             return await Dialogs.ConfirmAsync(
                 Locale.Format("Notify.SettingsExitWithoutSave.Message", error.GetBaseException().Message),

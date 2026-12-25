@@ -64,7 +64,7 @@ internal sealed class DesktopControlTarget(MainWindow window, SettingsService se
         }
     }
 
-    private async Task<object> MeasureFpsAsync(CancellationToken cancellationToken)
+    internal async Task<object> MeasureFpsAsync(CancellationToken cancellationToken)
     {
         // Access the ActiveX control only on its dispatcher. A reconnect may reuse the session ID.
         var host = RdpHost;

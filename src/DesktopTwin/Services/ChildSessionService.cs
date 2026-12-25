@@ -41,6 +41,8 @@ public sealed class ChildSessionService : IDisposable
 
     internal readonly record struct SessionSnapshot(uint? SessionId, int Generation);
 
+    internal bool RequireExplicitSessionActions { get; set; }
+
     private readonly record struct SessionViewState(string Text, uint? SessionId, int Connection,
         bool Visible, bool Topmost, bool SmartSizing, bool Shortcuts,
         bool Muted, bool WatchMode, bool RelativeMouse, DrawingSize Size);
@@ -639,7 +641,8 @@ public sealed class ChildSessionService : IDisposable
 
         try
         {
-            if ((!_exitRequested || _logoffRequest is not { IsCompletedSuccessfully: true })
+            if (!RequireExplicitSessionActions
+                && (!_exitRequested || _logoffRequest is not { IsCompletedSuccessfully: true })
                 && !HasUnfinishedLogoff())
             {
                 if (_platform.TryGetChildSessionId() is { } sessionId)
@@ -663,7 +666,7 @@ public sealed class ChildSessionService : IDisposable
         var existingSessionId = _platform.TryGetChildSessionId();
         var window = EnsureDesktopWindow();
         if (!_windowHiddenByUser) ShowDesktopWindow(window);
-        _autoLaunchPending = existingSessionId is null
+        _autoLaunchPending = !RequireExplicitSessionActions && existingSessionId is null
             && _settings.Current.Launch.AutoLaunchOnConnect
             && !string.IsNullOrWhiteSpace(_settings.Current.Launch.TargetPath);
         _lastOperationMessage = operationMessage;

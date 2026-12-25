@@ -37,6 +37,7 @@ internal sealed class RdpActiveXHost : AxHost
     internal DrawingSize? ReportedDesktopSize { get; private set; }
     internal event EventHandler? DesktopSizeChanged;
     private readonly RdpSmartSizingController _smartSizing;
+    private readonly bool _suppressCredentialPrompts;
     private bool _inputBlocked;
 
     internal event EventHandler<ChildSessionConnectionFailedEventArgs>? ConnectionFailed;
@@ -48,8 +49,14 @@ internal sealed class RdpActiveXHost : AxHost
         _lastConnectionDiagnostic;
 
     internal RdpActiveXHost()
+        : this(suppressCredentialPrompts: false)
+    {
+    }
+
+    internal RdpActiveXHost(bool suppressCredentialPrompts)
         : base(RdpClientClsid)
     {
+        _suppressCredentialPrompts = suppressCredentialPrompts;
         _smartSizing = new RdpSmartSizingController(
             ApplySmartSizing,
             callback => BeginInvoke(callback),
@@ -72,7 +79,7 @@ internal sealed class RdpActiveXHost : AxHost
         }
     }
 
-    internal RdpActiveXHost CreateReplacement() => new()
+    internal RdpActiveXHost CreateReplacement() => new(_suppressCredentialPrompts)
     {
         _audioMuted = _audioMuted,
         _sendSystemShortcutsToRemote = _sendSystemShortcutsToRemote,
@@ -152,6 +159,7 @@ internal sealed class RdpActiveXHost : AxHost
             AppLog.Info($"本机画面加速：共享帧缓冲属性接受={accepted.FrameBuffer}，"
                 + $"硬件解码属性接受={accepted.HardwareDecoding}。属性接受不代表运行时已经启用。");
             extendedSettings.set_Property("ConnectToChildSession", ref connectToChildSession);
+            ApplyCredentialPromptPolicy();
         });
 
         _disconnectRequested = false;
@@ -252,6 +260,15 @@ internal sealed class RdpActiveXHost : AxHost
     private static void ApplyReconnectPolicy(object advancedSettings) =>
         SetComProperty(advancedSettings, "EnableAutoReconnect", false);
 
+    internal void ApplyCredentialPromptPolicy()
+    {
+        if (!_suppressCredentialPrompts) return;
+        var client = (IMsRdpClientNonScriptable5)GetRequiredOcx();
+        client.put_AllowPromptingForCredentials(false);
+        if (client.get_AllowPromptingForCredentials())
+            throw new InvalidOperationException("无法禁用 RDP 凭据提示，已取消无人值守连接。");
+    }
+
     private void ApplyAbsoluteMouseMode(object client, object advancedSettings)
     {
         var extendedSettings = (IMsRdpExtendedSettings)client;
@@ -276,7 +293,7 @@ internal sealed class RdpActiveXHost : AxHost
 
         ChildSessionNativeMethods.SetRdpInputWindowEnabled(Handle, !blocked);
 
-        if (!blocked && ConnectedState == 1)
+        if (!blocked && ConnectedState == 1 && !_suppressCredentialPrompts)
         {
             var focused = ChildSessionNativeMethods.TryFocusRdpInputWindow(Handle);
             AppLog.Info(
@@ -1096,6 +1113,20 @@ internal sealed class RdpActiveXHost : AxHost
             int numKeys,
             [In] ref short keyUpStates,
             [In] ref int keyData);
+    }
+
+    [ComImport]
+    [Guid("4F6996D5-D7B1-412C-B0FF-063718566907")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMsRdpClientNonScriptable5
+    {
+        // MsTscAx.dll places the setter and getter at slots 63 and 64, including IUnknown.
+        void _VtblGap1_60();
+
+        void put_AllowPromptingForCredentials([MarshalAs(UnmanagedType.VariantBool)] bool value);
+
+        [return: MarshalAs(UnmanagedType.VariantBool)]
+        bool get_AllowPromptingForCredentials();
     }
 
     private readonly record struct RemoteKey(int ScanCode, bool IsExtended);
