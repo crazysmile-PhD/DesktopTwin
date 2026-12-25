@@ -15,12 +15,14 @@ internal sealed class SessionConnection(
     Func<IRdpSessionClient> getClient,
     Func<Size> getSize,
     Func<bool> isSessionActive,
-    Func<SessionConnectionPhase, TimeSpan, ChildSessionConnectionFailedEventArgs> timeoutFailure) : IDisposable
+    Func<SessionConnectionPhase, TimeSpan, ChildSessionConnectionFailedEventArgs> timeoutFailure,
+    Func<IDisposable?> tryBeginSessionFrameGuard) : IDisposable
 {
     private static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ReleaseTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(200);
     private ITimer? _timer;
+    private IDisposable? _frameGuard;
     private int _timerVersion;
     private long _phaseStarted;
     private int _retry;
@@ -59,6 +61,7 @@ internal sealed class SessionConnection(
     private void StartAttempt(bool reconnect)
     {
         CancelTimer();
+        ReleaseFrameGuard();
         try
         {
             if (reconnect)
@@ -102,7 +105,17 @@ internal sealed class SessionConnection(
     {
         Phase = SessionConnectionPhase.Connecting;
         Schedule(AttemptTimeout, () => Fail(timeoutFailure(SessionConnectionPhase.Connecting, AttemptTimeout)));
-        getClient().ConnectToChildSession(getSize());
+        var client = getClient();
+        var size = getSize();
+        // The ActiveX login callback can run synchronously inside ConnectToChildSession.
+        _frameGuard = tryBeginSessionFrameGuard();
+        client.ConnectToChildSession(size);
+    }
+
+    private void ReleaseFrameGuard()
+    {
+        try { Interlocked.Exchange(ref _frameGuard, null)?.Dispose(); }
+        catch (Exception error) { AppLog.Warn("还原 RDP 帧间隔失败。", error); }
     }
 
     internal void ReportFailure(ChildSessionConnectionFailedEventArgs error)
@@ -115,6 +128,7 @@ internal sealed class SessionConnection(
         }
         if (Phase is SessionConnectionPhase.RetryDelay or SessionConnectionPhase.Disconnecting
             or SessionConnectionPhase.WaitingForRelease) return;
+        ReleaseFrameGuard();
         var maximum = _settingsChange ? 3 : 1;
         if (_retry >= maximum) { Fail(error); return; }
         _retry++;
@@ -130,6 +144,7 @@ internal sealed class SessionConnection(
         CancelTimer();
         Phase = SessionConnectionPhase.Idle;
         _acceptDisconnectFailure = true;
+        ReleaseFrameGuard();
         _completion?.TrySetResult(true);
         return true;
     }
@@ -147,6 +162,7 @@ internal sealed class SessionConnection(
         CancelTimer();
         Phase = SessionConnectionPhase.Idle;
         _acceptDisconnectFailure = false;
+        ReleaseFrameGuard();
         _completion?.TrySetResult(false);
     }
 

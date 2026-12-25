@@ -112,30 +112,39 @@ public sealed class SessionConnectionTests
     [Fact]
     public async Task LostLoginCallbackTimesOutAndLateLoginCannotReviveTheOperation()
     {
-        using var probe = new Probe();
+        using var guard = new TestFrameGuard();
+        using var probe = new Probe(() => guard);
         var task = probe.Connection.Start(false);
+        Assert.Equal(0, guard.DisposeCalls);
         probe.Advance(60);
         await task;
         Assert.Equal(1460, Assert.Single(probe.Failures).ErrorCode);
         Assert.False(probe.Connection.CompleteLogin());
         Assert.False(probe.Connection.IsActive);
         Assert.Equal(1, probe.Client.DisconnectCalls);
+        Assert.Equal(1, guard.DisposeCalls);
     }
 
     [Fact]
     public async Task AQueuedOldTimeoutCannotFinishAReplacementOperation()
     {
-        using var probe = new Probe();
+        using var firstGuard = new TestFrameGuard();
+        using var nextGuard = new TestFrameGuard();
+        var guards = new Queue<TestFrameGuard>([firstGuard, nextGuard]);
+        using var probe = new Probe(guards.Dequeue);
         var first = probe.Connection.Start(false);
         probe.Time.Advance(TimeSpan.FromSeconds(60));
         probe.Connection.Cancel();
         await first;
+        Assert.Equal(1, firstGuard.DisposeCalls);
         var replacement = probe.Connection.Start(false);
         probe.Dispatcher.Drain();
         Assert.False(replacement.IsCompleted);
         Assert.Empty(probe.Failures);
+        Assert.Equal(0, nextGuard.DisposeCalls);
         probe.Client.Login();
         await replacement;
+        Assert.Equal(1, nextGuard.DisposeCalls);
     }
 
     [Fact]
@@ -222,6 +231,100 @@ public sealed class SessionConnectionTests
         Assert.Equal(0, probe.Time.TimerCount);
     }
 
+    [Fact]
+    public async Task FrameGuardSpansOnlyTheConnectAttemptAndSynchronousLoginReleasesIt()
+    {
+        var events = new List<string>();
+        using var probe = new Probe(() =>
+        {
+            events.Add("begin");
+            return new TestFrameGuard(() => events.Add("restore"));
+        });
+        probe.Active = true;
+        probe.Client.OnConnect = () =>
+        {
+            events.Add("connect");
+            probe.Client.Login();
+            events.Add("returned");
+        };
+        var task = probe.Connection.Start(true);
+        Assert.Same(task, probe.Connection.Start(false));
+        Assert.Empty(events);
+        probe.Active = false;
+        probe.Advance(.2);
+        await task;
+        probe.Client.Login();
+        probe.Connection.Dispose();
+        Assert.Equal(new[] { "begin", "connect", "restore", "returned" }, events);
+    }
+
+    [Fact]
+    public async Task FailedConnectRestoresBeforeBackoffAndRetryCanSkipTheGuard()
+    {
+        using var guard = new TestFrameGuard();
+        var attempts = 0;
+        using var probe = new Probe(() => ++attempts == 1 ? guard : null);
+        probe.Client.ConnectError = new InvalidOperationException("connect rejected");
+        var task = probe.Connection.Start(false);
+        Assert.Equal(SessionConnectionPhase.RetryDelay, probe.Connection.Phase);
+        Assert.Equal(1, guard.DisposeCalls);
+        probe.Client.ConnectError = null;
+        probe.Advance(4);
+        probe.Client.Login();
+        await task;
+        Assert.Equal(2, attempts);
+        Assert.Equal(1, guard.DisposeCalls);
+        Assert.Empty(probe.Failures);
+    }
+
+    [Fact]
+    public async Task SettingsRestartReleasesBeforeDisconnectAndDisposeReleasesReplacementOnce()
+    {
+        using var first = new TestFrameGuard();
+        using var second = new TestFrameGuard();
+        var guards = new Queue<TestFrameGuard>([first, second]);
+        using var probe = new Probe(guards.Dequeue);
+        var task = probe.Connection.Start(false);
+        probe.Client.DisconnectImmediately = false;
+        Assert.Same(task, probe.Connection.Start(true, true));
+        Assert.Equal(SessionConnectionPhase.Disconnecting, probe.Connection.Phase);
+        Assert.Equal(1, first.DisposeCalls);
+        Assert.Single(guards);
+        probe.Client.ConnectedState = 0;
+        probe.Advance(.2);
+        Assert.Empty(guards);
+        Assert.Equal(0, second.DisposeCalls);
+        probe.Connection.Dispose();
+        probe.Connection.Dispose();
+        await task;
+        Assert.Equal(1, first.DisposeCalls);
+        Assert.Equal(1, second.DisposeCalls);
+    }
+
+    [Fact]
+    public async Task GuardCleanupErrorDoesNotStrandLoginWaitersOrRepeatCleanup()
+    {
+        var calls = 0;
+        using var probe = new Probe(() => new TestFrameGuard(() =>
+        {
+            calls++;
+            throw new InvalidOperationException("restore failed");
+        }));
+        var login = probe.Connection.Start(false);
+        probe.Client.Login();
+        await login;
+        probe.Connection.Cancel();
+        Assert.Equal(1, calls);
+        Assert.False(probe.Connection.IsActive);
+        Assert.Empty(probe.Failures);
+    }
+
+    private sealed class TestFrameGuard(Action? onDispose = null) : IDisposable
+    {
+        internal int DisposeCalls { get; private set; }
+        public void Dispose() { DisposeCalls++; onDispose?.Invoke(); }
+    }
+
     private sealed class Probe : IDisposable
     {
         internal ManualSessionTime Time { get; } = new();
@@ -234,7 +337,7 @@ public sealed class SessionConnectionTests
         internal List<ChildSessionConnectionFailedEventArgs> Failures { get; } = [];
         internal List<TimeSpan> Retries { get; } = [];
         internal List<(SessionConnectionPhase Phase, TimeSpan Budget)> Timeouts { get; } = [];
-        internal Probe()
+        internal Probe(Func<IDisposable?>? tryBeginSessionFrameGuard = null)
         {
             Connection = new SessionConnection(Dispatcher, Time, () => Client, () => Size,
                 () => QueryError is { } error ? throw error : Active,
@@ -242,7 +345,7 @@ public sealed class SessionConnectionTests
                 {
                     Timeouts.Add((phase, budget));
                     return new ChildSessionConnectionFailedEventArgs("timeout", 1460);
-                });
+                }, tryBeginSessionFrameGuard ?? (() => null));
             Connection.Failed += (_, error) => Failures.Add(error);
             Connection.Retrying += (_, _, delay, _) => Retries.Add(delay);
             Client.ConnectionFailed += (_, error) => Connection.ReportFailure(error);

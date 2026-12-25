@@ -12,6 +12,8 @@
 | `TrayIconController` | 托盘菜单与具体窗口的呈现交互，属于 View 层 |
 | `ChildSessionService` | 通过注入的依赖编排启动、注销、程序启动与状态发布 |
 | `SessionConnection` | 唯一的连接阶段、重连合并、重试预算和截止时间所有者 |
+| `SessionFrameGuard` / `SessionFrameInterval` | 仅新建分身时由独立进程暂设系统 RDP 帧间隔。登录、失败、取消、主进程退出或超时后还原，异常中断后按[恢复记录](session-frame-interval.md)补救 |
+| `RdpFrameMeter` | 为[本地测试接口](local-control.md)读取 RemoteFX 图形计数器，不依赖前台焦点 |
 | `IChildSessionPlatform` / `WindowsChildSessionPlatform` | Windows 会话、服务状态读取与程序启动操作的边界和生产适配器 |
 | `ISessionDispatcher` / `WpfSessionDispatcher` | 将状态转换及控件命令串行调度到宿主 UI 线程 |
 | `RdpActiveXHost` | MsRdpClient10 COM 配置、连接/断开命令及原生回调 |

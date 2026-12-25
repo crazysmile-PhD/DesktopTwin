@@ -32,12 +32,20 @@ public partial class App : Application
     private TrayIconController? _trayIcon;
     private Mutex? _singleInstanceMutex;
     private bool _ownsSingleInstanceMutex;
+    private bool _isFrameGuard;
     private EventWaitHandle? _activateEvent;
     private RegisteredWaitHandle? _activateRegistration;
     private readonly long _startupTick = Stopwatch.GetTimestamp();
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args is [SessionFrameGuard.Command, ..])
+        {
+            _isFrameGuard = true;
+            Shutdown(SessionFrameGuard.Run(e.Args));
+            return;
+        }
+
         using var timing = new PerformanceTrace("应用初始化（OnStartup）");
         base.OnStartup(e);
 
@@ -86,6 +94,7 @@ public partial class App : Application
         }
 
         _ownsSingleInstanceMutex = true;
+        SessionFrameInterval.RecoverPending();
 
         var assembly = typeof(App).Assembly;
         var build = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
@@ -159,6 +168,12 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        if (_isFrameGuard)
+        {
+            base.OnExit(e);
+            return;
+        }
+
         using var timing = new PerformanceTrace("退出资源清理（OnExit）");
         try { ChildSessionProcessLauncher.StopAsync().GetAwaiter().GetResult(); }
         catch (Exception error) { AppLog.Error("退出时未能确认临时启动任务已全部清理。", error); }
