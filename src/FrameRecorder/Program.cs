@@ -27,9 +27,13 @@ namespace DesktopTwin.FrameRecorder
             internal int Seconds = 60;
             internal string Directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "FPS");
             internal string ProcessName;
+            internal string GameName;
+            internal int GamePid;
+            internal bool List;
 
             internal void Parse(string[] args)
             {
+                if (args.Length == 1 && args[0] == "--list") { List = true; return; }
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 for (int i = 0; i < args.Length; i += 2)
                 {
@@ -48,18 +52,26 @@ namespace DesktopTwin.FrameRecorder
                         case "--out":
                             Directory = Path.GetFullPath(value);
                             break;
+                        case "--game-pid":
+                            if (!int.TryParse(value, NumberStyles.None, Invariant, out GamePid) || GamePid < 1)
+                                throw new ArgumentException("--game-pid requires a positive process ID.");
+                            break;
+                        case "--game":
                         case "--process":
                             if (value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                                 value = value.Substring(0, value.Length - 4);
                             if (string.IsNullOrWhiteSpace(value) || value.Length > 255 || value != value.Trim() ||
                                 value.EndsWith(".", StringComparison.Ordinal) || value.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-                                throw new ArgumentException("--process requires an executable name without a path or wildcard.");
-                            ProcessName = value;
+                                throw new ArgumentException(option + " requires an executable name without a path or wildcard.");
+                            if (option == "--game") GameName = value;
+                            else ProcessName = value;
                             break;
                         default:
-                            throw new ArgumentException("Expected [--seconds 1..3600] [--out folder] [--process name].");
+                            throw new ArgumentException("Expected --list or [--seconds 1..3600] [--out folder] [--process name | --game name | --game-pid id].");
                     }
                 }
+                if (seen.Count(key => key == "--process" || key == "--game" || key == "--game-pid") > 1)
+                    throw new ArgumentException("Choose only one of --process, --game or --game-pid.");
             }
         }
 
@@ -85,34 +97,65 @@ namespace DesktopTwin.FrameRecorder
                 options.Parse(args);
                 exitCode = 1;
                 sessionId = activeChild();
+                if (options.List)
+                {
+                    var processes = GameCapture.Processes(sessionId.Value, null)
+                        .Select(p => new { pid = p.Key, name = p.Value }).ToArray();
+                    if (activeChild() != sessionId) throw new InvalidOperationException("Child session changed.");
+                    WriteOutput(new JavaScriptSerializer().Serialize(new { ok = true, sessionId, processes }));
+                    return 0;
+                }
                 Directory.CreateDirectory(options.Directory);
                 string path = Path.Combine(options.Directory, prefix + ".csv");
                 Reading summary;
+                var game = options.GameName != null || options.GamePid != 0 ? new GameCapture() : null;
+                using (game)
                 using (var writer = CreateNew(path))
                 {
                     csv = path;
                     writer.AutoFlush = true;
-                    writer.WriteLine(Header + (options.ProcessName == null ? "" : ",processId,workingSetBytes"));
-                    summary = measure(options.Seconds, delegate(Reading sample)
+                    writer.WriteLine(Header + (game != null ? ",gamePid,gameFrames,gameFps,gameStatus" :
+                        options.ProcessName == null ? "" : ",processId,workingSetBytes"));
+                    if (game != null) game.Start(sessionId.Value, options.GameName, options.GamePid, options.Seconds);
+                    bool completed = false;
+                    try
                     {
-                        string utc = DateTime.UtcNow.ToString("o", Invariant);
+                        summary = measure(options.Seconds, delegate(Reading sample)
+                        {
+                            string utc = DateTime.UtcNow.ToString("o", Invariant);
+                            if (activeChild() != sessionId) throw new InvalidOperationException("Child session changed during recording.");
+                            string extra = options.ProcessName == null ? "" : processColumns(options.ProcessName, sessionId.Value);
+                            string row = string.Format(Invariant, "{0},{1},{2},{3},{4},{5},{6},{7},{8}{9}",
+                                utc, sessionId, sample.ElapsedSeconds, sample.InputFps, sample.OutputFps, sample.EncodeMs,
+                                sample.ServerSkippedPerSecond, sample.ClientSkippedPerSecond, sample.NetworkSkippedPerSecond, extra);
+                            if (game == null) writer.WriteLine(row);
+                            else game.Add(sample, row);
+                            written++;
+                        }, CancellationToken.None);
                         if (activeChild() != sessionId) throw new InvalidOperationException("Child session changed during recording.");
-                        string extra = options.ProcessName == null ? "" : processColumns(options.ProcessName, sessionId.Value);
-                        writer.WriteLine(string.Format(Invariant, "{0},{1},{2},{3},{4},{5},{6},{7},{8}{9}",
-                            utc, sessionId, sample.ElapsedSeconds, sample.InputFps, sample.OutputFps, sample.EncodeMs,
-                            sample.ServerSkippedPerSecond, sample.ClientSkippedPerSecond, sample.NetworkSkippedPerSecond, extra));
-                        written++;
-                    }, CancellationToken.None);
-                    if (activeChild() != sessionId) throw new InvalidOperationException("Child session changed during recording.");
+                        completed = true;
+                    }
+                    finally { if (game != null) game.Finish(writer, completed); }
                 }
-                response = new {
-                    ok = true, startUtc = started.ToString("o", Invariant), endUtc = DateTime.UtcNow.ToString("o", Invariant),
-                    sessionId, csv, process = options.ProcessName, sampleCount = summary.SampleCount,
-                    elapsedSeconds = summary.ElapsedSeconds, inputFps = summary.InputFps, outputFps = summary.OutputFps,
-                    encodeMs = summary.EncodeMs, serverSkippedPerSecond = summary.ServerSkippedPerSecond,
-                    clientSkippedPerSecond = summary.ClientSkippedPerSecond, networkSkippedPerSecond = summary.NetworkSkippedPerSecond
+                bool ok = game == null || game.Status == "ok";
+                var report = new Dictionary<string, object> {
+                    { "ok", ok }, { "startUtc", started.ToString("o", Invariant) }, { "endUtc", DateTime.UtcNow.ToString("o", Invariant) },
+                    { "sessionId", sessionId }, { "csv", csv }, { "process", options.ProcessName }, { "sampleCount", summary.SampleCount },
+                    { "elapsedSeconds", summary.ElapsedSeconds }, { "inputFps", summary.InputFps }, { "outputFps", summary.OutputFps },
+                    { "encodeMs", summary.EncodeMs }, { "serverSkippedPerSecond", summary.ServerSkippedPerSecond },
+                    { "clientSkippedPerSecond", summary.ClientSkippedPerSecond }, { "networkSkippedPerSecond", summary.NetworkSkippedPerSecond }
                 };
-                exitCode = 0;
+                if (game != null)
+                {
+                    report.Add("gamePid", game.Pid);
+                    report.Add("gameStatus", game.Status);
+                    report.Add("gameSampleCount", game.SampleCount);
+                    report.Add("gameFrames", game.SampleCount == 0 ? null : (long?)game.Total);
+                    report.Add("gameFps", game.Fps);
+                    if (!ok) report.Add("error", "Incomplete game FPS: " + game.Status);
+                }
+                response = report;
+                exitCode = ok ? 0 : 1;
             }
             catch (Exception error)
             {
@@ -122,6 +165,7 @@ namespace DesktopTwin.FrameRecorder
 
             var serializer = new JavaScriptSerializer();
             string json = serializer.Serialize(response);
+            if (options.List) { WriteOutput(json); return exitCode; }
             try
             {
                 Directory.CreateDirectory(options.Directory);
@@ -133,8 +177,13 @@ namespace DesktopTwin.FrameRecorder
                     recording = response });
                 if (exitCode == 0) exitCode = 1;
             }
-            using (var output = new StreamWriter(Console.OpenStandardOutput(), Utf8)) output.WriteLine(json);
+            WriteOutput(json);
             return exitCode;
+        }
+
+        private static void WriteOutput(string json)
+        {
+            using (var output = new StreamWriter(Console.OpenStandardOutput(), Utf8)) output.WriteLine(json);
         }
 
         private static StreamWriter CreateNew(string path)

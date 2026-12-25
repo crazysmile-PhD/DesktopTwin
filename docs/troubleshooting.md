@@ -64,7 +64,17 @@ ActiveX 的 `Connected` 属性和 WTS 状态可能在切换中短暂不一致。
 
 重连已有分身会沿用该会话的合成节奏。要验证新分身的帧间隔，请先保存工作并正常注销旧分身，再新建分身。在日志中搜索 `DWMFRAMEINTERVAL`，核对临时设置及结束时间。登录完成后系统设置应已恢复，直接读取当前值无法判断启动时是否生效。遇到异常中断，请重新启动程序检查[恢复记录](session-frame-interval.md)。
 
-可用[本地测试接口](local-control.md)的 `fps` 命令对比 RDP 输入和输出。确保只有一个可读取的 RemoteFX 图形实例。游戏本身的帧率和视窗内画面变化需分别测量。
+要同时记录游戏提交和分身传输帧率，使用[独立记录器](agent.md#只记录帧率)。如果有 RDP 数据但 `gameFps` 为空，先查看 JSON 的 `error` 和逐秒 CSV 的 `gameStatus`。缺少样本时不能推断游戏停在零帧。
+
+| `gameStatus` | 排查方法 |
+| --- | --- |
+| `notFound`、`ambiguous`、`exited` | 用 `--list` 确认游戏仍在活动分身中运行。其他会话的 PID 不可用。同名目标用 `--game-pid` 指定 |
+| `inaccessible`、`traceUnavailable` | 核对进程访问及[事件跟踪权限](agent.md#权限和缺失数据)。工具不会自行提权 |
+| `presentMonMissing`、`presentMonMismatch` | 从同一构建产物重新解压完整的 `PresentMon` 文件夹，放在记录器旁边 |
+| `noFrames` | 该区间没有可计数的提交。核对选择的 PID 是否属于游戏渲染进程，检查游戏是否暂停或处于静止画面 |
+| `traceLost`、`traceInterrupted`、`traceDelayed`、`traceOverflow`、`invalidTrace` | 跟踪数据不完整或格式不符。确认使用随包版本，在稳定场景重新记录 |
+
+已有[本地测试接口](local-control.md)的 `fps` 命令只对比 RDP 输入和输出。两种方式都需要唯一可读取的 RemoteFX 图形实例。
 
 按 [性能排查](performance.md) 做相同场景对比。分身不是免费的第二块屏幕：它包含额外会话和游戏进程。日志里的图形属性接受值不是 FPS 或实际硬解证据。
 

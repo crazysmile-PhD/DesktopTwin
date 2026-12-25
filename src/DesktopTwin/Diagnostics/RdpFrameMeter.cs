@@ -22,6 +22,9 @@ namespace DesktopTwin.Diagnostics
 
         internal sealed class Reading
         {
+            // Per-sample boundaries in the same performance-counter clock as ETW.
+            internal long StartQpc { get; set; }
+            internal long EndQpc { get; set; }
             public double ElapsedSeconds { get; private set; }
             public int SampleCount { get; private set; }
             public double InputFps { get; private set; }
@@ -126,19 +129,19 @@ namespace DesktopTwin.Diagnostics
                 for (int i = 0; i < Paths.Length; ++i)
                     RequireSuccess(PdhAddEnglishCounterW(query, Paths[i], UIntPtr.Zero, out handles[i]));
                 RequireSuccess(PdhCollectQueryData(query));
-                Stopwatch clock = Stopwatch.StartNew();
+                long origin = Stopwatch.GetTimestamp();
                 string instance = string.Empty;
                 ReadOne(handles[0], true, ref instance);
-                double previous = 0;
+                long previous = origin;
                 double[] total = new double[handles.Length];
                 for (int i = 1; i <= seconds; ++i)
                 {
-                    double delay = i * 1000.0 - clock.Elapsed.TotalMilliseconds;
+                    double delay = i * 1000.0 - (Stopwatch.GetTimestamp() - origin) * 1000.0 / Stopwatch.Frequency;
                     if (delay > 0) cancellation.WaitHandle.WaitOne((int)Math.Ceiling(delay));
                     cancellation.ThrowIfCancellationRequested();
                     RequireSuccess(PdhCollectQueryData(query));
-                    double elapsed = clock.Elapsed.TotalSeconds;
-                    double interval = elapsed - previous;
+                    long end = Stopwatch.GetTimestamp();
+                    double interval = (end - previous) / (double)Stopwatch.Frequency;
                     if (interval < 0.5 || interval > 1.5)
                         throw new InvalidOperationException("Sampling paused. Start a new measurement.");
                     double[] bucket = new double[handles.Length];
@@ -147,10 +150,10 @@ namespace DesktopTwin.Diagnostics
                         bucket[j] = ReadOne(handles[j], false, ref instance) * interval;
                         total[j] += bucket[j];
                     }
-                    onSample(new Reading(bucket, interval, 1));
-                    previous = elapsed;
+                    onSample(new Reading(bucket, interval, 1) { StartQpc = previous, EndQpc = end });
+                    previous = end;
                 }
-                return new Reading(total, previous, seconds);
+                return new Reading(total, (previous - origin) / (double)Stopwatch.Frequency, seconds);
             }
             finally
             {

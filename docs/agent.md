@@ -2,17 +2,62 @@
 
 ## 只记录帧率
 
-分身已经连接时，直接运行 `DesktopTwin.FrameRecorder.exe`。双击默认记录 60 秒，每秒向程序旁边的 `FPS` 文件夹写入一行 CSV，完成后生成同名 JSON 摘要。它能配合普通版使用，无需重启 DesktopTwin、打开控制管道或让主窗口获得焦点。工具只读 Windows 会话状态和性能数据，不截图、不发送键鼠、不启动或注销分身。
+先连接分身。若要测量游戏帧率，在分身里启动游戏。记录器可以配合普通版使用，无需重启 DesktopTwin、运行 `agent.ps1`、开启控制管道或切换焦点。它不操作主桌面或游戏，不截图、不发送键鼠，也不启动或注销分身。运行时无需联网。
+
+**一个快捷方式同时记录两种帧率。** 保留 `DesktopTwin.FrameRecorder.exe` 旁边的 `PresentMon` 文件夹。给记录器创建快捷方式，在“目标”栏原有的程序路径后加一个空格和 `--game example.exe --seconds 60`，把 `example.exe` 换成分身内的游戏进程名。以后双击该快捷方式即可记录。AI 也可直接在工具目录运行同一条命令。
+
+```powershell
+.\DesktopTwin.FrameRecorder.exe --game example.exe --seconds 60
+```
+
+从已有终端调用时，记录器直接将结果写到标准输出。如果需要在后台启动且不显示控制台，AI 可以用 PowerShell 启动隐藏进程。下面的命令立即返回进程对象，之后可用 `$job.WaitForExit()` 和 `$job.ExitCode` 检查完成情况，并读取输出目录中的 JSON。
+
+```powershell
+$job = Start-Process -FilePath .\DesktopTwin.FrameRecorder.exe -WindowStyle Hidden -PassThru `
+    -ArgumentList '--game','example.exe','--seconds','60'
+```
+
+**同名进程有多个时**，先单独运行 `--list`。它只向标准输出写一行 JSON，不写日志。`processes` 数组只列出活动分身中可读取的进程名称 `name` 和编号 `pid`。找到游戏进程后，用它的 PID 替换示例中的 `123`。游戏重启后应重新查询 PID。
+
+```powershell
+.\DesktopTwin.FrameRecorder.exe --list
+.\DesktopTwin.FrameRecorder.exe --game-pid 123 --seconds 60
+```
+
+**只需分身传输数据时**，双击原程序默认记录 60 秒。也可用 `--process` 附加分身内同名进程的 PID 和工作集字节数，按 PID 排序并用 `|` 配对。未找到或无法读取时留空。`--process` 不采集游戏帧率，与 `--game`、`--game-pid` 三者只能选一个。
 
 ```powershell
 .\DesktopTwin.FrameRecorder.exe --seconds 10 --out .\FPS
 .\DesktopTwin.FrameRecorder.exe --seconds 60 --process example.exe
 ```
 
-- `--seconds` 接受 1 到 3600 的整数。`--out` 指定本地输出文件夹，默认文件名含 UTC 时间和随机后缀。工具在标准输出写一行 UTF-8 JSON，成功退出码为 0，采样失败为 1，参数错误为 2。
-- `inputFps` 和 `outputFps` 是整个子会话的 RemoteFX 图形输入与输出帧率。画面静止、隐藏或最小化时传输帧率可能降低。不能用这两个数字推断某个游戏的内部渲染帧率。另记录编码毫秒数、服务端、客户端和网络造成的每秒跳帧数。
-- 可选的 `--process` 只接受程序名。CSV 额外记录分身内匹配程序的 PID 和工作集字节数，同名进程按 PID 排序并用 `|` 配对。未找到或无法读取时留空。
-- 如果没有活动分身、存在多个图形计数器实例、会话发生变化或读取失败，查看 JSON 的 `error`。已经写入的有效行保留，缺失的样本不补零。日志可能包含本地目录、会话号和指定的程序名称，请在对外分享前检查。
+### 读取结果
+
+`--seconds` 接受 1 到 3600 的整数。`--out` 指定本地输出文件夹，默认是记录器旁的 `FPS`。每次记录生成逐秒 CSV 和同名 JSON 摘要，文件名含 UTC 时间和随机后缀。工具还向标准输出写一行 UTF-8 JSON。双路采样用 Windows 高精度计数器（QPC）对齐时间区间，结束后才生成完整 CSV。启动跟踪和收齐剩余事件可能多用几秒，请等待进程退出再读取。
+
+| 字段 | 含义 |
+| --- | --- |
+| `inputFps`、`outputFps` | 整个分身的 RemoteFX 图形输入和输出帧率。画面静止、隐藏或最小化时传输帧率可能降低 |
+| `encodeMs`、`serverSkippedPerSecond`、`clientSkippedPerSecond`、`networkSkippedPerSecond` | 平均编码时间（毫秒）和服务端、客户端、网络资源不足造成的每秒跳帧数 |
+| `gamePid`、`gameStatus` | 目标游戏进程号与采样状态。先确认进程和数据是否有效 |
+| `gameFrames`、`gameFps` | 统计到的游戏提交帧数和每秒提交帧数。JSON 摘要的 `gameFps` 等于有效区间的总帧数除以这些区间的总实测秒数 |
+| `gameSampleCount` | JSON 中游戏数据有效的区间数。与分身的 `sampleCount` 对比可判断有多少区间缺少游戏数据 |
+
+游戏采样使用 [Intel PresentMon 2.6.1](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md) 读取应用提交画面的 Present 事件。每个区间按交换链分别统计标为 `Application` 的提交，同一链中相同时间戳只计一次。只取提交次数最多的一条链，避免把游戏画面、菜单和视频的帧数直接相加。能识别的生成帧会被排除，但 [PresentMon 可能将类型未标明或重复的帧归入应用帧](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/PresentMon/CsvOutput.cpp#L49-L65)。因此 `gameFps` 与游戏引擎内部计数、屏幕实际显示的不同画面数均可能有差异。
+
+摘要中的 `startUtc` 和 `endUtc` 包括准备和收尾时间。比较两路帧率时以每行 `utc` 和 `elapsedSeconds` 为准。分身侧要求全机只有一个可读的 RemoteFX 图形实例，且实例名称和活动子会话保持不变。Windows 的这些计数器不提供逐进程归属。
+
+### 权限和缺失数据
+
+指定游戏后，记录器会核对随包提供的 `PresentMon\PresentMon-2.6.1-x64.exe` 的 SHA-256，在后台独立运行它。使用 `--no_track_input --no_track_gpu --track_frame_type --qpc_time`，关闭输入和 GPU 耗时跟踪，读取帧类型和高精度时间。Windows 事件跟踪（ETW）可能要求当前账户具备 [Performance Log Users 组等跟踪权限](https://learn.microsoft.com/en-us/windows/win32/etw/controlling-event-tracing-sessions)。工具不会自动提权或更改账户权限。
+
+- 完整成功的退出码为 `0`，采样失败或不完整为 `1`，参数错误为 `2`。AI 应检查 `ok`、`error`、`gameStatus` 和有效样本数。
+- 任一区间缺少所请求的游戏数据，结果会标记 `ok=false` 并返回 `error`，同时尽量保留可用的分身数据。该行 CSV 的 `gameFps` 留空，所有区间都无效时 JSON 的 `gameFps` 为 `null`。不要把缺失值补成零。
+- 没有活动分身、存在多个 RemoteFX 图形实例、会话发生变化或计数器读取失败时，查看 JSON 的 `error`。日志可能包含本地目录、会话号和程序名称，分享前请检查。
+
+### 从源码构建
+
+只需记录器时运行 `pwsh -File build/publish-agent.ps1 -RecorderOnly`。省略 `-RecorderOnly` 可一并构建 AI 控制工具，添加 `-SelfContained` 可让 AI 宿主附带运行时。默认输出到 `artifacts/publish/agent`。首次构建从 GitHub 下载固定版本的 PresentMon 和两份许可文件，并校验各自的 SHA-256。若 `artifacts/cache/PresentMon/2.6.1` 已有三个校验通过的文件，可离线复用这些文件。
 
 ## 让 AI 从启动到退出操作分身
 
@@ -65,5 +110,3 @@ $frame.path
 `--agent-pipe DesktopTwin.Control.<32位随机十六进制>` 必须单独传入。命名管道仅供同一 Windows 用户和同一宿主会话的本地进程调用，拒绝网络登录令牌。同用户的其他进程也可能访问，仅在可信环境启用。没有 HTTP 端口、网络服务或自启项。旧的 `--control-pipe` 保持原来的测试命令范围。
 
 每次连接处理一个 UTF-8 JSON 请求，前缀是 4 字节小端长度，最多 4096 字节。命令名使用上表的小写名称，参数用 camelCase，例如 `{"command":"tap","x":400,"y":300}`。管道回复为 `{"ok":true,"result":...}` 或 `{"ok":false,"error":"..."}`。客户端读完回复后写回字节 1，退出命令只有收到该确认才执行。一次请求期限为 25 秒，连接和退出另有异步状态。输入中断时先查询现场，不自动重放。
-
-从源码构建可执行 `pwsh -File build/publish-agent.ps1`。仅需记录器时加 `-RecorderOnly`，需要 AI 宿主附带运行时时加 `-SelfContained`。默认输出到 `artifacts/publish/agent`。
