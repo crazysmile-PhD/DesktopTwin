@@ -1,5 +1,7 @@
 # 第三方组件与来源声明
 
+本分支的 Rust 实现改写自 [DesktopTwin 2933ae82](https://github.com/crazysmile-PhD/DesktopTwin/tree/2933ae82c09fb5fd93f25b63fa63ed3aa5b4423b)，保留其图标、语言资源、PowerShell 客户端及下方上游说明。Rust 依赖与版权声明见 [notices](notices/README.md) 及 Cargo.lock。下方 C# 路径和 NuGet 依赖只适用于原始对照项目。
+
 ## 代码来源
 
 本项目的桌面分身实现源自 **[BetterGI](https://github.com/babalae/better-genshin-impact)**（作者：huiyadanli 及贡献者），

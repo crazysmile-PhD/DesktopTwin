@@ -1,0 +1,356 @@
+use crate::common::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use windows_sys::Win32::{Security::Cryptography::*, Storage::FileSystem::*};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Session {
+    pub desktop_width: i32,
+    pub desktop_height: i32,
+    pub smart_sizing: bool,
+    pub send_system_shortcuts_to_remote: bool,
+    pub audio_muted: bool,
+    pub relative_mouse_mode: bool,
+    pub watch_mode: bool,
+    pub topmost: bool,
+}
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            desktop_width: 1920,
+            desktop_height: 1080,
+            smart_sizing: true,
+            send_system_shortcuts_to_remote: true,
+            audio_muted: false,
+            relative_mouse_mode: false,
+            watch_mode: false,
+            topmost: false,
+        }
+    }
+}
+impl Session {
+    pub fn size(&self) -> (i32, i32) {
+        (self.desktop_width, self.desktop_height)
+    }
+    pub fn valid((x, y): (i32, i32)) -> bool {
+        (640..=7680).contains(&x) && (480..=4320).contains(&y)
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Position {
+    pub left: i32,
+    pub top: i32,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Window {
+    pub normal_position: Option<Position>,
+    pub small_position: Option<Position>,
+    pub small_window_mode: bool,
+    pub fullscreen_bar_pinned: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Launch {
+    pub target_path: Option<String>,
+    pub target_arguments: String,
+    pub auto_launch_on_connect: bool,
+    pub run_as_administrator: bool,
+    pub elevated_auto_launch_consent: Option<String>,
+    pub recent_targets: Vec<String>,
+}
+impl Default for Launch {
+    fn default() -> Self {
+        Self {
+            target_path: None,
+            target_arguments: String::new(),
+            auto_launch_on_connect: true,
+            run_as_administrator: false,
+            elevated_auto_launch_consent: None,
+            recent_targets: vec![],
+        }
+    }
+}
+impl Launch {
+    pub fn select(&mut self, p: String, args: String) {
+        if self.target_path.as_ref() != Some(&p) || self.target_arguments != args {
+            self.elevated_auto_launch_consent = None;
+            if self.run_as_administrator {
+                self.auto_launch_on_connect = false
+            }
+        }
+        self.recent_targets
+            .retain(|a| a.to_lowercase() != p.to_lowercase());
+        self.recent_targets.insert(0, p.clone());
+        self.recent_targets.truncate(8);
+        self.target_path = Some(p);
+        self.target_arguments = args
+    }
+    fn payload(&self) -> Result<Vec<u8>> {
+        let p = self.target_path.as_deref().context("未选择目标程序")?;
+        ensure!(
+            Path::new(p).is_absolute()
+                && !p.contains('\0')
+                && !self.target_arguments.contains('\0'),
+            "程序路径无效"
+        );
+        Ok(format!("{}\0{}", p.to_lowercase(), self.target_arguments).into_bytes())
+    }
+    pub fn authorize(&mut self) -> Result<()> {
+        self.elevated_auto_launch_consent = Some(B64.encode(protect(&self.payload()?, true)?));
+        Ok(())
+    }
+    pub fn permitted(&self) -> bool {
+        if !self.run_as_administrator {
+            return true;
+        }
+        self.elevated_auto_launch_consent
+            .as_ref()
+            .and_then(|s| B64.decode(s).ok())
+            .and_then(|v| protect(&v, false).ok())
+            .is_some_and(|p| self.payload().ok() == Some(p))
+    }
+}
+fn protect(buf: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    unsafe {
+        let b = CRYPT_INTEGER_BLOB {
+            cbData: buf.len() as _,
+            pbData: buf.as_ptr() as _,
+        };
+        let mut v = zeroed();
+        yes(if encrypt {
+            CryptProtectData(&b, null(), null(), null(), null(), 1, &mut v)
+        } else {
+            CryptUnprotectData(&b, null_mut(), null(), null(), null(), 1, &mut v)
+        })?;
+        let bytes = std::slice::from_raw_parts(v.pbData, v.cbData as usize).to_vec();
+        LocalFree(v.pbData.cast());
+        Ok(bytes)
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Settings {
+    pub settings_version: u32,
+    pub session: Session,
+    pub launch: Launch,
+    pub window: Window,
+    pub child_session_notice_accepted: bool,
+    pub persistence_deep_scan_pending: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Json>,
+    #[serde(skip)]
+    pub protected: bool,
+}
+impl Settings {
+    pub fn load() -> Self {
+        let file = data().join("settings.json");
+        match fs::read_to_string(file) {
+            Ok(s) => Self::decode(&s).unwrap_or_else(|e| {
+                log(format!("设置保护 {e}"));
+                Self {
+                    protected: true,
+                    ..Default::default()
+                }
+            }),
+            Err(e) => Self {
+                settings_version: 2,
+                protected: e.kind() != io::ErrorKind::NotFound,
+                ..Default::default()
+            },
+        }
+    }
+    pub fn decode(s: &str) -> Result<Self> {
+        let mut v: Json = serde_json::from_str(s.trim_start_matches('\u{feff}'))?;
+        ensure!(v.is_object(), "对象格式错误");
+        for k in ["Session", "Window", "Launch"] {
+            if v[k].is_null() {
+                v[k] = json!({})
+            }
+        }
+        let smart = v["Session"]["AutomaticDesktopSize"] == true;
+        if v["Launch"]["RecentTargets"].is_null() {
+            v["Launch"]["RecentTargets"] = json!([])
+        }
+        if let Some(a) = v["Launch"]["RecentTargets"].as_array_mut() {
+            a.retain(Json::is_string)
+        }
+        let mut c: Self = serde_json::from_value(v)?;
+        if c.settings_version < 2 || smart {
+            c.session.smart_sizing = true
+        }
+        if c.settings_version < 2 {
+            c.window.small_window_mode = false
+        }
+        c.protected = c.settings_version > 2;
+        c.settings_version = c.settings_version.max(2);
+        if !Session::valid(c.session.size()) {
+            c.session.desktop_width = 1920;
+            c.session.desktop_height = 1080
+        }
+        let mut seen = std::collections::HashSet::new();
+        c.launch
+            .recent_targets
+            .retain(|x| !x.trim().is_empty() && seen.insert(x.to_lowercase()));
+        c.launch.recent_targets.truncate(8);
+        if !c.launch.permitted() {
+            c.launch.auto_launch_on_connect = false;
+        }
+        Ok(c)
+    }
+    pub fn save(&self) -> Result<()> {
+        ensure!(!self.protected, "设置文件已损坏或版本较新，保留原文件。");
+        let dir = data();
+        fs::create_dir_all(&dir)?;
+        let dst = dir.join("settings.json");
+        let tmp = dir.join(format!("{}.tmp", nonce()));
+        let mut f = fs::File::create_new(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(self)?)?;
+        f.sync_all()?;
+        drop(f);
+        let res = unsafe {
+            yes(MoveFileExW(
+                w(tmp.to_string_lossy()).as_ptr(),
+                w(dst.to_string_lossy()).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ))
+        };
+        if res.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        res
+    }
+}
+pub const TEMPLATE: &str = include_str!("../assets/zh-CN.lng");
+fn parse(map: &mut HashMap<String, String>, src: &str) {
+    for l in src.trim_start_matches('\u{feff}').lines() {
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        if k.trim().starts_with(['#', ';']) || v.trim().is_empty() {
+            continue;
+        }
+        let mut o = String::new();
+        let mut chars = v.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                o.push(c)
+            } else {
+                match chars.next() {
+                    Some('n') => o.push('\n'),
+                    Some('t') => o.push('\t'),
+                    Some('\\') => o.push('\\'),
+                    Some('"') => o.push('"'),
+                    Some(x) => {
+                        o.push('\\');
+                        o.push(x)
+                    }
+                    None => o.push('\\'),
+                }
+            }
+        }
+        map.insert(k.trim().to_ascii_lowercase(), o);
+    }
+}
+pub fn tr(key: &str) -> String {
+    static M: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let m = M.get_or_init(|| {
+        let mut m = HashMap::new();
+        parse(&mut m, TEMPLATE);
+        if let Ok(s) = fs::read_to_string(exe().with_extension("lng")) {
+            parse(&mut m, &s)
+        }
+        m
+    });
+    m.get(&key.to_ascii_lowercase())
+        .cloned()
+        .unwrap_or_else(|| key.to_owned())
+}
+pub fn export() -> Result<()> {
+    let p = PathBuf::from(exe().file_name().unwrap()).with_extension("lng");
+    if p.exists() {
+        fs::copy(&p, p.with_extension(format!("{}.bak", nonce())))?;
+    }
+    fs::write(p, TEMPLATE)?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy() {
+        let v=Settings::decode(r#"{"Automation":{"Secret":"unchanged"},"Session":{"DesktopWidth":44,"SmartSizing":false},"Launch":{"RecentTargets":["a","A","","B"]},"Window":{"SmallWindowMode":true}}"#).unwrap();
+        assert!(v.session.smart_sizing && !v.window.small_window_mode);
+        assert_eq!(v.session.size(), (1920, 1080));
+        assert_eq!(v.launch.recent_targets.len(), 2);
+        assert_eq!(
+            serde_json::to_value(v).unwrap()["Automation"]["Secret"],
+            "unchanged"
+        );
+    }
+    #[test]
+    fn consent() {
+        let mut l = Launch {
+            run_as_administrator: true,
+            ..Default::default()
+        };
+        l.select(r"C:\test.exe".into(), "abc".into());
+        assert!(!l.permitted());
+        l.authorize().unwrap();
+        assert!(l.permitted());
+        l.target_arguments.push('x');
+        assert!(!l.permitted());
+    }
+    #[test]
+    fn i18n() {
+        let mut m = HashMap::new();
+        parse(&mut m, TEMPLATE);
+        assert_eq!(m.len(), 407);
+        parse(&mut m, "main.TITLE= Test\\n1\nMAIN.Title=");
+        assert_eq!(m["main.title"], " Test\n1");
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    #[test]
+    fn rejects_incompatible_documents_without_writing() {
+        for s in ["null", "[]", "42", "{", r#"{"SettingsVersion":"9"}"#] {
+            assert!(Settings::decode(s).is_err());
+        }
+        let v = Settings::decode(r#"{"SettingsVersion":3,"FutureFields":{"list":[1]}}"#).unwrap();
+        assert!(v.protected);
+        assert_eq!(v.extra["FutureFields"]["list"][0], 1);
+        assert!(v.save().is_err());
+    }
+    #[test]
+    fn preserves_fixed_resolution_and_position_v2() {
+        let s=Settings::decode(r#"{"SettingsVersion":2,"Session":{"DesktopWidth":1600,"DesktopHeight":900,"SmartSizing":false},"Window":{"NormalPosition":{"Left":-1919,"Top":221},"SmallWindowMode":true}}"#).unwrap();
+        assert_eq!(s.session.size(), (1600, 900));
+        assert!(!s.session.smart_sizing && s.window.small_window_mode);
+        let restored = Settings::decode(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(restored.window.normal_position.unwrap().left, -1919);
+    }
+    #[test]
+    fn administrator_auto_launch_needs_valid_authorization() {
+        let cfg=Settings::decode(r#"{"SettingsVersion":2,"Launch":{"TargetPath":"C:\\App.exe","RunAsAdministrator":true,"AutoLaunchOnConnect":true,"ElevatedAutoLaunchConsent":"not a token"}}"#).unwrap();
+        assert!(!cfg.launch.permitted() && !cfg.launch.auto_launch_on_connect);
+    }
+    #[test]
+    fn resolution_boundaries() {
+        for sz in [(640, 480), (7680, 4320), (1600, 900), (1080, 1920)] {
+            assert!(Session::valid(sz))
+        }
+        for sz in [
+            (639, 480),
+            (640, 479),
+            (7681, 4320),
+            (7680, 4321),
+            (-1, 1000),
+        ] {
+            assert!(!Session::valid(sz))
+        }
+    }
+}
