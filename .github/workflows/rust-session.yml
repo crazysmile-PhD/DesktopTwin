@@ -1,0 +1,56 @@
+name: DesktopTwin · Child Session availability
+on:
+  push:
+    branches: ['rust/windows-bench-20261226']
+    paths:
+      - '.github/workflows/rust-session.yml'
+      - 'rust/bench/Check-Sessions.ps1'
+      - 'rust/bench/Cloud.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sessions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Reuse the exact binaries from the measured agent run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/17903873643/zip" > kit.zip
+          if ((Get-FileHash -LiteralPath kit.zip).Hash -ne '449ec6651013c14086e2b5a9c6e931398a075a2a4606318c5672b251c34912e1') { throw 'Artifact digest mismatch or expired. Use the regular build workflow to regenerate the kit.' }
+          Expand-Archive -LiteralPath kit.zip -DestinationPath ./kit
+          Copy-Item ./rust/bench/*.ps1 -Destination ./kit/bench -Force
+      - name: Check both logins and measure frames only in live sessions
+        run: |
+          ./kit/bench/Cloud.ps1 -OutDir ./fresh
+          if ((Get-Content ./fresh/live-status.txt) -ne 'complete') {Write-Warning 'No valid RDP frame samples on this image.'}
+      - name: Keep the status and any validated samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sessions-${{ matrix.os }}
+          retention-days: 7
+          path: |
+            fresh/*.csv
+            fresh/environment.json
+            fresh/live-status.txt
+            fresh/live/*.csv
+            fresh/live/*/source.csv
+            fresh/live/*/remote.csv

@@ -38,11 +38,13 @@ try{
   $null=New-ItemProperty -LiteralPath $reg -Name $name -Value 15 -PropertyType DWord -Force
   $wrote=$true
   if((Get-ItemPropertyValue -LiteralPath $reg -Name $name) -ne 15){throw 'Frame interval setup failed'}
+  & "$PSScriptRoot/Check-Sessions.ps1" -OutDir $folder
   & "$PSScriptRoot/Compare.ps1" -AllowFreshSessionLogoff -OutDir "$folder/live" -Seconds 15 -Cycles 2
   'complete' | Set-Content "$folder/live-status.txt"
 } catch{
-  Write-Warning $_.Exception.Message
-  $_.Exception.Message | Set-Content "$folder/live-status.txt"
+  $msg=($_.Exception.Message -split '\[pipeName=')[0]
+  Write-Warning $msg
+  $msg | Set-Content "$folder/live-status.txt"
   if(Test-Path "$env:APPDATA/DesktopTwin/logs") {
      Get-ChildItem "$env:APPDATA/DesktopTwin/logs" -File -Filter '*.log' | ForEach-Object {
         Get-Content -LiteralPath $_.FullName -Tail 6 | Where-Object { $_ -notmatch '(?i)token|password|DesktopTwin\.Control\.' }

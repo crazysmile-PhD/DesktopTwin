@@ -4,6 +4,9 @@ on:
     branches: ['rust/windows-bench-20261226']
     paths-ignore:
       - 'rust/examples/**'
+      - 'rust/bench/Cloud.ps1'
+      - 'rust/bench/Check-Sessions.ps1'
+      - '.github/workflows/rust-session.yml'
       - 'rust/bench/Compare-Window.ps1'
       - '.github/workflows/rust-window.yml'
       - '.github/workflows/rust-benchmark.yml'
