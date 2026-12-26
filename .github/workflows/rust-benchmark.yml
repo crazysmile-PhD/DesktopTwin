@@ -2,13 +2,20 @@ name: DesktopTwin Rust · Windows A/B
 on:
   push:
     branches: ['rust/windows-bench-20261226']
+    paths-ignore:
+      - 'rust/examples/**'
+      - 'rust/bench/Compare-Window.ps1'
+      - '.github/workflows/rust-window.yml'
+      - '.github/workflows/rust-benchmark.yml'
+      - 'rust/docs/**'
+      - 'rust/README.md'
   workflow_dispatch:
 
 permissions:
   contents: read
 concurrency:
   group: rust-benchmark-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   compare:
     runs-on: windows-2025

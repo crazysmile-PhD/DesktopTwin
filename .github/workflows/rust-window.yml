@@ -1,0 +1,53 @@
+name: DesktopTwin · Native window vs WPF
+on:
+  push:
+    branches: ['rust/windows-bench-20261226']
+    paths:
+      - 'rust/src/**'
+      - 'rust/examples/**'
+      - 'rust/bench/Compare-Window.ps1'
+      - '.github/workflows/rust-window.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  window:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Build the original WPF GUI with the pinned .NET SDK
+        run: >
+          dotnet publish src/DesktopTwin/DesktopTwin.csproj
+          -c Release -r win-x64 --self-contained false
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:DebugType=none -p:RestoreLockedMode=true
+          -o artifacts/wpf
+      - name: Build Rust GUI and the separate window inspection tool
+        working-directory: rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -V
+          cargo build --release --locked --bin DesktopTwin --example window_sample
+      - name: Measure visible window startup, memory and resizing
+        run: |
+          ./rust/bench/Compare-Window.ps1 -CSharp ./artifacts/wpf/DesktopTwin.exe -Rust ./rust/target/release/DesktopTwin.exe -Client ./build/control-client.ps1 -Sample ./rust/target/release/examples/window_sample.exe -OutDir ./artifacts/gui
+      - name: Collect window samples, GUI binaries and timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-gui
+          retention-days: 7
+          path: |
+            artifacts/gui/
+            artifacts/wpf/DesktopTwin.exe
+            rust/target/release/DesktopTwin.exe
+            rust/target/release/examples/window_sample.exe
