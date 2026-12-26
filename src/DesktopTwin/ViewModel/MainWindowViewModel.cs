@@ -599,7 +599,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             var reconnectStarted = _childSessionService.SetSendSystemShortcutsToRemote(
                 !SendSystemShortcutsToRemote);
             SendSystemShortcutsToRemote = _childSessionService.SendSystemShortcutsToRemote;
-            IsSystemShortcutsReconnectPending = reconnectStarted;
             UpdateConnectionStatus();
 
             ShowNotification(
@@ -611,7 +610,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
         catch (Exception exception)
         {
-            IsSystemShortcutsReconnectPending = false;
             SendSystemShortcutsToRemote = _childSessionService.SendSystemShortcutsToRemote;
             ShowNotification(
                 Locale.Get("Notify.SettingsSwitchFailed.Title"),
@@ -676,7 +674,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             var reconnectStarted = _childSessionService.SetAudioMuted(!IsAudioMuted);
             IsAudioMuted = _childSessionService.AudioMuted;
-            IsAudioReconnectPending = reconnectStarted;
             UpdateConnectionStatus();
 
             ShowNotification(
@@ -690,7 +687,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
         catch (Exception exception)
         {
-            IsAudioReconnectPending = false;
             IsAudioMuted = _childSessionService.AudioMuted;
             ShowNotification(
                 Locale.Get("Notify.AudioSwitchFailed.Title"),
@@ -850,84 +846,55 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         });
     }
 
-    private void OnChildSessionConnectionFailed(
-        object? sender,
-        ChildSessionConnectionFailedEventArgs e)
+    private void PostSessionNotification(Action notify)
+    {
+        if (_disposed) return;
+        var generation = _childSessionService.StartGeneration;
+        _ = _uiDispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+        {
+            if (_disposed || generation != _childSessionService.StartGeneration) return;
+            notify();
+        }));
+    }
+
+    private void OnChildSessionConnectionFailed(object? sender, ChildSessionConnectionFailedEventArgs e)
     {
         if (_disposed) return;
         Agent?.ReportError(e.Message);
-        _ = _uiDispatcher.BeginInvoke(
-            DispatcherPriority.Normal,
-            new Action(() =>
-            {
-                if (_disposed) return;
-                IsSystemShortcutsReconnectPending = false;
-                IsAudioReconnectPending = false;
-                UpdateConnectionStatus();
-                if (Agent is not null) return;
-                ShowNotification(
-                Locale.Get("Notify.RdpFailed.Title"),
+        PostSessionNotification(() =>
+        {
+            UpdateConnectionStatus();
+            if (Agent is not null) return;
+            ShowNotification(Locale.Get("Notify.RdpFailed.Title"),
                 e.Message + Locale.Get("Notify.RdpFailed.Suffix"),
-                    InfoBarSeverity.Error,
-                    TimeSpan.FromSeconds(10));
-
-            }));
+                InfoBarSeverity.Error, TimeSpan.FromSeconds(10));
+        });
     }
 
-    private void OnSystemShortcutsReconnectCompleted(object? sender, EventArgs e)
-    {
-        if (_disposed) return;
-        _ = Application.Current.Dispatcher.BeginInvoke(
-            DispatcherPriority.Normal,
-            new Action(() =>
-            {
-                if (_disposed) return;
-                IsSystemShortcutsReconnectPending = false;
-                UpdateConnectionStatus();
-                ShowNotification(
-                Locale.Get("Notify.Applied.Title"),
-                SendSystemShortcutsToRemote
-                    ? Locale.Get("Notify.Applied.ToChild")
-                    : Locale.Get("Notify.Applied.ToLocal"),
-                    InfoBarSeverity.Success);
-            }));
-    }
+    private void OnSystemShortcutsReconnectCompleted(object? sender, EventArgs e) =>
+        PostSessionNotification(() =>
+        {
+            if (IsSystemShortcutsReconnectPending) return;
+            ShowNotification(Locale.Get("Notify.Applied.Title"),
+                SendSystemShortcutsToRemote ? Locale.Get("Notify.Applied.ToChild") : Locale.Get("Notify.Applied.ToLocal"),
+                InfoBarSeverity.Success);
+        });
 
-    private void OnAutoLaunchSkipped(object? sender, EventArgs e)
-    {
-        if (_disposed) return;
-        _ = Application.Current.Dispatcher.BeginInvoke(
-            DispatcherPriority.Normal,
-            new Action(() =>
-            {
-                if (_disposed) return;
-                ShowNotification(
-                    Locale.Get("Startup.AutoLaunchSkipped.Title"),
-                    Locale.Get("Startup.AutoLaunchSkipped.Message"),
-                    InfoBarSeverity.Warning,
-                    TimeSpan.FromSeconds(12));
-            }));
-    }
+    private void OnAutoLaunchSkipped(object? sender, EventArgs e) =>
+        PostSessionNotification(() => ShowNotification(
+            Locale.Get("Startup.AutoLaunchSkipped.Title"),
+            Locale.Get("Startup.AutoLaunchSkipped.Message"),
+            InfoBarSeverity.Warning, TimeSpan.FromSeconds(12)));
 
-    private void OnAudioReconnectCompleted(object? sender, EventArgs e)
-    {
-        if (_disposed) return;
-        _ = Application.Current.Dispatcher.BeginInvoke(
-            DispatcherPriority.Normal,
-            new Action(() =>
-            {
-                if (_disposed) return;
-                IsAudioReconnectPending = false;
-                IsAudioMuted = _childSessionService.AudioMuted;
-                UpdateConnectionStatus();
-                ShowNotification(
-            IsAudioMuted ? Locale.Get("Notify.Muted.Title") : Locale.Get("Notify.SoundOn.Title"),
-                    IsAudioMuted
-                ? Locale.Get("Notify.Muted.Message")
-                : Locale.Get("Notify.SoundOn.Message"),
-                    InfoBarSeverity.Success);
-            }));
-    }
+    private void OnAudioReconnectCompleted(object? sender, EventArgs e) =>
+        PostSessionNotification(() =>
+        {
+            if (IsAudioReconnectPending) return;
+            ShowNotification(
+                IsAudioMuted ? Locale.Get("Notify.Muted.Title") : Locale.Get("Notify.SoundOn.Title"),
+                IsAudioMuted ? Locale.Get("Notify.Muted.Message") : Locale.Get("Notify.SoundOn.Message"),
+                InfoBarSeverity.Success);
+        });
 
     internal void NotifyRelativeInputFailure(string error) => ShowNotification(
         Locale.Get("Menu.RelativeMouseMode"), Locale.Format("Notify.RelativeMouse.ChannelFailed", error),
@@ -1001,6 +968,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         SendSystemShortcutsToRemote = _childSessionService.SendSystemShortcutsToRemote;
         IsWatchModeEnabled = _childSessionService.WatchModeEnabled;
         IsAudioMuted = _childSessionService.AudioMuted;
+        IsAudioReconnectPending = _childSessionService.IsAudioReconnectPending;
+        IsSystemShortcutsReconnectPending = _childSessionService.IsSystemShortcutsReconnectPending;
         IsRelativeMouseModeEnabled = _childSessionService.RelativeMouseModeEnabled;
         IsRdpConnected = connectedState == 1;
         IsConnectionPromptVisible = IsSessionClosing || (connectedState == 0 && !_startRequested);

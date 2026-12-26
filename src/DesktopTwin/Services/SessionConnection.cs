@@ -41,45 +41,40 @@ internal sealed class SessionConnection(
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (IsActive)
         {
+            var running = _completion?.Task ?? Task.CompletedTask;
             if (settingsChange)
             {
                 _settingsChange = true;
                 _retry = 0;
                 if (Phase == SessionConnectionPhase.Connecting) StartAttempt(reconnect: true);
             }
-            return _completion?.Task ?? Task.CompletedTask;
+            return running;
         }
 
-        _completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _completion = completion;
         _settingsChange = settingsChange;
         _retry = 0;
         _acceptDisconnectFailure = false;
         StartAttempt(reconnect);
-        return _completion.Task;
+        return completion.Task;
     }
 
     private void StartAttempt(bool reconnect)
     {
         CancelTimer();
         ReleaseFrameGuard();
-        try
-        {
-            if (reconnect)
-            {
-                Phase = SessionConnectionPhase.Disconnecting;
-                _phaseStarted = timeProvider.GetTimestamp();
-                getClient().DisconnectSession();
-                PollDisconnect();
-            }
-            else Connect();
-        }
-        catch (Exception error)
-        {
-            var failure = new ChildSessionConnectionFailedEventArgs(error.GetBaseException().Message, error.HResult);
-            if (Phase == SessionConnectionPhase.Connecting
-                && error.GetBaseException() is not (ArgumentException or UnauthorizedAccessException)) ReportFailure(failure);
-            else Fail(failure);
-        }
+        if (!reconnect) { Connect(); return; }
+        Phase = SessionConnectionPhase.Disconnecting;
+        _phaseStarted = timeProvider.GetTimestamp();
+        RunStep(Disconnect);
+    }
+
+    private void Disconnect()
+    {
+        var version = _timerVersion;
+        getClient().DisconnectSession();
+        if (version == _timerVersion) PollDisconnect();
     }
 
     private void PollDisconnect()
@@ -105,6 +100,11 @@ internal sealed class SessionConnection(
     {
         Phase = SessionConnectionPhase.Connecting;
         Schedule(AttemptTimeout, () => Fail(timeoutFailure(SessionConnectionPhase.Connecting, AttemptTimeout)));
+        RunStep(ConnectClient);
+    }
+
+    private void ConnectClient()
+    {
         var client = getClient();
         var size = getSize();
         // The ActiveX login callback can run synchronously inside ConnectToChildSession.
@@ -173,12 +173,23 @@ internal sealed class SessionConnection(
         _timer = timeProvider.CreateTimer(_ => dispatcher.Post(() =>
         {
             if (_disposed || version != _timerVersion) return;
-            try { action(); }
-            catch (Exception error)
-            {
-                Fail(new ChildSessionConnectionFailedEventArgs(error.GetBaseException().Message, error.HResult));
-            }
+            RunStep(action);
         }), null, delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private void RunStep(Action action)
+    {
+        var version = _timerVersion;
+        try { action(); }
+        catch (Exception error)
+        {
+            if (version != _timerVersion) return;
+            var cause = error.GetBaseException();
+            var failure = new ChildSessionConnectionFailedEventArgs(cause.Message, error.HResult);
+            if (Phase == SessionConnectionPhase.Connecting && cause is not (ArgumentException or UnauthorizedAccessException))
+                ReportFailure(failure);
+            else Fail(failure);
+        }
     }
 
     private void CancelTimer()

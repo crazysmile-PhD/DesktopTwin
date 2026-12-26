@@ -122,6 +122,70 @@ public sealed class PresentationLifecycleTests
     }
 
     [Fact]
+    public void LogoffDuringSettingsReconnectEnablesBothCommandsAgain() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var vm = new MainWindowViewModel(rig.Service, rig.Settings);
+        rig.Platform.SessionId = 17;
+        rig.View.Client.ConnectedState = 1;
+        rig.View.Client.DisconnectImmediately = false;
+        vm.ToggleAudioMutedCommand.Execute(null);
+        vm.ToggleSendSystemShortcutsToRemoteCommand.Execute(null);
+        Assert.False(vm.ToggleAudioMutedCommand.CanExecute(null));
+        Assert.False(vm.ToggleSendSystemShortcutsToRemoteCommand.CanExecute(null));
+
+        rig.View.Client.DisconnectImmediately = true;
+        AssertImmediate(rig.Service.LogoffAndHideAsync());
+        Assert.True(vm.ToggleAudioMutedCommand.CanExecute(null));
+        Assert.True(vm.ToggleSendSystemShortcutsToRemoteCommand.CanExecute(null));
+        Assert.True(vm.IsAudioMuted);
+        Assert.False(vm.SendSystemShortcutsToRemote);
+        Assert.Equal(0, rig.Time.TimerCount);
+    });
+
+    [Fact]
+    public void DeferredAutoLaunchCannotFollowAReplacementSession() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        rig.Settings.Update(s => s with { Launch = s.Launch with
+        {
+            TargetPath = TargetPath, AutoLaunchOnConnect = true
+        }});
+        var start = rig.Service.StartAsync();
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        dispatcher.Invoke(() =>
+        {
+            rig.Platform.SessionId = 17;
+            rig.View.Client.Login();
+            rig.Platform.SessionId = 18;
+        }, DispatcherPriority.Normal);
+        dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        PumpUntil(() => start.IsCompleted);
+        Assert.True(start.IsCompletedSuccessfully);
+        Assert.Equal(18u, rig.Service.ChildSessionId);
+        Assert.Empty(rig.Platform.Launches);
+    });
+
+    [Fact]
+    public void QueuedReconnectFailureDoesNotOverwriteANewSessionsNotification() => RunOnSta(() =>
+    {
+        using var rig = new SessionTestRig();
+        using var vm = new MainWindowViewModel(rig.Service, rig.Settings);
+        rig.Platform.SessionId = 17;
+        rig.View.Client.ConnectedState = 1;
+        rig.View.Client.DisconnectError = new InvalidOperationException("old failure");
+        vm.ToggleAudioMutedCommand.Execute(null);
+        rig.View.Client.DisconnectError = null;
+        AssertImmediate(rig.Service.LogoffAndHideAsync());
+        rig.Platform.SessionId = 18;
+        vm.ToggleAudioMutedCommand.Execute(null);
+        var current = vm.NotificationMessage;
+        Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        Assert.Equal(current, vm.NotificationMessage);
+        Assert.False(vm.ToggleAudioMutedCommand.CanExecute(null));
+    });
+
+    [Fact]
     public void EachResolutionChangePublishesOneSetOfNotifications() => RunOnSta(() =>
     {
         using var rig = new SessionTestRig();
