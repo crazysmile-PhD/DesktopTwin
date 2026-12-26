@@ -836,6 +836,14 @@ impl App {
                     }
                 }
             }
+            GAME_STATUS => {
+                let id = self.require(false)?;
+                self.release();
+                let summary =
+                    crate::game_status::inspect(id).context("检查分身内游戏和辅助程序的权限")?;
+                info(self.h, &fstr(&summary, "summary"));
+                self.poll();
+            }
             LAST_ISSUE => {
                 self.release();
                 let report = self
@@ -931,6 +939,7 @@ impl App {
             "busy"
         );
         match cmd.as_str() {
+            "game_status" => return crate::game_status::inspect(self.require(false)?).map(Some),
             "fps" => {
                 let id = self.require(false)?;
                 let active = self.active.clone();
@@ -1290,6 +1299,11 @@ impl App {
             Event::LaunchFailed(n, s) if n == self.epoch => {
                 self.launching = false;
                 self.remember(&s);
+                if s.contains("BetterGI 已以普通权限运行") {
+                    self.release();
+                    info(self.h, &s);
+                    self.poll()
+                }
                 self.announce("启动失败 · 请查看诊断 → 最近一次错误".into());
             }
             Event::Done(n, s) if n == self.epoch => {

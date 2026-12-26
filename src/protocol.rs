@@ -19,6 +19,10 @@ pub fn validate(q: &Json, agent_mode: bool) -> Result<()> {
         };
         ensure!(valid, "Invalid field {k}");
     }
+    if cmd == "game_status" {
+        ensure!(map.len() == 1, "No additional parameters");
+        return Ok(());
+    }
     if !agent_mode {
         ensure!((0..=1000).contains(&number(q, "milliseconds", 100)));
         match cmd {

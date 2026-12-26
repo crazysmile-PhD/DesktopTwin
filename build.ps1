@@ -28,7 +28,8 @@ try {
     if($LASTEXITCODE){throw 'Build failed'}
     $target=if($env:CARGO_TARGET_DIR){$env:CARGO_TARGET_DIR}else{'target'}
     $bin=Join-Path $target 'release/DesktopTwin.exe'
-    foreach($name in 'DesktopTwin.exe','DesktopTwin-AI.exe','DesktopTwin.FrameRecorder.exe'){
+    Copy-Item -LiteralPath (Join-Path $target 'release/FrameRecorder.exe') -Destination (Join-Path $out 'DesktopTwin.FrameRecorder.exe')
+    foreach($name in 'DesktopTwin.exe','DesktopTwin-AI.exe'){
         Copy-Item -LiteralPath $bin -Destination (Join-Path $out $name)
     }
     Copy-Item -LiteralPath 'build/agent.ps1','build/control-client.ps1','LICENSE','THIRD-PARTY-NOTICES.md','README.md' -Destination $out

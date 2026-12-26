@@ -17,13 +17,15 @@
 
 在分身內雙擊時若檔案總管顯示可辨識的「不支援這個請求」或需要提高權限的對話框，前景的 DesktopTwin 會提示處理。請核對完整路徑，這種重試不會轉送捷徑參數。若 Windows 未提供可辨識文字、自訂啟動器自己報錯或助手未就緒，請直接用工具列選檔。沒有變更 .exe 的系統關聯。
 
+在已連線的分身中，可從「控制中心」的診斷選單查詢《原神》、啟動器和 BetterGI 的實際權限等級。若遊戲的完整性層級較高，Windows 可能擋下工具的輸入。此檢查只讀取指定程序的名稱、識別碼、工作階段及權限，不會改動程序或遊戲。已有授權控制管道時也可送出 {"command":"game_status"}。一般雙擊啟動的視窗不會自動開放管道。
+
 ## 查看錯誤
 
 在「控制中心」的診斷子選單選「最近一次错误及处理建议」可查看和複製資訊。詳細資訊保留在 %APPDATA%\DesktopTwin\logs\last-issue.txt 及同目錄內按日儲存的日誌。歷史錯誤不代表目前已斷線。分享之前請先檢查系統提供的說明有無私人資訊。
 
 ## 幀率和自動化
 
-DesktopTwin.exe、DesktopTwin-AI.exe、DesktopTwin.FrameRecorder.exe 使用同一個原生執行檔，名稱決定入口。請保留 PresentMon 子目錄。以下命令使用 PowerShell 7。
+DesktopTwin.exe 和 DesktopTwin-AI.exe 共用同一個原生執行檔，名稱決定入口。DesktopTwin.FrameRecorder.exe 使用獨立的原生主控台入口，方便腳本等候完成並取得結束碼。請保留 PresentMon 子目錄。以下命令使用 PowerShell 7。
 
 ```powershell
 .\DesktopTwin.exe --probe | Out-String

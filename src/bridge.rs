@@ -429,6 +429,7 @@ pub fn dispatch(
         active.load(Ordering::Acquire) && child()? == Some(id),
         "分身已改变"
     );
+    crate::game_status::check_existing(id, file, admin)?;
     if !admin {
         if let Some(slot) = ready {
             let mut lock = slot.lock().unwrap();

@@ -147,7 +147,7 @@ fn summary(id: u32, rows: &[Sample]) -> Json {
 pub fn one(id: u32) -> Result<Json> {
     Ok(summary(id, &measure(id, 1, String::new)?))
 }
-fn processes(id: u32) -> Result<BTreeMap<u32, String>> {
+pub fn processes(id: u32) -> Result<BTreeMap<u32, String>> {
     unsafe {
         let snap = Handle::wrap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))?;
         let mut e = PROCESSENTRY32W {

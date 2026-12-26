@@ -50,6 +50,7 @@ pub const QUICK: u32 = 131;
 pub const LAST_ISSUE: u32 = 132;
 pub const DROP_EXE: u32 = 133;
 pub const QUICK_ADMIN: u32 = 134;
+pub const GAME_STATUS: u32 = 135;
 
 pub const RESOLUTIONS: [(i32, i32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
 const CLASS: &str = "DesktopTwin.Rust";
@@ -995,6 +996,9 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
         sep(m);
         let diag = sub(m, "Menu.Diagnostics");
         add(diag, LAST_ISSUE, "Menu.LastIssue", false);
+        if live {
+            add(diag, GAME_STATUS, "原神与 BetterGI 权限检查", false);
+        }
         add(diag, DIAG, "Menu.Diagnostics.Open", false);
         add(diag, RECHECK, "Diag.Button.Recheck", false);
         add(diag, COPY, "Menu.Diagnostics.CopyEnv", false);

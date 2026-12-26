@@ -52,6 +52,7 @@ fn probe() -> Result<Json> {
 }
 mod app;
 mod diag;
+mod game_status;
 mod issue;
 mod maintenance;
 #[cfg(feature = "bench")]

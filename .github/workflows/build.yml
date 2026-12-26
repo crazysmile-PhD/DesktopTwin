@@ -45,6 +45,59 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 7
+      - name: Keep the window sampler for the migration comparison
+        if: github.ref == 'refs/heads/rust/native-migration'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Window-sampler
+          path: target/release/examples/window_sample.exe
+          if-no-files-found: error
+          retention-days: 3
+  compare-original:
+    needs: build
+    if: github.ref == 'refs/heads/rust/native-migration' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2933ae82c09fb5fd93f25b63fa63ed3aa5b4423b
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: baseline/global.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DesktopTwin-win-x64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: Window-sampler
+          path: sampler
+      - name: Build original C# GUI
+        working-directory: baseline
+        run: >
+          dotnet publish src/DesktopTwin/DesktopTwin.csproj
+          -c Release -r win-x64 --self-contained false
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:DebugType=none -p:RestoreLockedMode=true
+          -o artifacts/wpf
+      - name: Measure both builds on this desktop
+        run: >
+          ./bench/Compare-Window.ps1 -CSharp ./baseline/artifacts/wpf/DesktopTwin.exe
+          -Rust ./dist/DesktopTwin.exe -Client ./dist/control-client.ps1
+          -Sample ./sampler/window_sample.exe -OutDir ./results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DesktopTwin-comparison
+          path: results/
+          if-no-files-found: error
+          retention-days: 7
   release-gate:
     needs: build
     runs-on: windows-2025
