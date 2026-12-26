@@ -1,0 +1,885 @@
+use crate::{
+    com::{Apartment, Obj},
+    common::*,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io::{BufRead, BufReader},
+};
+use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, ProcessStatus::*};
+const NAMES: [&str; 6] = [
+    "Input Frames/Second",
+    "Output Frames/Second",
+    "Average Encoding Time",
+    "Frames Skipped/Second - Insufficient Server Resources",
+    "Frames Skipped/Second - Insufficient Client Resources",
+    "Frames Skipped/Second - Insufficient Network Resources",
+];
+const KEYS: [&str; 6] = [
+    "inputFps",
+    "outputFps",
+    "encodeMs",
+    "serverSkippedPerSecond",
+    "clientSkippedPerSecond",
+    "networkSkippedPerSecond",
+];
+struct Query(PDH_HQUERY);
+impl Drop for Query {
+    fn drop(&mut self) {
+        unsafe {
+            PdhCloseQuery(self.0);
+        }
+    }
+}
+fn success(e: u32) -> Result<()> {
+    ensure!(e == 0, "RemoteFX Graphics unavailable (0x{e:08X})");
+    Ok(())
+}
+fn read_one(c: PDH_HCOUNTER, raw: bool, instance: &mut String) -> Result<f64> {
+    unsafe {
+        let mut sz = 0;
+        let mut n = 0;
+        let read = |s: &mut u32, n: &mut u32, p: *mut u64| {
+            if raw {
+                PdhGetRawCounterArrayW(c, s, n, p.cast())
+            } else {
+                PdhGetFormattedCounterArrayW(c, 0x8200, s, n, p.cast())
+            }
+        };
+        ensure!(
+            read(&mut sz, &mut n, null_mut()) == 0x800007d2 && (24..=1048576).contains(&sz),
+            "No RemoteFX sample"
+        );
+        let mut buf = vec![0u64; (sz as usize).div_ceil(8)];
+        success(read(&mut sz, &mut n, buf.as_mut_ptr()))?;
+        ensure!(n == 1, "Ambiguous RemoteFX counters");
+        let item = &*buf.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let ptr = item.szName;
+        let end = buf.as_ptr() as usize + buf.len() * 8;
+        ensure!((buf.as_ptr() as usize..end).contains(&(ptr as usize)));
+        let name = un(std::slice::from_raw_parts(ptr, (end - ptr as usize) / 2));
+        ensure!(
+            !name.is_empty()
+                && !name.eq_ignore_ascii_case("_Total")
+                && (instance.is_empty() || name == *instance),
+            "RemoteFX instance changed"
+        );
+        *instance = name;
+        if raw {
+            return Ok(0.);
+        }
+        let val = item.FmtValue.Anonymous.doubleValue;
+        ensure!(
+            item.FmtValue.CStatus <= 1 && val.is_finite() && val >= 0.,
+            "Invalid PDH data"
+        );
+        Ok(val)
+    }
+}
+struct Sample {
+    start: i64,
+    end: i64,
+    utc: String,
+    values: [f64; 6],
+    extra: String,
+}
+impl Sample {
+    fn duration(&self) -> f64 {
+        (self.end - self.start) as f64 / freq() as f64
+    }
+}
+fn measure(id: u32, seconds: u32, mut extra: impl FnMut() -> String) -> Result<Vec<Sample>> {
+    unsafe {
+        ensure!(child()? == Some(id), "Session changed");
+        let mut h = null_mut();
+        success(PdhOpenQueryW(null(), 0, &mut h))?;
+        let q = Query(h);
+        let mut counters = [null_mut(); 6];
+        for (i, k) in NAMES.iter().enumerate() {
+            success(PdhAddEnglishCounterW(
+                q.0,
+                w(format!(r"\RemoteFX Graphics(*)\{k}")).as_ptr(),
+                0,
+                &mut counters[i],
+            ))?
+        }
+        success(PdhCollectQueryData(h))?;
+        let origin = qpc();
+        let mut last = origin;
+        let mut inst = String::new();
+        read_one(counters[0], true, &mut inst)?;
+        let mut rows = Vec::with_capacity(seconds as usize);
+        for idx in 1..=seconds {
+            let wait = origin + freq() * idx as i64 - qpc();
+            if wait > 0 {
+                thread::sleep(Duration::from_secs_f64(wait as f64 / freq() as f64))
+            }
+            success(PdhCollectQueryData(h))?;
+            let end = qpc();
+            ensure!(child()? == Some(id), "Child session changed");
+            let mut row = Sample {
+                start: last,
+                end,
+                values: [0.; 6],
+                utc: stamp(true),
+                extra: String::new(),
+            };
+            ensure!((0.5..=1.5).contains(&row.duration()), "Sampling paused");
+            for (i, c) in counters.iter().enumerate() {
+                row.values[i] = read_one(*c, false, &mut inst)?
+            }
+            row.extra = extra();
+            rows.push(row);
+            last = end;
+        }
+        Ok(rows)
+    }
+}
+fn summary(id: u32, rows: &[Sample]) -> Json {
+    let dur: f64 = rows.iter().map(Sample::duration).sum();
+    let mut r = json!({"sessionId":id,"sampleCount":rows.len(),"elapsedSeconds":dur});
+    for (i, k) in KEYS.iter().enumerate() {
+        r[*k] = json!(rows.iter().map(|x| x.values[i] * x.duration()).sum::<f64>() / dur)
+    }
+    r
+}
+pub fn one(id: u32) -> Result<Json> {
+    Ok(summary(id, &measure(id, 1, String::new)?))
+}
+// Reuse one query while visible. Only the two RDP counters are read here.
+// No polling the foreground process, no game hooks and no files on disk.
+struct Stream {
+    query: Query,
+    counters: [PDH_HCOUNTER; 2],
+    instance: String,
+}
+impl Stream {
+    fn new() -> Result<Self> {
+        unsafe {
+            let mut h = null_mut();
+            success(PdhOpenQueryW(null(), 0, &mut h))?;
+            let query = Query(h);
+            let mut counters = [null_mut(); 2];
+            for (i, c) in counters.iter_mut().enumerate() {
+                success(PdhAddEnglishCounterW(
+                    h,
+                    w(format!(r"\RemoteFX Graphics(*)\{}", NAMES[i])).as_ptr(),
+                    0,
+                    c,
+                ))?;
+            }
+            success(PdhCollectQueryData(h))?;
+            let mut instance = String::new();
+            read_one(counters[0], true, &mut instance)?;
+            Ok(Self {
+                query,
+                counters,
+                instance,
+            })
+        }
+    }
+    fn sample(&mut self, id: u32) -> Result<(f64, f64)> {
+        ensure!(child()? == Some(id), "分身已断开或被替换");
+        unsafe { success(PdhCollectQueryData(self.query.0))? }
+        Ok((
+            read_one(self.counters[0], false, &mut self.instance)?,
+            read_one(self.counters[1], false, &mut self.instance)?,
+        ))
+    }
+}
+pub fn live_console() -> Result<()> {
+    let id = child()?.context("No active child desktop")?;
+    let mut s = Stream::new()?;
+    println!(
+        "DesktopTwin   |   Session {id}   |   Remote desktop updates per second   |   Ctrl+C to stop"
+    );
+    loop {
+        thread::sleep(ms(1000));
+        let (input, output) = s.sample(id)?;
+        let time = stamp(false);
+        writeln!(
+            io::stdout(),
+            "{}   RDP output  {output:6.1} FPS   |   input  {input:6.1} FPS",
+            &time[11..19]
+        )?;
+    }
+}
+#[derive(Default)]
+pub struct History {
+    pub serial: u64,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    values: std::collections::VecDeque<(f64, f64)>,
+    problem: Option<String>,
+}
+impl History {
+    pub fn reset(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        self.values.clear();
+        self.problem = None;
+        self.stop = None;
+    }
+    pub fn start(&mut self, id: u32, m: Mail) {
+        self.reset();
+        let serial = self.serial;
+        let (sender, stop) = std::sync::mpsc::channel();
+        self.stop = Some(sender);
+        thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            // Dropping the sender cancels waits immediately on close/reconnect.
+            loop {
+                let reading = (|| -> Result<()> {
+                    let mut query = Stream::new()?;
+                    while let Err(Timeout) = stop.recv_timeout(ms(1000)) {
+                        let v = query.sample(id)?;
+                        m.post(Event::Rate(serial, Ok(v)));
+                    }
+                    Ok(())
+                })();
+                let Err(e) = reading else { break };
+                m.post(Event::Rate(serial, Err(e.to_string())));
+                if !matches!(stop.recv_timeout(ms(3000)), Err(Timeout)) {
+                    break;
+                }
+            }
+        });
+    }
+    pub fn accept(&mut self, sample: std::result::Result<(f64, f64), String>) -> String {
+        match sample {
+            Ok(v) => {
+                self.problem = None;
+                if self.values.len() >= 10 {
+                    self.values.pop_front();
+                }
+                self.values.push_back(v);
+                format!("RDP {:.1} FPS", v.1)
+            }
+            Err(s) => {
+                self.problem = Some(s);
+                self.values.clear();
+                "RDP — FPS".to_string()
+            }
+        }
+    }
+    pub fn detail(&self) -> String {
+        if let Some(s) = &self.problem {
+            return format!(
+                "目前无法读取分身帧率，将自动重试。\n{s}\n\n请确认分身已登录并且只有一个可用的 RemoteFX Graphics 实例。"
+            );
+        }
+        let Some(&(input, output)) = self.values.back() else {
+            return "正在等待第一秒的画面数据…".into();
+        };
+        let count = self.values.len();
+        let mean = self.values.iter().map(|v| v.1).sum::<f64>() / count as f64;
+        let peak = self.values.iter().map(|v| v.1).fold(0f64, f64::max);
+        format!(
+            "分身输出   {output:.1} FPS\n分身输入   {input:.1} FPS\n\n最近 {count} 次采样   平均 {mean:.1} FPS    峰值 {peak:.1} FPS\n\n每秒更新一次。这里测量的是 RDP 传输的画面。静止时数值可能降低。游戏自身的帧率可用独立记录器查看。"
+        )
+    }
+}
+pub fn processes(id: u32) -> Result<BTreeMap<u32, String>> {
+    unsafe {
+        let snap = Handle::wrap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))?;
+        let mut e = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as _,
+            ..Default::default()
+        };
+        let mut m = BTreeMap::new();
+        yes(Process32FirstW(snap.0, &mut e))?;
+        loop {
+            if session(e.th32ProcessID).ok() == Some(id) {
+                let name = un(&e.szExeFile);
+                m.insert(e.th32ProcessID, stem(&name).to_owned());
+            }
+            if Process32NextW(snap.0, &mut e) == 0 {
+                break;
+            }
+        }
+        Ok(m)
+    }
+}
+fn stem(name: &str) -> &str {
+    if name.to_ascii_lowercase().ends_with(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+fn working(id: u32, process: &str) -> String {
+    let mut pids = vec![];
+    let mut mem = vec![];
+    for (pid, name) in processes(id).unwrap_or_default() {
+        if !name.eq_ignore_ascii_case(process) {
+            continue;
+        }
+        unsafe {
+            if let Ok(h) = Handle::wrap(OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                0,
+                pid,
+            )) {
+                let mut counters: PROCESS_MEMORY_COUNTERS = zeroed();
+                if K32GetProcessMemoryInfo(
+                    h.0,
+                    &mut counters,
+                    size_of::<PROCESS_MEMORY_COUNTERS>() as _,
+                ) != 0
+                {
+                    pids.push(pid.to_string());
+                    mem.push(counters.WorkingSetSize.to_string())
+                }
+            }
+        }
+    }
+    format!(",{},{}", pids.join("|"), mem.join("|"))
+}
+fn wmi(pid: u32, id: u32, name: &str) -> Result<String> {
+    let _apt = Apartment::new()?;
+    let loc = Obj::create("WbemScripting.SWbemLocator")?;
+    let svc = loc
+        .call("ConnectServer", &mut [".".into(), r"root\cimv2".into()])?
+        .obj()?;
+    let proc = svc
+        .call(
+            "Get",
+            &mut [format!("Win32_Process.Handle=\"{pid}\"").as_str().into()],
+        )?
+        .obj()?;
+    let fields = proc.obj("Properties_")?;
+    let prop = |key: &str| fields.call("Item", &mut [key.into()])?.obj()?.get("Value");
+    ensure!(
+        prop("SessionId")?.int() as u32 == id
+            && stem(&prop("Name")?.text()).eq_ignore_ascii_case(name)
+    );
+    let s = prop("CreationDate")?.text();
+    ensure!(s.len() >= 14);
+    Ok(s)
+}
+#[derive(Default)]
+struct Frames {
+    cols: Option<(usize, usize, usize, usize, usize)>,
+    items: Vec<(i64, u64)>,
+}
+impl Frames {
+    fn ingest(&mut self, ln: &str, pid: u32) -> Result<()> {
+        if ln.trim().is_empty() {
+            return Ok(());
+        }
+        let v = ln.split(',').collect::<Vec<_>>();
+        if let Some((n, p, c, t, ty)) = self.cols {
+            let d = v.len().checked_sub(n).context("invalidTrace")?;
+            if v[d + p].parse::<u32>()? != pid || v[d + ty] != "Application" {
+                return Ok(());
+            }
+            let time = v[d + t].parse::<i64>()?;
+            let a = v[d + c];
+            ensure!(time > 0 && a.to_ascii_lowercase().starts_with("0x"));
+            let addr = u64::from_str_radix(&a[2..], 16)?;
+            ensure!(self.items.len() < 4_194_304, "traceOverflow");
+            self.items.push((time, addr))
+        } else {
+            let col = |name: &str| v.iter().position(|x| *x == name).context("invalidTrace");
+            ensure!(v[0] == "Application");
+            self.cols = Some((
+                v.len(),
+                col("ProcessID")?,
+                col("SwapChainAddress")?,
+                col("TimeInQPC")?,
+                col("FrameType")?,
+            ))
+        }
+        Ok(())
+    }
+    fn counts(&mut self, rows: &[Sample]) -> Vec<usize> {
+        self.items.sort_unstable();
+        self.items.dedup();
+        let mut idx = 0;
+        let mut out = vec![];
+        for r in rows {
+            let mut counter = HashMap::<u64, usize>::new();
+            while idx < self.items.len() && self.items[idx].0 < r.end {
+                let (t, c) = self.items[idx];
+                if t >= r.start {
+                    *counter.entry(c).or_default() += 1
+                }
+                idx += 1
+            }
+            out.push(counter.values().max().copied().unwrap_or(0))
+        }
+        out
+    }
+}
+fn trace_lost(input: impl BufRead) -> io::Result<bool> {
+    let mut lost = false;
+    for line in input.split(b'\n') {
+        let data = line?;
+        let s = String::from_utf8_lossy(&data);
+        lost |= [
+            "ETW buffers were lost",
+            "ETW events were lost",
+            "overflowed present events",
+        ]
+        .iter()
+        .any(|m| s.contains(m));
+    }
+    Ok(lost)
+}
+struct Game {
+    pid: u32,
+    id: u32,
+    name: String,
+    alive: Option<Handle>,
+    created: String,
+    task: std::process::Child,
+    reader: Option<thread::JoinHandle<Result<Frames>>>,
+    lost: Option<thread::JoinHandle<io::Result<bool>>>,
+    tool: PathBuf,
+    session: String,
+}
+impl Game {
+    fn start(id: u32, game: &str, req: u32, seconds: u32) -> Result<Self> {
+        let choices: Vec<_> = processes(id)?
+            .into_iter()
+            .filter(|(pid, name)| {
+                if req > 0 {
+                    req == *pid
+                } else {
+                    name.eq_ignore_ascii_case(game)
+                }
+            })
+            .collect();
+        ensure!(!choices.is_empty(), "notFound");
+        ensure!(choices.len() == 1, "ambiguous");
+        let (pid, name) = choices.into_iter().next().unwrap();
+        let alive = Handle::process(pid).ok();
+        let created = if alive.is_none() {
+            wmi(pid, id, &name)?
+        } else {
+            String::new()
+        };
+        let tool = exe()
+            .parent()
+            .unwrap()
+            .join(r"PresentMon\PresentMon-2.6.1-x64.exe");
+        ensure!(
+            format!("{:X}", Sha256::digest(fs::read(&tool)?))
+                == "809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A",
+            "PresentMon hash mismatch"
+        );
+        let session = format!("DesktopTwin_{}", nonce());
+        let mut task = run_hidden(&tool)
+            .args([
+                "--session_name",
+                &session,
+                "--process_id",
+                &pid.to_string(),
+                "--output_stdout",
+                "--qpc_time",
+                "--no_console_stats",
+                "--no_track_input",
+                "--no_track_gpu",
+                "--track_frame_type",
+                "--timed",
+                &(seconds + 5).to_string(),
+                "--terminate_after_timed",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = task.stderr.take().unwrap();
+        let lost = thread::spawn(move || trace_lost(BufReader::new(stderr)));
+        let pipe = task.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            let mut f = Frames::default();
+            for line in BufReader::new(pipe).split(b'\n') {
+                f.ingest(String::from_utf8_lossy(&line?).trim_end(), pid)?
+            }
+            Ok(f)
+        });
+        pause(700);
+        Ok(Self {
+            pid,
+            id,
+            name,
+            alive,
+            created,
+            task,
+            reader: Some(reader),
+            lost: Some(lost),
+            tool,
+            session,
+        })
+    }
+    fn valid(&self) -> bool {
+        self.alive.as_ref().is_none_or(Handle::alive)
+            && processes(self.id)
+                .ok()
+                .is_some_and(|m| m.get(&self.pid) == Some(&self.name))
+    }
+    fn finish(&mut self, rows: &[Sample]) -> Result<Vec<usize>> {
+        ensure!(
+            self.valid()
+                && (self.alive.is_some() || wmi(self.pid, self.id, &self.name)? == self.created),
+            "gameChanged"
+        );
+        let start = Instant::now();
+        loop {
+            if let Some(exit) = self.task.try_wait()? {
+                ensure!(exit.success(), "PresentMon failed");
+                break;
+            }
+            ensure!(start.elapsed() < ms(10000), "PresentMon timeout");
+            pause(40)
+        }
+        let mut trace = self
+            .reader
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| anyhow!("trace reader"))??;
+        ensure!(
+            !self
+                .lost
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| anyhow!("traceUnavailable"))??,
+            "traceLost"
+        );
+        ensure!(trace.cols.is_some(), "missingTrace");
+        Ok(trace.counts(rows))
+    }
+}
+impl Drop for Game {
+    fn drop(&mut self) {
+        if self.task.try_wait().ok().flatten().is_none() {
+            let _ = run_hidden(&self.tool)
+                .args([
+                    "--session_name",
+                    &self.session,
+                    "--terminate_existing_session",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+}
+#[derive(Default)]
+struct Opt {
+    list: bool,
+    seconds: u32,
+    out: PathBuf,
+    process: String,
+    game: String,
+    pid: u32,
+}
+impl Opt {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut opt = Opt {
+            seconds: 60,
+            out: exe().parent().unwrap().join("FPS"),
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        let mut it = args.iter();
+        while let Some(k) = it.next() {
+            ensure!(seen.insert(k), "duplicate argument");
+            if k == "--list" {
+                ensure!(args.len() == 1);
+                opt.list = true;
+                continue;
+            }
+            let v = it.next().context("missing value")?;
+            ensure!(
+                !v.trim().is_empty() && !v.starts_with("--"),
+                "missing value for {k}"
+            );
+            if k == "--seconds" || k == "--game-pid" {
+                ensure!(
+                    v.bytes().all(|b| b.is_ascii_digit()),
+                    "expected positive integer for {k}"
+                );
+            }
+            if k == "--game" || k == "--process" {
+                let name = stem(v);
+                ensure!(
+                    !name.is_empty()
+                        && name.trim() == name
+                        && !name.ends_with('.')
+                        && name.encode_utf16().count() <= 255
+                        && !name.chars().any(|c| c.is_control())
+                        && !name.contains(['/', ':', '\\', '*', '?', '<', '>', '|', '"']),
+                    "expected executable name for {k}"
+                );
+            }
+            match k.as_str() {
+                "--seconds" => opt.seconds = v.parse()?,
+                "--out" => opt.out = v.into(),
+                "--game" => opt.game = stem(v).to_owned(),
+                "--process" => opt.process = stem(v).to_owned(),
+                "--game-pid" => {
+                    opt.pid = v.parse()?;
+                    ensure!(opt.pid > 0 && opt.pid <= i32::MAX as u32)
+                }
+                _ => bail!("unknown argument {k}"),
+            }
+        }
+        ensure!(
+            (1..=3600).contains(&opt.seconds)
+                && [opt.pid != 0, !opt.game.is_empty(), !opt.process.is_empty()]
+                    .iter()
+                    .filter(|x| **x)
+                    .count()
+                    <= 1,
+            "incompatible options"
+        );
+        ensure!(!opt.out.to_string_lossy().starts_with(r"\\"));
+        Ok(opt)
+    }
+    fn record(self) -> Result<Json> {
+        let id = child()?.context("No active child desktop")?;
+        if self.list {
+            return Ok(
+                json!({"ok":true,"sessionId":id,"processes":processes(id)?.iter().map(|(p,n)|json!({"pid":p,"name":n})).collect::<Vec<_>>()}),
+            );
+        }
+        let start = stamp(true);
+        let want = self.pid > 0 || !self.game.is_empty();
+        let mut failure = String::new();
+        let mut game = if want {
+            match Game::start(id, &self.game, self.pid, self.seconds) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    failure = e.to_string();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let pid = game.as_ref().map(|g| g.pid);
+        let mut valid = true;
+        let rows = measure(id, self.seconds, || {
+            if let Some(g) = &game {
+                valid &= g.valid()
+            }
+            if self.process.is_empty() {
+                String::new()
+            } else {
+                working(id, &self.process)
+            }
+        })?;
+        let counts = if !valid {
+            failure = "gameChanged".into();
+            vec![]
+        } else if let Some(g) = game.as_mut() {
+            g.finish(&rows).unwrap_or_else(|e| {
+                failure = e.to_string();
+                vec![]
+            })
+        } else {
+            vec![]
+        };
+        fs::create_dir_all(&self.out)?;
+        let csv = self.out.join(format!(
+            "DesktopTwin-{}-{}.csv",
+            start.replace(':', "-"),
+            nonce()
+        ));
+        let mut f = io::BufWriter::new(fs::File::create_new(&csv)?);
+        writeln!(
+            f,
+            "utc,sessionId,elapsedSeconds,{}{}",
+            KEYS.join(","),
+            if want {
+                ",gamePid,gameFrames,gameFps,gameStatus"
+            } else if self.process.is_empty() {
+                ""
+            } else {
+                ",processId,workingSetBytes"
+            }
+        )?;
+        let (mut total, mut elapsed, mut samples) = (0, 0., 0);
+        for (i, r) in rows.iter().enumerate() {
+            write!(f, "{},{id},{:.6}", r.utc, r.duration())?;
+            for v in r.values {
+                write!(f, ",{v:.3}")?
+            }
+            if want {
+                write!(f, ",{}", pid.map(|x| x.to_string()).unwrap_or_default())?;
+                match counts.get(i) {
+                    Some(&n) if n > 0 => {
+                        write!(f, ",{n},{:.3},ok", n as f64 / r.duration())?;
+                        total += n;
+                        elapsed += r.duration();
+                        samples += 1
+                    }
+                    _ => write!(
+                        f,
+                        ",,,{}",
+                        if failure.is_empty() {
+                            "noFrames"
+                        } else {
+                            match failure.as_str() {
+                                "notFound" | "ambiguous" | "traceLost" | "exited"
+                                | "gameChanged" | "missingTrace" => failure.as_str(),
+                                _ => "traceUnavailable",
+                            }
+                        }
+                    )?,
+                }
+            }
+            writeln!(f, "{}", r.extra)?
+        }
+        f.flush()?;
+        let mut report = summary(id, &rows);
+        report["csv"] = json!(csv);
+        report["startUtc"] = json!(start);
+        report["endUtc"] = json!(stamp(true));
+        report["ok"] = json!(!want || samples == rows.len());
+        if !self.process.is_empty() {
+            report["process"] = json!(self.process)
+        }
+        if want {
+            report["gamePid"] = json!(pid);
+            report["gameStatus"] = json!(if samples == rows.len() {
+                "ok"
+            } else if samples > 0 {
+                "partial"
+            } else if failure.is_empty() {
+                "noFrames"
+            } else {
+                &failure
+            });
+            report["game"] = json!(self.game);
+            report["gameSampleCount"] = json!(samples);
+            report["gameFrames"] = json!((samples > 0).then_some(total));
+            report["gameFps"] = json!((samples > 0).then(|| total as f64 / elapsed));
+            if samples < rows.len() {
+                report["error"] = json!(if failure.is_empty() {
+                    "missingGameFrames"
+                } else {
+                    &failure
+                })
+            }
+        }
+        fs::write(
+            csv.with_extension("json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        Ok(report)
+    }
+}
+pub fn run(args: &[String]) -> i32 {
+    if args == ["--live"] {
+        return match live_console() {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("{}", json!({"ok":false,"error":format!("{e:#}")}));
+                1
+            }
+        };
+    }
+    let mut dir = Some(exe().parent().unwrap().join("FPS"));
+    let (code, v) = match Opt::parse(args) {
+        Err(e) => (
+            2,
+            json!({"ok":false,"error":e.to_string(),"utc":stamp(true),"sampleCount":0}),
+        ),
+        Ok(opt) => {
+            dir = (!opt.list).then(|| opt.out.clone());
+            match opt.record() {
+                Ok(v) => {
+                    dir = None;
+                    ((v["ok"] != true) as i32, v)
+                }
+                Err(e) => (
+                    1,
+                    json!({"ok":false,"error":format!("{e:#}"),"utc":stamp(true),"sampleCount":0}),
+                ),
+            }
+        }
+    };
+    if let Some(dir) = dir {
+        let persist = || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            let file = dir.join(format!(
+                "DesktopTwin-{}-{}.json",
+                stamp(true).replace(':', "-"),
+                nonce()
+            ));
+            serde_json::to_writer(fs::File::create_new(file)?, &v)?;
+            Ok(())
+        };
+        if let Err(e) = persist() {
+            println!(
+                "{}",
+                json!({"ok":false,"error":format!("Could not save report · {e}"),"recording":v})
+            );
+            return code.max(1);
+        }
+    }
+    println!("{v}");
+    code
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_display_distinguishes_zero_stale_and_missing_samples() {
+        let mut history = History::default();
+        assert_eq!(history.accept(Ok((35., 0.))), "RDP 0.0 FPS");
+        for i in 1..=10 {
+            history.accept(Ok((80., i as f64)));
+        }
+        assert!(history.detail().contains("平均 5.5 FPS"));
+        assert_eq!(history.accept(Err("ambiguous".into())), "RDP — FPS");
+        assert!(history.detail().contains("ambiguous"));
+        let serial = history.serial;
+        history.reset();
+        assert_ne!(serial, history.serial);
+        assert!(history.detail().contains("等待"));
+    }
+    #[test]
+    fn etw_reports_loss() {
+        assert!(trace_lost(&b"normal\n2 ETW events were lost\nmore\n"[..]).unwrap());
+        assert!(!trace_lost(&b"normal\n"[..]).unwrap());
+    }
+    #[test]
+    fn intervals() {
+        let mut f = Frames::default();
+        f.ingest(
+            "Application,ProcessID,TimeInQPC,SwapChainAddress,FrameType",
+            7,
+        )
+        .unwrap();
+        for (t, c) in [(20, 2), (12, 1), (12, 1), (13, 1), (14, 2), (8, 2)] {
+            f.ingest(&format!("a,b,7,{t},0x{c},Application"), 7)
+                .unwrap()
+        }
+        let row = |start| Sample {
+            start,
+            end: start + 10,
+            utc: String::new(),
+            values: [0.; 6],
+            extra: String::new(),
+        };
+        assert_eq!(f.counts(&[row(10), row(20)]), vec![2, 1]);
+    }
+    #[test]
+    fn flags() {
+        for a in [
+            "--seconds 0",
+            "--list --seconds 10",
+            "--game-pid 44 --game a",
+            "--out",
+            "--process a --game b",
+        ] {
+            assert!(
+                Opt::parse(&a.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).is_err()
+            )
+        }
+    }
+}

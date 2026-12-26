@@ -1,6 +1,6 @@
 version: 2
 updates:
-  - package-ecosystem: nuget
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: daily
@@ -12,9 +12,3 @@ updates:
     directory: /
     schedule:
       interval: daily
-  - package-ecosystem: dotnet-sdk
-    directory: /
-    schedule:
-      interval: daily
-    cooldown:
-      exclude: ["dotnet-sdk"]

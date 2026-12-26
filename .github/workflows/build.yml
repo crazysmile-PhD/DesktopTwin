@@ -1,9 +1,8 @@
 name: build
-
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [main, rust/native-migration]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,230 +10,124 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 16
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
-      - name: 校验发行标签与程序版本
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+      - name: Rust toolchain and formatting
         run: |
-          [xml]$project = Get-Content src/DesktopTwin/DesktopTwin.csproj -Raw
-          $expectedTag = "v$($project.Project.PropertyGroup.Version | Where-Object { $_ })"
-          if ($env:GITHUB_REF_NAME -cne $expectedTag) {
-            throw "标签 $env:GITHUB_REF_NAME 与程序版本 $expectedTag 不一致"
-          }
-
-      - name: 安装 .NET SDK
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-
-      - name: 还原
-        run: dotnet restore DesktopTwin.sln --locked-mode
-
-      - name: 编译并测试 Debug（包括原生冒烟项目）
+          rustc --version
+          cargo fmt --all -- --check
+      - name: Rust tests including real Win32 resize, RDP ActiveX and process handoff
+        run: cargo test --release --locked --all-features -- --include-ignored --test-threads=1 --nocapture
+      - name: Build portable edition
+        run: ./build.ps1
+      - name: Exercise packaged clients, window and frame recorder
         run: |
-          dotnet build DesktopTwin.sln -c Debug --no-restore -warnaserror
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet test DesktopTwin.sln -c Debug --no-build --no-restore --blame-hang-timeout 2m --results-directory artifacts/debug-test-results --logger "trx;LogFileName=tests.trx" --logger "console;verbosity=normal"
-
-      - name: 编译（Release，警告视为错误）
-        run: dotnet build DesktopTwin.sln -c Release --no-restore -warnaserror
-
-      - name: 校验 XAML 绑定与资源键
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File build/verify-xaml.ps1
-
-      - name: 校验常量单一来源
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File build/verify-invariants.ps1
-
-      - name: 测试本地交互客户端协议
-        run: ./build/test-control-client.ps1
-
-      - name: 单元测试
-        run: >
-          dotnet test tests/DesktopTwin.Tests/DesktopTwin.Tests.csproj -c Release --no-build --no-restore
-          --collect:"XPlat Code Coverage" --blame-hang-timeout 2m
-          --results-directory artifacts/test-results
-          --logger "trx;LogFileName=tests.trx" --logger "console;verbosity=normal"
-
-      - name: 验证质量门禁会拒绝不合格结果
-        run: ./build/test-quality-gates.ps1
-
-      - name: 核心覆盖率、零跳过和零空测试门禁
-        run: ./build/verify-test-results.ps1 -ResultsDirectory artifacts/test-results
-
-      - name: 发布门禁：已登记的重构契约
-        run: ./build/verify-release-gates.ps1 -ResultsDirectory artifacts/test-results
-
-      - name: 代理增量建置与确定性输出
-        run: ./build/verify-companion-build.ps1
-
-      - name: 上传测试及完整应用覆盖率报告
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          ./build/test-control-client.ps1
+          ./build/test-port.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: quality-reports
-          path: |
-            artifacts/test-results
-            artifacts/debug-test-results
-            artifacts/companion-build
+          name: DesktopTwin-win-x64
+          path: dist/
           if-no-files-found: error
-          retention-days: 14
-
-      - name: 发布（自带运行时）
-        run: >
-          dotnet publish src/DesktopTwin/DesktopTwin.csproj
-          -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableCompressionInSingleFile=false
-          -p:DebugType=none
-          -p:RestoreLockedMode=true
-          -o artifacts/publish/standalone
-
-      - name: 发布（框架依赖）
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DesktopTwin-tests
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Keep the window sampler for the migration comparison
+        if: github.ref == 'refs/heads/rust/native-migration'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Window-sampler
+          path: target/release/examples/window_sample.exe
+          if-no-files-found: error
+          retention-days: 3
+  compare-original:
+    needs: build
+    if: github.ref == 'refs/heads/rust/native-migration' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2933ae82c09fb5fd93f25b63fa63ed3aa5b4423b
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: baseline/global.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DesktopTwin-win-x64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: Window-sampler
+          path: sampler
+      - name: Build original C# GUI
+        working-directory: baseline
         run: >
           dotnet publish src/DesktopTwin/DesktopTwin.csproj
           -c Release -r win-x64 --self-contained false
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:DebugType=none
-          -p:RestoreLockedMode=true
-          -o artifacts/publish/framework
-
-      - name: 构建本地 AI 控制工具并验证独立帧率记录器
-        shell: pwsh
-        run: |
-          ./build/publish-agent.ps1
-          ./build/test-frame-recorder.ps1 -Recorder artifacts/publish/agent/DesktopTwin.FrameRecorder.exe
-
-      - name: 验证两个发布文件可启动并初始化 WPF
-        shell: pwsh
-        run: |
-          foreach ($variant in 'standalone', 'framework') {
-            $exe = (Resolve-Path "artifacts/publish/$variant/DesktopTwin.exe").Path
-            $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N')))
-            $app = Start-Process -FilePath $exe -ArgumentList '--export-lng' -WorkingDirectory $dir.FullName -PassThru -WindowStyle Hidden
-            if (-not $app.WaitForExit(30000)) {
-              $app.Kill()
-              throw "$variant startup timed out"
-            }
-            $result = Join-Path $dir.FullName 'DesktopTwin.lng'
-            if ($app.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result) -or (Get-Item -LiteralPath $result).Length -eq 0) {
-              throw "$variant failed to start or export its language template (exit $($app.ExitCode))"
-            }
-          }
-
-      - name: 剔除调试符号
-        run: Get-ChildItem artifacts/publish -Filter *.pdb -Recurse | Remove-Item -Force
-
-      - name: 上传构建产物
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          -p:DebugType=none -p:RestoreLockedMode=true
+          -o artifacts/wpf
+      - name: Measure both builds on this desktop
+        run: >
+          ./bench/Compare-Window.ps1 -CSharp ./baseline/artifacts/wpf/DesktopTwin.exe
+          -Rust ./dist/DesktopTwin.exe -Client ./dist/control-client.ps1
+          -Sample ./sampler/window_sample.exe -OutDir ./results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: DesktopTwin-win-x64
-          path: artifacts/publish
+          name: DesktopTwin-comparison
+          path: results/
           if-no-files-found: error
-
-  nuget-linux-restore:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-
-      - name: 以锁定模式还原 Windows 目标框架
-        run: dotnet restore DesktopTwin.sln --locked-mode
-
-      - name: 验证 Dependabot 同步项目引用链的锁文件
-        run: bash build/test-dependabot-lock-sync.sh
-
+          retention-days: 7
   release-gate:
-    if: ${{ always() }}
-    needs: [build, nuget-linux-restore]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Require all registered quality gates
-        env:
-          BUILD_RESULT: ${{ needs.build.result }}
-          LINUX_RESTORE_RESULT: ${{ needs.nuget-linux-restore.result }}
-        run: test "$BUILD_RESULT" = success && test "$LINUX_RESTORE_RESULT" = success
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, release-gate]
+    needs: build
     runs-on: windows-2025
-    timeout-minutes: 15
+    steps:
+      - name: Verify build
+        run: Write-Host 'Windows build and packaged client tests passed'
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: release-gate
+    runs-on: windows-2025
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: DesktopTwin-win-x64
-          path: artifacts/publish
-
-      - name: 准备三个文件
-        run: |
-          $version = "${{ github.ref_name }}".TrimStart('v')
-          $stage = "stage"
-          New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          $standaloneExe = Join-Path $stage "DesktopTwin-$version.exe"
-          $frameworkExe = Join-Path $stage "DesktopTwin-$version-NET11.exe"
-          Copy-Item "artifacts/publish/standalone/DesktopTwin.exe" $standaloneExe
-          Copy-Item "artifacts/publish/framework/DesktopTwin.exe" $frameworkExe
-
-          $standaloneHash = (Get-FileHash $standaloneExe -Algorithm SHA256).Hash
-          $frameworkHash = (Get-FileHash $frameworkExe -Algorithm SHA256).Hash
-
-          $readme = (Get-Content "build/release-readme.txt" -Raw -Encoding UTF8).
-            Replace("{{VERSION}}", $version).
-            Replace("{{SHA256_STANDALONE}}", $standaloneHash).
-            Replace("{{SHA256_FRAMEWORK}}", $frameworkHash)
-          [System.IO.File]::WriteAllText(
-            (Join-Path $stage "README.txt"),
-            $readme,
-            (New-Object System.Text.UTF8Encoding($true)))
-
-          Get-ChildItem $stage | ForEach-Object {
-            "$($_.Name)  $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)"
-          }
-
-      - name: 创建 Release
+          path: dist
+      - name: Publish versioned portable build
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $version = "${{ github.ref_name }}".TrimStart('v')
-
-          $notesFile = "build/release-notes/${{ github.ref_name }}.md"
-          $files = @(Get-ChildItem "stage" -File | Select-Object -ExpandProperty FullName)
-          if ($files.Count -ne 3) {
-            throw "发行应包含两个程序和 README，实际发现 $($files.Count) 个文件"
-          }
-          if (Test-Path $notesFile) {
-            gh release create "${{ github.ref_name }}" @files --repo "$env:GITHUB_REPOSITORY" --title "v$version" --notes-file $notesFile --verify-tag --latest
-          } else {
-            gh release create "${{ github.ref_name }}" @files --repo "$env:GITHUB_REPOSITORY" --title "v$version" --generate-notes --verify-tag --latest
-          }
-          if ($LASTEXITCODE -ne 0) {
-            throw "GitHub Release 发布失败，退出码 $LASTEXITCODE"
-          }
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Version mismatch' }
+          $zip = "DesktopTwin-$version-win-x64.zip"
+          $exe = "DesktopTwin-$version.exe"
+          Compress-Archive dist/* $zip
+          Copy-Item dist/DesktopTwin.exe $exe
+          Get-FileHash $zip,$exe | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Set-Content SHA256.txt
+          gh release create "$env:GITHUB_REF_NAME" $zip $exe SHA256.txt --verify-tag --generate-notes

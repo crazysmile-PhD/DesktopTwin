@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory,Position=0)]
-    [ValidateSet('open','start','connect','state','fps','screenshot','windows','activate','tap','move','drag','scroll','type','press','launch_target','exit')]
+    [ValidateSet('open','start','connect','state','game_status','fps','screenshot','windows','activate','tap','move','drag','scroll','type','press','launch_target','exit')]
     [string]$Action,
     [string]$PipeName,
     [string]$Exe = (Join-Path $PSScriptRoot 'DesktopTwin-AI.exe'),

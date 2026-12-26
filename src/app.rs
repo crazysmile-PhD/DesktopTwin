@@ -1,0 +1,1672 @@
+use crate::{
+    agent, bridge,
+    common::*,
+    fps, guard,
+    input::{Input, Packet},
+    rdp::Rdp,
+    settings::{Position, Settings, tr},
+    ui::{self, *},
+};
+use std::sync::mpsc;
+use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE};
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Idle,
+    Drain,
+    Wait,
+    Connecting,
+    Live,
+    Closing,
+    Failure,
+}
+struct App {
+    h: HWND,
+    bar: HWND,
+    mail: Mail,
+    rdp: Rdp,
+    used: bool,
+    cfg: Settings,
+    agent: bool,
+    phase: Phase,
+    deadline: Instant,
+    attempt: u32,
+    reconfigure: bool,
+    auto: bool,
+    epoch: u64,
+    guard: Option<guard::Guard>,
+    session: Option<u32>,
+    active: Arc<AtomicBool>,
+    agent_peer: Arc<Mutex<Option<bridge::Peer>>>,
+    input: Option<Input>,
+    token: String,
+    reported: Option<u32>,
+    error: Option<String>,
+    status: String,
+    full: bool,
+    prev: RECT,
+    shown: bool,
+    last_over: Instant,
+    dirty: bool,
+    quit: bool,
+    disable: bool,
+    launching: bool,
+    ready: Option<bridge::Ready>,
+    meter: fps::History,
+    last_issue: Option<String>,
+    closing_id: Option<u32>,
+}
+struct AltRelease;
+impl Drop for AltRelease {
+    fn drop(&mut self) {
+        let _ = agent::send(&[agent::key(0, 0x38, 10)]);
+    }
+}
+impl App {
+    fn timer(&self, id: usize, delay: u32) {
+        unsafe {
+            KillTimer(self.h, id);
+            if delay > 0 {
+                SetTimer(self.h, id, delay, None);
+            }
+        }
+    }
+    fn mark(&mut self) {
+        if !self.agent {
+            self.dirty = true;
+            self.timer(2, 800)
+        }
+    }
+    fn save(&mut self) -> Result<()> {
+        if self.dirty {
+            self.cfg.save()?;
+            self.dirty = false
+        }
+        Ok(())
+    }
+    fn position(&mut self) {
+        if self.full
+            || self.agent
+            || unsafe {
+                IsIconic(self.h) != 0 || IsZoomed(self.h) != 0 || IsWindowVisible(self.h) == 0
+            }
+        {
+            return;
+        }
+        let r = rect(self.h);
+        let p = Position {
+            left: r.left,
+            top: r.top,
+        };
+        let w = &mut self.cfg.window;
+        let slot = if w.small_window_mode {
+            &mut w.small_position
+        } else {
+            &mut w.normal_position
+        };
+        if !slot
+            .as_ref()
+            .is_some_and(|v| v.left == p.left && v.top == p.top)
+        {
+            *slot = Some(p);
+            self.mark()
+        }
+    }
+    fn layout(&self) {
+        place(
+            self.h,
+            self.bar,
+            self.rdp.h,
+            self.full,
+            self.shown,
+            self.rdp.reported.unwrap_or(self.cfg.session.size()),
+        )
+    }
+    fn refresh(&self) {
+        if self.agent {
+            return;
+        }
+        let live = self.phase == Phase::Live;
+        let (x, y) = self.cfg.session.size();
+        let label = if live {
+            format!(
+                "{}   ·   {} × {}   {}",
+                tr("Main.Status.Connected"),
+                x,
+                y,
+                self.status
+            )
+        } else {
+            self.status.clone()
+        };
+        ui::update(
+            self.h,
+            self.bar,
+            &self.cfg,
+            live,
+            matches!(self.phase, Phase::Idle | Phase::Failure),
+            self.full,
+            label,
+        )
+    }
+    fn announce(&mut self, s: String) {
+        log(&s);
+        self.status = s;
+        self.refresh()
+    }
+    fn focus(&self) -> bool {
+        unsafe {
+            GetForegroundWindow() == self.h && IsIconic(self.h) == 0 && IsWindowVisible(self.h) != 0
+        }
+    }
+    fn release(&mut self) {
+        if let Some(i) = &mut self.input {
+            i.off()
+        }
+        self.timer(4, 0)
+    }
+    fn poll(&mut self) {
+        if !self.focus() || self.cfg.session.watch_mode {
+            self.release();
+            return;
+        }
+        if let Some(i) = &mut self.input {
+            let delay = i.tick(self.h, self.rdp.h);
+            self.timer(4, delay)
+        }
+    }
+    fn mouse(&mut self) {
+        self.release();
+        self.input = None;
+        if self.phase == Phase::Live && self.cfg.session.relative_mouse_mode && !self.agent {
+            if let Some(s) = self.session {
+                self.input = Some(Input::start(s, self.epoch, self.mail.clone()));
+                self.poll()
+            }
+        }
+    }
+    fn invalidate(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.meter.reset();
+        self.release();
+        self.input = None;
+        self.ready = None;
+        self.agent_peer = Arc::new(Mutex::new(None));
+        self.epoch += 1;
+        self.launching = false;
+        self.guard.take();
+        self.token.clear();
+        self.timer(1, 0)
+    }
+    fn fail(&mut self, s: String) {
+        self.invalidate();
+        self.phase = Phase::Failure;
+        self.error = Some(s.clone());
+        self.remember(&s);
+        self.rdp.disconnect();
+        unsafe {
+            ShowWindow(self.rdp.h, SW_HIDE);
+        }
+        self.announce(s)
+    }
+    fn connect(&mut self, settings: bool, allow: bool) -> Result<()> {
+        ensure!(self.phase != Phase::Closing, "正在注销");
+        if !settings && !matches!(self.phase, Phase::Idle | Phase::Failure) {
+            return Ok(());
+        }
+        let existing = child()?;
+        if let Some(old) = self.closing_id {
+            ensure!(existing != Some(old), "正在等待旧分身完成注销");
+            self.closing_id = None;
+        }
+        if !self.cfg.child_session_notice_accepted && !allow {
+            if self.agent {
+                bail!("请明确提供 -EnableChildSessions")
+            }
+            if !confirm(self.h, &tr("Startup.FirstRun.Message")) {
+                return Ok(());
+            }
+            self.cfg.child_session_notice_accepted = true;
+            self.mark();
+        }
+        if !enabled()? {
+            unsafe { yes(WTSEnableChildSessions(1))? }
+        }
+        self.auto = existing.is_none() && !settings && !self.agent;
+        self.session = existing;
+        self.reconfigure = settings;
+        self.attempt = 0;
+        self.error = None;
+        self.begin()
+    }
+    fn begin(&mut self) -> Result<()> {
+        self.invalidate();
+        self.phase = Phase::Drain;
+        self.deadline = Instant::now() + ms(10000);
+        self.rdp.disconnect();
+        self.announce(tr("Main.Status.Connecting"));
+        self.advance()
+    }
+    fn advance(&mut self) -> Result<()> {
+        if self.rdp.state() != 0 {
+            ensure!(Instant::now() < self.deadline, "RDP 释放超时");
+            self.timer(1, 200);
+            return Ok(());
+        }
+        if self.used {
+            let next =
+                Rdp::new(self.h, self.mail.clone(), self.epoch).context("重新创建 RDP 控件")?;
+            self.rdp = next;
+        }
+        self.used = true;
+        self.layout();
+        let before = child()?;
+        if let Some(id) = self.session {
+            ensure!(before == Some(id), "会话已改变，已取消重连")
+        }
+        if before.is_some() {
+            self.auto = false
+        }
+        self.active = Arc::new(AtomicBool::new(true));
+        let (fb, hw) = self
+            .rdp
+            .setup(&self.cfg.session, self.agent)
+            .context("设置 RDP 会话")?;
+        self.guard = if !self.agent && before.is_none() {
+            guard::start()
+        } else {
+            None
+        };
+        log(format!(
+            "连接尝试 {} · 共享缓冲区请求={fb} 硬件解码请求={hw} 临时间隔={} ",
+            self.attempt + 1,
+            self.guard.is_some()
+        ));
+        self.phase = Phase::Connecting;
+        self.deadline = Instant::now() + ms(60000);
+        self.timer(1, 60000);
+        unsafe {
+            ShowWindow(self.rdp.h, SW_SHOWNA);
+        }
+        self.rdp.connect().context("连接 RDP 分身")
+    }
+    fn retry(&mut self, why: String) {
+        if self.phase != Phase::Connecting {
+            return;
+        }
+        self.guard.take();
+        if self.attempt >= if self.reconfigure { 3 } else { 1 } {
+            self.fail(why);
+            return;
+        }
+        self.attempt += 1;
+        let wait = retry_wait(self.reconfigure, self.attempt);
+        self.phase = Phase::Wait;
+        self.timer(1, wait);
+        self.announce(format!("{}  ·  {} s 后重试", why, wait / 1000))
+    }
+    fn login(&mut self) -> Result<()> {
+        if self.phase != Phase::Connecting {
+            return Ok(());
+        }
+        self.guard.take();
+        self.timer(1, 0);
+        let id = child()?.context("Windows 未确认子会话")?;
+        ensure!(self.session.is_none_or(|was| was == id), "分身已被替换");
+        self.session = Some(id);
+        self.phase = Phase::Live;
+        self.error = None;
+        self.token.clear();
+        self.active.store(true, Ordering::Release);
+        unsafe {
+            EnableWindow(self.rdp.h, (!self.cfg.session.watch_mode) as _);
+        }
+        self.layout();
+        if self.focus() && !self.cfg.session.watch_mode {
+            self.rdp.focus();
+        }
+        self.mouse();
+        self.warm();
+        if !self.agent && !self.cfg.window.hide_live_fps {
+            self.meter.start(id, self.mail.clone());
+        }
+        self.announce(format!("Session {id}"));
+        if self.auto
+            && self.cfg.launch.auto_launch_on_connect
+            && self.cfg.launch.target_path.is_some()
+            && self.cfg.launch.permitted()
+            && (self.cfg.launch.run_as_administrator
+                || numreg(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                    "EnableLUA",
+                ) == Some(1))
+        {
+            if let Err(e) = self.launch(false) {
+                self.announce(e.to_string())
+            }
+        }
+        self.auto = false;
+        Ok(())
+    }
+    fn require(&self, input: bool) -> Result<u32> {
+        let id = self.session.context("No session")?;
+        ensure!(
+            self.phase == Phase::Live && self.rdp.state() == 1 && child()? == Some(id),
+            "Active session required"
+        );
+        ensure!(!input || !self.cfg.session.watch_mode, "Watch mode");
+        Ok(id)
+    }
+    fn warm(&mut self) {
+        self.ready = None;
+        if !self.agent && self.phase == Phase::Live && !self.cfg.session.watch_mode {
+            if let Some(id) = self.session {
+                self.ready = Some(bridge::prepare(
+                    id,
+                    self.epoch,
+                    self.active.clone(),
+                    self.mail.clone(),
+                ));
+            }
+        }
+    }
+    fn launch(&mut self, control: bool) -> Result<()> {
+        let l = self.cfg.launch.clone();
+        let file = l.target_path.context("请先选择目标程序")?;
+        ensure!(
+            !control
+                || (!l.run_as_administrator
+                    && numreg(
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                        "EnableLUA"
+                    ) == Some(1)),
+            "管理员目标需要手动启动"
+        );
+        self.open_once(file, l.target_arguments, l.run_as_administrator, !control)
+    }
+    fn select_once(&mut self, admin: bool) -> Result<()> {
+        self.require(true)?;
+        self.release();
+        let chosen = choose(self.h);
+        self.poll();
+        if let Some(path) = chosen {
+            let file = path.to_str().context("无法读取路径")?.to_owned();
+            if admin {
+                self.approve(file, String::new(), "你已选择以管理员身份打开一次。")?
+            } else {
+                self.open_once(file, String::new(), false, true)?
+            }
+        }
+        Ok(())
+    }
+    fn approve(&mut self, file: String, args: String, why: &str) -> Result<()> {
+        self.require(true)?;
+        crate::quick_open::check(&file)?;
+        self.release();
+        let details = if args.is_empty() {
+            String::new()
+        } else {
+            format!("\n参数  {args}")
+        };
+        let accepted = confirm(
+            self.h,
+            &format!(
+                "{why}\n\n{file}{details}\n\n仅在信任此程序时继续。是否在分身内以管理员权限启动这一次？"
+            ),
+        );
+        self.poll();
+        if accepted {
+            self.open_once(file, args, true, true)
+        } else {
+            self.announce("已取消本次启动".into());
+            Ok(())
+        }
+    }
+    fn open_once(
+        &mut self,
+        file: String,
+        args: String,
+        admin: bool,
+        interactive: bool,
+    ) -> Result<()> {
+        let id = self.require(true)?;
+        ensure!(!self.launching, "正在处理上一次启动请求，请勿重复打开");
+        let active = self.active.clone();
+        let epoch = self.epoch;
+        let m = self.mail.clone();
+        let ready = self.ready.clone();
+        self.launching = true;
+        self.announce("正在分身中启动程序…".into());
+        thread::spawn(move || {
+            let start = Instant::now();
+            let r = bridge::dispatch(id, &file, &args, admin, &active, ready.as_ref());
+            let elapsed = start.elapsed().as_millis();
+            m.post(match r {
+                Ok(bridge::Started::Process(pid)) => {
+                    Event::Done(epoch, format!("进程已创建 · PID {pid} · {elapsed} ms"))
+                }
+                Ok(bridge::Started::Elevation(code)) if interactive && !admin => {
+                    Event::NeedsApproval(epoch, file, args, code)
+                }
+                Ok(bridge::Started::Elevation(code)) => Event::LaunchFailed(
+                    epoch,
+                    format!("Windows 拒绝创建进程（{code}），请检查目标程序权限和分身兼容性。"),
+                ),
+                Err(e) => Event::LaunchFailed(
+                    epoch,
+                    format!(
+                        "{}启动失败（{elapsed} ms） · {e:#}",
+                        if admin { "管理员" } else { "普通" }
+                    ),
+                ),
+            });
+        });
+        Ok(())
+    }
+    fn shutdown(&mut self, disable: bool, confirmed: Option<Option<u32>>) -> Result<()> {
+        ensure!(self.phase != Phase::Closing);
+        let id = child()?;
+        if let Some(expected) = confirmed {
+            ensure!(expected == id, "Session changed")
+        } else if (id.is_some() || disable || self.phase == Phase::Connecting)
+            && !confirm(
+                self.h,
+                &if disable {
+                    format!(
+                        "关闭系统 Child Sessions？\n{}",
+                        tr("Main.ConfirmClose.Message")
+                    )
+                } else {
+                    tr("Main.ConfirmClose.Message")
+                },
+            )
+        {
+            return Ok(());
+        }
+        ensure!(child()? == id, "会话已改变，请重新确认");
+        self.position();
+        if let Err(e) = self.save() {
+            if self.agent || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")) {
+                return Err(e);
+            }
+        }
+        self.invalidate();
+        self.disable = disable;
+        self.phase = Phase::Closing;
+        self.closing_id = id;
+        self.rdp.disconnect();
+        self.announce(id.map_or_else(
+            || tr("Main.Status.Closing"),
+            |session| tr("Main.Status.Closing.LoggingOff").replace("{0}", &session.to_string()),
+        ));
+        let epoch = self.epoch;
+        let m = self.mail.clone();
+        self.timer(7, 15000);
+        thread::spawn(move || {
+            let r = (|| -> Result<()> {
+                if let Some(id) = id {
+                    ensure!(child()? == Some(id), "分身已改变");
+                    unsafe { yes(WTSLogoffSession(null_mut(), id, 0))? }
+                    if disable {
+                        let start = Instant::now();
+                        while child()? == Some(id) {
+                            ensure!(start.elapsed() < ms(12000), "注销未完成");
+                            pause(100)
+                        }
+                    }
+                }
+                if disable {
+                    ensure!(child()?.is_none());
+                    unsafe { yes(WTSEnableChildSessions(0))? }
+                }
+                Ok(())
+            })();
+            m.post(Event::Logoff(epoch, r.map_err(|e| e.to_string())))
+        });
+        Ok(())
+    }
+    fn fullscreen(&mut self) {
+        unsafe {
+            if !self.full {
+                self.position();
+                self.prev = rect(self.h);
+                self.full = true;
+                SetWindowLongPtrW(
+                    self.h,
+                    GWL_STYLE,
+                    (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as _,
+                );
+                position(self.h, monitor(self.h, true));
+                self.shown = true;
+                self.last_over = Instant::now();
+                self.toolbar()
+            } else {
+                self.full = false;
+                self.timer(5, 0);
+                SetWindowLongPtrW(
+                    self.h,
+                    GWL_STYLE,
+                    (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as _,
+                );
+                position(self.h, fit(self.prev))
+            }
+            SetWindowPos(
+                self.h,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            self.layout();
+            self.refresh()
+        }
+    }
+    fn toolbar(&mut self) {
+        self.timer(5, 0);
+        if !self.full {
+            return;
+        }
+        let mut visible = self.focus();
+        if visible && !self.cfg.window.fullscreen_bar_pinned {
+            let p = agent::cursor();
+            let r = rect(self.h);
+            if p.x >= r.left
+                && p.x < r.right
+                && p.y >= r.top
+                && p.y - r.top
+                    <= if self.shown {
+                        dpi(self.h, 50)
+                    } else {
+                        dpi(self.h, 6)
+                    }
+            {
+                self.last_over = Instant::now()
+            }
+            visible = self.last_over.elapsed() < ms(6000);
+            self.timer(5, 150);
+        }
+        if self.shown != visible {
+            self.shown = visible;
+            self.layout()
+        }
+    }
+    fn show(&mut self) {
+        unsafe {
+            ShowWindow(self.h, SW_RESTORE);
+            position(
+                self.h,
+                if self.full {
+                    monitor(self.h, true)
+                } else {
+                    fit(rect(self.h))
+                },
+            );
+            SetForegroundWindow(self.h);
+            self.layout();
+            self.toolbar();
+        }
+    }
+    fn pin_top(&self) {
+        unsafe {
+            SetWindowPos(
+                self.h,
+                if self.cfg.session.topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    fn action(&mut self, id: u32, tray: bool) -> Result<()> {
+        if self.phase == Phase::Closing {
+            return Ok(());
+        }
+        if self.agent && id != CLOSE {
+            return Ok(());
+        }
+        let mut reconnect = false;
+        match id {
+            0 => return Ok(()),
+            CLOSE | DISABLE => return self.shutdown(id == DISABLE, None),
+            MENU => {
+                self.release();
+                let result = menu(
+                    self.h,
+                    self.bar,
+                    &self.cfg,
+                    tray,
+                    self.phase == Phase::Live,
+                    self.full,
+                );
+                self.poll();
+                return self
+                    .action(result, false)
+                    .with_context(|| crate::issue::action(result));
+            }
+            SHOW => self.show(),
+            START => {
+                if let Err(e) = self.connect(false, false) {
+                    self.fail(format!("{e:#}"))
+                }
+            }
+            HIDE | MIN => {
+                self.position();
+                self.release();
+                unsafe {
+                    ShowWindow(self.h, if id == MIN { SW_MINIMIZE } else { SW_HIDE });
+                }
+                self.toolbar()
+            }
+            MAX => {
+                if !self.full {
+                    self.show()
+                }
+                self.fullscreen()
+            }
+            PIN => {
+                self.cfg.window.fullscreen_bar_pinned ^= true;
+                self.toolbar();
+                self.mark()
+            }
+            SMALL => {
+                if self.full {
+                    self.fullscreen()
+                }
+                self.position();
+                self.cfg.window.small_window_mode ^= true;
+                reset(self.h, &self.cfg);
+                self.mark()
+            }
+            TOP => {
+                self.cfg.session.topmost ^= true;
+                self.pin_top();
+                self.mark()
+            }
+            MUTE => {
+                self.cfg.session.audio_muted ^= true;
+                reconnect = true
+            }
+            KEYS => {
+                self.cfg.session.send_system_shortcuts_to_remote ^= true;
+                reconnect = true
+            }
+            WATCH => {
+                self.cfg.session.watch_mode ^= true;
+                unsafe {
+                    EnableWindow(self.rdp.h, (!self.cfg.session.watch_mode) as _);
+                }
+                self.poll();
+                self.warm();
+                self.mark()
+            }
+            TASK | DESK => {
+                self.require(true)?;
+                self.rdp.focus();
+                self.rdp.shortcut(id == TASK).context(if id == TASK {
+                    "分身切换窗口 Win+Tab"
+                } else {
+                    "分身显示桌面 Win+D"
+                })?
+            }
+            SMART => {
+                let next = !self.cfg.session.smart_sizing;
+                if self.phase == Phase::Live {
+                    self.rdp
+                        .scale(next)
+                        .context("切换自适应缩放，原设定已保留")?
+                }
+                self.cfg.session.smart_sizing = next;
+                self.mark()
+            }
+            REL => {
+                self.cfg.session.relative_mouse_mode ^= true;
+                self.mouse();
+                self.mark()
+            }
+            RES | 210..=213 => {
+                let (x, y) = if id == RES {
+                    let (a, b) = self.cfg.session.size();
+                    let (ans, val) = prompt(
+                        self.h,
+                        &tr("Resolution.Title"),
+                        "640 × 480 – 7680 × 4320",
+                        &format!("{a} x {b}"),
+                        false,
+                        &[&tr("Common.Apply")],
+                    );
+                    if ans != 1 {
+                        return Ok(());
+                    }
+                    let v = val
+                        .split(['×', 'X', 'x', ' ', ','])
+                        .filter(|s| !s.is_empty())
+                        .map(str::parse::<i32>)
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    ensure!(
+                        v.len() == 2 && crate::settings::Session::valid((v[0], v[1])),
+                        "{}",
+                        tr("Svc.Error.ResolutionRange")
+                    );
+                    (v[0], v[1])
+                } else {
+                    RESOLUTIONS[id as usize - 210]
+                };
+                if (x, y) != self.cfg.session.size() {
+                    self.cfg.session.desktop_width = x;
+                    self.cfg.session.desktop_height = y;
+                    reconnect = true
+                }
+            }
+            SET | 200..=207 => {
+                self.release();
+                let file = if id == SET {
+                    choose(self.h).map(|p| p.to_string_lossy().into_owned())
+                } else {
+                    self.cfg
+                        .launch
+                        .recent_targets
+                        .get(id as usize - 200)
+                        .cloned()
+                };
+                if let Some(file) = file {
+                    self.cfg.launch.select(file, String::new());
+                    self.mark()
+                }
+                self.poll()
+            }
+            ARGS => {
+                let l = &mut self.cfg.launch;
+                let p = l.target_path.clone().context("No target")?;
+                let (answer, s) = prompt(
+                    self.h,
+                    "启动参数",
+                    &p,
+                    &l.target_arguments,
+                    false,
+                    &["保存"],
+                );
+                if answer == 1 {
+                    l.select(p, s);
+                    self.mark()
+                }
+            }
+            ADMIN => {
+                let l = &mut self.cfg.launch;
+                l.run_as_administrator ^= true;
+                l.elevated_auto_launch_consent = None;
+                if l.run_as_administrator {
+                    l.auto_launch_on_connect = false
+                }
+                self.mark()
+            }
+            AUTO => {
+                let l = &mut self.cfg.launch;
+                if !l.auto_launch_on_connect && l.run_as_administrator {
+                    ensure!(l.target_path.is_some());
+                    if !confirm(
+                        self.h,
+                        &format!(
+                            "允许以管理员权限自动启动？\n{}\n{}",
+                            l.target_path.as_deref().unwrap_or(""),
+                            l.target_arguments
+                        ),
+                    ) {
+                        return Ok(());
+                    }
+                    l.authorize()?
+                } else {
+                    l.elevated_auto_launch_consent = None
+                }
+                l.auto_launch_on_connect ^= true;
+                self.mark();
+                self.save()?
+            }
+            QUICK | QUICK_ADMIN => self.select_once(id == QUICK_ADMIN)?,
+            DROP_EXE => {
+                if let Some(file) = ui::take_drop() {
+                    self.require(true)?;
+                    crate::quick_open::check(&file)?;
+                    self.release();
+                    let ok = confirm(self.h, &format!("在分身中打开此程序？\n\n{file}"));
+                    self.poll();
+                    if ok {
+                        self.open_once(file, String::new(), false, true)?
+                    }
+                }
+            }
+            TOGGLE_FPS => {
+                self.cfg.window.hide_live_fps ^= true;
+                self.meter.reset();
+                if !self.cfg.window.hide_live_fps && self.phase == Phase::Live {
+                    self.meter.start(self.require(false)?, self.mail.clone());
+                }
+                self.mark();
+            }
+            SHOW_FPS => {
+                self.release();
+                info(self.h, &self.meter.detail());
+                self.poll();
+            }
+            GAME_STATUS => {
+                let id = self.require(false)?;
+                self.release();
+                let summary =
+                    crate::game_status::inspect(id).context("检查分身内游戏和辅助程序的权限")?;
+                info(self.h, &fstr(&summary, "summary"));
+                self.poll();
+            }
+            LAST_ISSUE => {
+                self.release();
+                let report = self
+                    .last_issue
+                    .clone()
+                    .or_else(crate::issue::previous)
+                    .unwrap_or_else(|| "暂无错误记录。".to_owned());
+                if confirm(self.h, &format!("{report}\n\n要复制这份错误信息吗？")) {
+                    clipboard(self.h, &report)?
+                }
+                self.poll();
+            }
+            LAUNCH => self.launch(false)?,
+            FILES | LOGS => {
+                let p = if id == LOGS {
+                    data().join("logs")
+                } else {
+                    data()
+                };
+                fs::create_dir_all(&p)?;
+                open(self.h, &p.to_string_lossy())
+            }
+            DIAG | RECHECK | COPY | FEED => {
+                self.release();
+                crate::diag::request(self.mail.clone(), id);
+                self.announce(tr("Diag.Checking"));
+            }
+            _ => {}
+        }
+        if reconnect {
+            self.mark();
+            if matches!(
+                self.phase,
+                Phase::Live | Phase::Connecting | Phase::Wait | Phase::Drain
+            ) {
+                if let Err(e) = self.connect(true, false) {
+                    self.fail(format!("{e:#}"))
+                }
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<Json> {
+        let id = child()?;
+        if self.reported != id || self.token.is_empty() {
+            self.reported = id;
+            self.token = nonce()
+        }
+        let connected = self.rdp.state();
+        let logged =
+            self.phase == Phase::Live && id.is_some() && id == self.session && connected == 1;
+        let status = match self.phase {
+            Phase::Closing => "closing",
+            Phase::Failure => "error",
+            Phase::Idle => "idle",
+            Phase::Live if logged => "ready",
+            Phase::Live => "error",
+            _ => "connecting",
+        };
+        let ready = self
+            .agent_peer
+            .try_lock()
+            .ok()
+            .is_some_and(|p| p.as_ref().is_some_and(|p| p.process.alive()));
+        // Agent clients only need the compact response used by the original protocol.
+        if self.agent {
+            return Ok(
+                json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":self.token,"connected":connected,"loggedIn":logged && connected==1,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready}),
+            );
+        }
+        let f = unsafe { GetFocus() };
+        let v = self.rdp.h;
+        let (x, y) = self.rdp.reported.unwrap_or(self.cfg.session.size());
+        Ok(
+            json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":if self.agent{&self.token}else{""},"connected":connected,"loggedIn":logged,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"foreground":self.focus(),"window":agent::bounds(rect(self.h)),"surface":agent::bounds(rect(v)),"desktop":{"width":x,"height":y},"relativeRequested":self.cfg.session.relative_mouse_mode,"nativeAbsoluteResetAccepted":self.rdp.abs,"sessionInput":self.input.as_ref().map(Input::status).unwrap_or(json!({"ready":false,"captured":false,"capturePolling":false,"rawMoves":0,"nativeClicks":0,"nativeKeys":0,"failure":null,"status":null})),"inputFocused":f==v||unsafe{IsChild(v,f)!=0},"cursor":agent::cursor_state()}),
+        )
+    }
+    fn request(
+        &mut self,
+        q: Json,
+        tx: mpsc::SyncSender<std::result::Result<Json, String>>,
+        until: Instant,
+    ) -> Result<Option<Json>> {
+        ensure!(Instant::now() < until, "expired");
+        let cmd = fstr(&q, "command");
+        if cmd == "state" {
+            return self.state().map(Some);
+        }
+        ensure!(
+            unsafe { IsWindowEnabled(self.h) != 0 } && self.phase != Phase::Closing,
+            "busy"
+        );
+        match cmd.as_str() {
+            "game_status" => return crate::game_status::inspect(self.require(false)?).map(Some),
+            "fps" => {
+                let id = self.require(false)?;
+                let active = self.active.clone();
+                thread::spawn(move || {
+                    let v = fps::one(id).and_then(|v| {
+                        ensure!(active.load(Ordering::Acquire), "session changed");
+                        Ok(v)
+                    });
+                    let _ = tx.send(v.map_err(|e| e.to_string()));
+                });
+                return Ok(None);
+            }
+            "connect" => {
+                if self.agent {
+                    if let Err(e) = self.connect(false, q["enablechildsessions"] == true) {
+                        self.fail(format!("{e:#}"));
+                        return Err(e);
+                    }
+                } else {
+                    unsafe {
+                        PostMessageW(self.h, ACTION, START as _, 0);
+                    }
+                }
+            }
+            "exit" if self.agent => {
+                let id = child()?;
+                ensure!(
+                    !self.token.is_empty()
+                        && q["exittoken"] == self.token
+                        && self.reported == id
+                        && (id.is_none() || q["logoff"] == true),
+                    "Read state and confirm the current session before exit."
+                );
+                return Ok(Some(
+                    json!({"accepted":true,"processId":pid(),"sessionId":id}),
+                ));
+            }
+            "launch_target" => {
+                if !self.agent {
+                    self.require_focus()?
+                }
+                self.launch(true)?
+            }
+            _ if self.agent => {
+                ensure!(
+                    matches!(
+                        cmd.as_str(),
+                        "windows"
+                            | "activate"
+                            | "tap"
+                            | "move"
+                            | "type"
+                            | "press"
+                            | "scroll"
+                            | "drag"
+                            | "screenshot"
+                    ),
+                    "unknown command"
+                );
+                let id = self.require(!matches!(cmd.as_str(), "screenshot" | "windows"))?;
+                let cell = self.agent_peer.clone();
+                let active = self.active.clone();
+                thread::spawn(move || {
+                    let r = (|| -> Result<Json> {
+                        let mut connection = cell.lock().unwrap();
+                        if !connection
+                            .as_ref()
+                            .is_some_and(|p| p.process.alive() && p.session == id)
+                        {
+                            *connection = Some(bridge::launch(id, "agent", false, &active)?)
+                        }
+                        ensure!(
+                            active.load(Ordering::Acquire)
+                                && child()? == Some(id)
+                                && Instant::now() < until,
+                            "session changed"
+                        );
+                        let p = &mut connection.as_mut().unwrap().pipe;
+                        let response = p
+                            .send(&q, until)
+                            .and_then(|_| p.recv(128 * 1024 * 1024, Some(until)));
+                        if response.is_err() {
+                            *connection = None
+                        }
+                        let mut r = response?;
+                        ensure!(
+                            active.load(Ordering::Acquire)
+                                && child()? == Some(id)
+                                && r["ok"] == true,
+                            "{}",
+                            fstr(&r, "error")
+                        );
+                        Ok(r["result"].take())
+                    })();
+                    let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+                });
+                return Ok(None);
+            }
+            "focus" => {
+                self.show();
+                return Ok(Some(json!({"focused":self.focus()&&self.rdp.focus()})));
+            }
+            "resize" => {
+                let (wi, he) = (number(&q, "width", 0), number(&q, "height", 0));
+                ensure!(!self.full && (415..=7680).contains(&wi) && (120..=4320).contains(&he));
+                let mut r = rect(self.h);
+                r.right = r.left + dpi(self.h, wi);
+                r.bottom = r.top + dpi(self.h, he);
+                position(self.h, fit(r));
+                self.layout();
+                return self.state().map(Some);
+            }
+            _ => {
+                self.require_focus()?;
+                let x = number(&q, "x", 0);
+                let y = number(&q, "y", 0);
+                let hold = number(&q, "milliseconds", 100);
+                ensure!((0..=1000).contains(&hold));
+                let send = agent::send;
+                let key = agent::key;
+                let alt = q["alt"] == true
+                    && matches!(cmd.as_str(), "key" | "mouse" | "click")
+                    && !fstr(&q, "key").eq_ignore_ascii_case("ALT");
+                let _modifier = if alt {
+                    send(&[key(0, 0x38, 8)])?;
+                    let guard = AltRelease;
+                    if self.input.as_ref().is_some_and(Input::diagnostic_ready) {
+                        let end = Instant::now() + ms(1200);
+                        loop {
+                            self.control_wait(20)?;
+                            if self
+                                .input
+                                .as_ref()
+                                .is_some_and(|i| !i.captured && i.visible_cursor())
+                            {
+                                break;
+                            }
+                            ensure!(
+                                Instant::now() < end,
+                                "The game did not release its cursor for Alt"
+                            )
+                        }
+                    } else {
+                        self.control_wait(200)?
+                    }
+                    self.require_focus()?;
+                    Some(guard)
+                } else {
+                    None
+                };
+                let r = rect(self.rdp.h);
+                match cmd.as_str() {
+                    "probe_focus" => unsafe {
+                        let before = self.state()?;
+                        self.release();
+                        let h = CreateWindowExW(
+                            WS_EX_TOOLWINDOW,
+                            w("STATIC").as_ptr(),
+                            null(),
+                            WS_POPUP | WS_VISIBLE,
+                            r.left,
+                            r.top,
+                            10,
+                            10,
+                            self.h,
+                            null_mut(),
+                            GetModuleHandleW(null()),
+                            null(),
+                        );
+                        ensure!(!h.is_null());
+                        SetForegroundWindow(h);
+                        let during = self.state();
+                        DestroyWindow(h);
+                        SetForegroundWindow(self.h);
+                        self.rdp.focus();
+                        self.poll();
+                        return Ok(Some(
+                            json!({"before":before,"during":during?,"after":self.state()?}),
+                        ));
+                    },
+                    "release_mouse" => {
+                        send(&[key(17, 0, 0), key(18, 0, 0)])?;
+                        let result = self.control_wait(hold as _);
+                        send(&[key(18, 0, 2), key(17, 0, 2)])?;
+                        result?
+                    }
+                    "mouse" => {
+                        ensure!(x.unsigned_abs() <= 500 && y.unsigned_abs() <= 500);
+                        if !self
+                            .input
+                            .as_ref()
+                            .is_some_and(|i| i.captured && i.send(Packet(1, x, y)))
+                        {
+                            let at = agent::cursor();
+                            ensure!(unsafe { PtInRect(&r, at) != 0 });
+                            send(&[agent::mouse(
+                                x.clamp(r.left - at.x, r.right - 1 - at.x),
+                                y.clamp(r.top - at.y, r.bottom - 1 - at.y),
+                                1,
+                                0,
+                            )])?
+                        }
+                    }
+                    "key" => {
+                        let scan = match fstr(&q, "key").to_ascii_uppercase().as_str() {
+                            "W" => 17,
+                            "A" => 30,
+                            "S" => 31,
+                            "D" => 32,
+                            "ESCAPE" => 1,
+                            "ENTER" => 28,
+                            "TAB" => 15,
+                            "ALT" => 56,
+                            "SPACE" => 57,
+                            _ => bail!("unsupported key"),
+                        };
+                        if let Some(i) = self.input.as_mut().filter(|i| i.diagnostic_ready()) {
+                            ensure!(i.diagnostic(Packet(3, scan, 1)));
+                            let start = Instant::now();
+                            while start.elapsed() < ms(hold as _)
+                                && unsafe { GetForegroundWindow() == self.h }
+                            {
+                                pause(hold.min(25) as _);
+                                i.tick(self.h, self.rdp.h);
+                            }
+                            ensure!(i.diagnostic(Packet(3, scan, 0)))
+                        } else {
+                            send(&[key(0, scan as _, 8)])?;
+                            let result = self.control_wait(hold as _);
+                            send(&[key(0, scan as _, 10)])?;
+                            result?
+                        }
+                    }
+                    "click" => {
+                        ensure!(x >= 0 && x < r.right - r.left && y >= 0 && y < r.bottom - r.top);
+                        if let Some(i) = self.input.as_ref().filter(|i| i.captured) {
+                            ensure!(
+                                i.send(Packet(2, 1, 1)) && i.send(Packet(2, 1, 0)),
+                                "Input channel closed"
+                            );
+                        } else {
+                            unsafe { yes(SetCursorPos(r.left + x, r.top + y))? }
+                            self.control_wait(150)?;
+                            self.require_focus()?;
+                            let p = agent::cursor();
+                            ensure!(
+                                unsafe { PtInRect(&r, p) != 0 },
+                                "Cursor left the RDP surface"
+                            );
+                            send(&[agent::button(1, true)])?;
+                            let result = self.control_wait(hold as _);
+                            send(&[agent::button(1, false)])?;
+                            result?;
+                            self.control_wait(250)?;
+                        }
+                    }
+                    _ => bail!("unknown command"),
+                };
+                return self.state().map(Some);
+            }
+        }
+        Ok(Some(json!({"accepted":true})))
+    }
+    // Deliver synthetic input to ActiveX while the command is in progress.
+    // Avoid dispatching reentrant control requests or queued window actions.
+    fn control_wait(&mut self, duration: u64) -> Result<()> {
+        let end = Instant::now() + ms(duration);
+        loop {
+            ensure!(self.focus(), "Focus changed");
+            unsafe {
+                let mut message: MSG = zeroed();
+                for (min, max) in [
+                    (WM_KEYDOWN, WM_SYSKEYUP),
+                    (WM_MOUSEMOVE, WM_MOUSEHWHEEL),
+                    (WM_INPUT, WM_INPUT),
+                ] {
+                    for _ in 0..32 {
+                        if PeekMessageW(&mut message, self.h, min, max, PM_REMOVE) == 0 {
+                            break;
+                        }
+                        if message.message == WM_QUIT {
+                            PostQuitMessage(message.wParam as _);
+                            bail!("Closing")
+                        }
+                        self.msg(&message)?
+                    }
+                }
+            }
+            self.poll();
+            let remember = end.saturating_duration_since(Instant::now());
+            if remember.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(remember.min(ms(12)))
+        }
+    }
+    fn require_focus(&self) -> Result<()> {
+        self.require(true)?;
+        let f = unsafe { GetFocus() };
+        ensure!(
+            self.focus()
+                && (f == self.rdp.h || unsafe { IsChild(self.rdp.h, f) != 0 } || self.rdp.focus()),
+            "RDP input needs foreground focus"
+        );
+        Ok(())
+    }
+    fn event(&mut self, e: Event) -> Result<()> {
+        match e {
+            Event::Reply(q, tx, t) => {
+                let r = self.request(q, tx.clone(), t);
+                if !matches!(r, Ok(None)) {
+                    let _ = tx.send(r.map(|x| x.unwrap()).map_err(|e| format!("{e:#}")));
+                }
+            }
+            Event::Exit(tok, id) => {
+                if !tok.is_empty() && self.token == tok && self.reported == id {
+                    self.shutdown(false, Some(id))?
+                }
+            }
+            Event::Rate(serial, sample)
+                if self.phase == Phase::Live
+                    && serial == self.meter.serial
+                    && !self.agent
+                    && !self.cfg.window.hide_live_fps =>
+            {
+                ui::update_rate(self.bar, self.meter.accept(sample));
+            }
+            Event::LaunchHint(n, id, file)
+                if n == self.epoch
+                    && self.session == Some(id)
+                    && self.phase == Phase::Live
+                    && !self.agent
+                    && self.focus()
+                    && !self.cfg.session.watch_mode
+                    && !self.launching =>
+            {
+                self.require(true)?;
+                self.remember("分身资源管理器拒绝了打开程序的请求。未自动重试。");
+                if let Some(file) = file.filter(|p| crate::quick_open::check(p).is_ok()) {
+                    self.approve(file,String::new(),"分身中的资源管理器无法打开以下文件。请核对完整路径。此次不带快捷方式参数。")?;
+                } else {
+                    self.release();
+                    let choose = confirm(
+                        self.h,
+                        "分身中的 Windows 不支持此次启动请求，无法确定目标程序。是否选择一个 .exe 在分身中打开？",
+                    );
+                    self.poll();
+                    if choose {
+                        self.select_once(false)?
+                    }
+                }
+            }
+            Event::NeedsApproval(n, file, args, code) if n == self.epoch => {
+                self.launching = false;
+                if self.phase == Phase::Live && !self.cfg.session.watch_mode && !self.agent {
+                    let why = if code == 740 {
+                        "Windows 要求提升权限（740）。"
+                    } else {
+                        "Windows 不支持此启动请求（50）。以管理员权限启动也可能失败。"
+                    };
+                    self.remember(why);
+                    self.approve(file, args, why)?;
+                }
+            }
+            Event::LaunchFailed(n, s) if n == self.epoch => {
+                self.launching = false;
+                self.remember(&s);
+                if s.contains("BetterGI 已以普通权限运行") {
+                    self.release();
+                    info(self.h, &s);
+                    self.poll()
+                }
+                self.announce("启动失败 · 请查看诊断 → 最近一次错误".into());
+            }
+            Event::Done(n, s) if n == self.epoch => {
+                self.launching = false;
+                self.announce(s)
+            }
+            Event::Error(n, s) if n == self.epoch => {
+                self.input = None;
+                self.remember(&s);
+                self.announce(s)
+            }
+            Event::Report(s) => {
+                self.announce(if self.phase == Phase::Failure {
+                    self.error.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                });
+                crate::diag::show(self.h, &s, self.mail.clone())?;
+                self.poll()
+            }
+
+            Event::Logoff(n, result) if n == self.epoch => {
+                self.timer(7, 0);
+                match result {
+                    Ok(()) if self.disable => {
+                        self.phase = Phase::Idle;
+                        self.session = None;
+                        self.closing_id = None;
+                        self.announce(tr("Svc.Status.ChildSessionsDisabled"))
+                    }
+                    Ok(()) => self.quit = true,
+                    Err(s) => {
+                        self.closing_id = None;
+                        self.fail(s)
+                    }
+                }
+            }
+            Event::Rdp(n, kind, a, b) if n == self.rdp.epoch && self.phase != Phase::Closing => {
+                match kind {
+                    3 | 33 => {
+                        if let Err(e) = self.login() {
+                            self.fail(format!("{e:#}"))
+                        }
+                    }
+                    4 | 10 => {
+                        let detail = self
+                            .rdp
+                            .c
+                            .get("ExtendedDisconnectReason")
+                            .map(|v| v.int())
+                            .unwrap_or(0);
+                        let text = if a == 2055 {
+                            format!(
+                                "RDP 登录失败（2055，扩展原因 {detail}），请检查 Windows 登录环境。"
+                            )
+                        } else {
+                            let reason = self
+                                .rdp
+                                .c
+                                .call("GetErrorDescription", &mut [a.into(), detail.into()])
+                                .map(|v| v.text())
+                                .unwrap_or_default();
+                            format!("RDP 连接失败（{a}，扩展原因 {detail}）{reason}")
+                        };
+                        if self.phase == Phase::Live {
+                            self.fail(text)
+                        } else if self.phase == Phase::Drain {
+                            self.timer(1, 20)
+                        } else {
+                            self.retry(text)
+                        }
+                    }
+                    12 if (1..=8192).contains(&a) && (1..=8192).contains(&b) => {
+                        self.rdp.reported = Some((a, b));
+                        self.layout()
+                    }
+                    22 if ![-5, -4, -3, -2, 3].contains(&a) => self.retry(format!("登录错误 {a}")),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn tick(&mut self, id: usize) -> Result<()> {
+        match id {
+            1 => {
+                let r = match self.phase {
+                    Phase::Connecting => {
+                        let now = Instant::now();
+                        if now >= self.deadline {
+                            self.fail("RDP 连接超时".into())
+                        } else {
+                            self.timer(1, (self.deadline - now).as_millis() as u32 + 1)
+                        }
+                        Ok(())
+                    }
+                    Phase::Drain => self.advance(),
+                    Phase::Wait => self.begin(),
+                    _ => Ok(()),
+                };
+                if let Err(e) = r {
+                    self.fail(format!("{e:#}"))
+                }
+            }
+            2 => self.save()?,
+            4 => self.poll(),
+            5 => self.toolbar(),
+            7 if self.phase == Phase::Closing => self.fail("注销超时，请检查分身会话状态。".into()),
+            8 => self.position(),
+            _ => {}
+        }
+        Ok(())
+    }
+    fn msg(&mut self, m: &MSG) -> Result<()> {
+        unsafe {
+            if m.hwnd == self.h {
+                match m.message {
+                    ACTION => {
+                        self.action(m.wParam as _, m.lParam != 0)
+                            .with_context(|| crate::issue::action(m.wParam as u32))?;
+                        return Ok(());
+                    }
+                    LAYOUT => {
+                        if m.wParam != 0 {
+                            position(
+                                self.h,
+                                if self.full {
+                                    monitor(self.h, true)
+                                } else {
+                                    fit(rect(self.h))
+                                },
+                            )
+                        }
+                        self.layout();
+                        return Ok(());
+                    }
+                    NOTICE => {
+                        if m.wParam == 0 {
+                            self.release()
+                        } else {
+                            self.poll()
+                        }
+                        self.toolbar();
+                        return Ok(());
+                    }
+                    TIMER => {
+                        self.tick(m.wParam)?;
+                        return Ok(());
+                    }
+                    APP_EVENT => return Ok(()),
+                    _ => {}
+                }
+            }
+            if self.phase == Phase::Live
+                && self.input.is_some()
+                && (m.message == WM_INPUT
+                    || (0x100..=0x109).contains(&m.message)
+                    || (0x200..=0x20e).contains(&m.message))
+                && self.focus()
+            {
+                if let Some(i) = &mut self.input {
+                    if i.filter(m, self.rdp.h) {
+                        return Ok(());
+                    }
+                }
+            }
+            TranslateMessage(m);
+            DispatchMessageW(m);
+            Ok(())
+        }
+    }
+    fn remember(&mut self, cause: &str) {
+        let connected = self.rdp.state();
+        let size = client(self.h);
+        let bar = client(self.bar);
+        let view = client(self.rdp.h);
+        let detail = crate::issue::describe(
+            cause,
+            connected,
+            self.full,
+            size,
+            bar,
+            view,
+            self.rdp.reported.unwrap_or(self.cfg.session.size()),
+        );
+        crate::issue::save(&detail);
+        self.last_issue = Some(detail);
+    }
+    fn report(&mut self, e: anyhow::Error) {
+        let msg = format!("{e:#}");
+        self.remember(&msg);
+        self.announce(msg.clone());
+        if self.agent {
+            self.error = Some(msg);
+            self.phase = Phase::Failure
+        } else {
+            self.release();
+            info(self.h, self.last_issue.as_deref().unwrap_or(&msg));
+            self.poll()
+        }
+    }
+}
+pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
+    unsafe {
+        let _apt = crate::com::Apartment::new()?;
+        let ev = Handle::wrap(CreateEventW(
+            null(),
+            0,
+            0,
+            w(r"Global\DesktopTwin.Activate").as_ptr(),
+        ))?;
+        let _lock = Handle::wrap(CreateMutexW(
+            null(),
+            0,
+            w(r"Global\DesktopTwin.SingleInstance").as_ptr(),
+        ))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !agent {
+                SetEvent(ev.0);
+            }
+            return Ok(3);
+        }
+        if !agent {
+            if let Err(e) = guard::recover() {
+                log(e.to_string())
+            }
+        }
+        let cfg = Settings::load();
+        let (h, bar) = create()?;
+        let (send, rx) = mpsc::channel();
+        let mail = Mail {
+            hwnd: h as usize,
+            send,
+        };
+        let rdp = Rdp::new(h, mail.clone(), 1)?;
+        let mut a = App {
+            h,
+            bar,
+            mail: mail.clone(),
+            rdp,
+            used: false,
+            cfg,
+            agent,
+            phase: Phase::Idle,
+            deadline: Instant::now(),
+            attempt: 0,
+            reconfigure: false,
+            auto: false,
+            epoch: 0,
+            guard: None,
+            session: None,
+            active: Arc::new(AtomicBool::new(false)),
+            agent_peer: Arc::new(Mutex::new(None)),
+            input: None,
+            token: String::new(),
+            reported: None,
+            error: None,
+            status: tr("Main.Status.NotStarted"),
+            full: false,
+            prev: zeroed(),
+            shown: true,
+            last_over: Instant::now(),
+            dirty: false,
+            quit: false,
+            disable: false,
+            launching: false,
+            ready: None,
+            meter: fps::History::default(),
+            last_issue: None,
+            closing_id: None,
+        };
+        reset(h, &a.cfg);
+        a.pin_top();
+        a.layout();
+        a.refresh();
+        if let Some(name) = pipe {
+            bridge::listen(name.to_owned(), agent, mail)?
+        }
+        if !agent {
+            thread::spawn(crate::maintenance::cleanup);
+            tray(h, NIM_ADD);
+            ShowWindow(h, SW_SHOW);
+            UpdateWindow(h);
+            if a.cfg.protected {
+                info(h, "无法读取设置，本次不会覆盖旧文件。")
+            }
+        }
+        let mut m: MSG = zeroed();
+        while !a.quit {
+            let res =
+                MsgWaitForMultipleObjectsEx(1, &ev.0, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if res == WAIT_FAILED {
+                return Err(err());
+            }
+            if res == WAIT_OBJECT_0 && !agent {
+                a.show()
+            }
+            while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if m.message == WM_QUIT {
+                    a.quit = true;
+                    break;
+                }
+                if let Err(e) = a.msg(&m) {
+                    a.report(e)
+                }
+                while let Ok(e) = rx.try_recv() {
+                    if let Err(e) = a.event(e) {
+                        a.report(e)
+                    }
+                }
+                if a.quit {
+                    break;
+                }
+            }
+        }
+        a.invalidate();
+        let _ = a.save();
+        if !agent {
+            tray(h, NIM_DELETE)
+        }
+        bridge::await_task_cleanup();
+        drop(a);
+        DestroyWindow(h);
+        Ok(0)
+    }
+}
+
+fn retry_wait(settings: bool, n: u32) -> u32 {
+    if settings { 1000 << n } else { 4000 }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delay() {
+        assert_eq!([1, 2, 3].map(|i| retry_wait(true, i)), [2000, 4000, 8000]);
+        assert_eq!(retry_wait(false, 1), 4000)
+    }
+}
