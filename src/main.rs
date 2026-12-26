@@ -185,6 +185,7 @@ mod native_tests {
         // Intentionally never drain the outer message pump between sizes.
         ui::place(h, bar, view.h, false, true, (1920, 1080));
         ui::update(h, bar, &cfg, true, false, false, "live".into());
+        ui::update_rate(bar, "RDP 45.0 FPS".into());
         unsafe {
             ShowWindow(h, SW_MAXIMIZE);
             assert_ne!(IsZoomed(h), 0);

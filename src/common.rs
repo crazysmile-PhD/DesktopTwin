@@ -343,6 +343,7 @@ pub enum Event {
     ),
     Exit(String, Option<u32>),
     Done(u64, String),
+    Rate(u64, std::result::Result<(f64, f64), String>),
     LaunchFailed(u64, String),
     LaunchHint(u64, u32, Option<String>),
     NeedsApproval(u64, String, String, u32),

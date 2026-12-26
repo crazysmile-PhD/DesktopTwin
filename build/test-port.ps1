@@ -70,4 +70,6 @@ function Invoke-RecorderTest([string]$Path, [int]$Code, [string[]]$Arguments) {
 
 
 Write-Host "FrameRecorder passed $($invalidCases.Count) original CLI rejection and report cases"
+$liveReply = @(& ./dist/DesktopTwin.LiveFPS.exe)
+if ($LASTEXITCODE -ne 1 -or ($liveReply | ConvertFrom-Json).error -notlike '*No active child*') { throw 'Expected an unavailable live meter on an empty runner' }
 $global:LASTEXITCODE=0

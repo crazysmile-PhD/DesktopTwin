@@ -147,6 +147,137 @@ fn summary(id: u32, rows: &[Sample]) -> Json {
 pub fn one(id: u32) -> Result<Json> {
     Ok(summary(id, &measure(id, 1, String::new)?))
 }
+// Reuse one query while visible. Only the two RDP counters are read here.
+// No polling the foreground process, no game hooks and no files on disk.
+struct Stream {
+    query: Query,
+    counters: [PDH_HCOUNTER; 2],
+    instance: String,
+}
+impl Stream {
+    fn new() -> Result<Self> {
+        unsafe {
+            let mut h = null_mut();
+            success(PdhOpenQueryW(null(), 0, &mut h))?;
+            let query = Query(h);
+            let mut counters = [null_mut(); 2];
+            for (i, c) in counters.iter_mut().enumerate() {
+                success(PdhAddEnglishCounterW(
+                    h,
+                    w(format!(r"\RemoteFX Graphics(*)\{}", NAMES[i])).as_ptr(),
+                    0,
+                    c,
+                ))?;
+            }
+            success(PdhCollectQueryData(h))?;
+            let mut instance = String::new();
+            read_one(counters[0], true, &mut instance)?;
+            Ok(Self {
+                query,
+                counters,
+                instance,
+            })
+        }
+    }
+    fn sample(&mut self, id: u32) -> Result<(f64, f64)> {
+        ensure!(child()? == Some(id), "分身已断开或被替换");
+        unsafe { success(PdhCollectQueryData(self.query.0))? }
+        Ok((
+            read_one(self.counters[0], false, &mut self.instance)?,
+            read_one(self.counters[1], false, &mut self.instance)?,
+        ))
+    }
+}
+pub fn live_console() -> Result<()> {
+    let id = child()?.context("No active child desktop")?;
+    let mut s = Stream::new()?;
+    println!(
+        "DesktopTwin   |   Session {id}   |   Remote desktop updates per second   |   Ctrl+C to stop"
+    );
+    loop {
+        thread::sleep(ms(1000));
+        let (input, output) = s.sample(id)?;
+        let time = stamp(false);
+        writeln!(
+            io::stdout(),
+            "{}   RDP output  {output:6.1} FPS   |   input  {input:6.1} FPS",
+            &time[11..19]
+        )?;
+    }
+}
+#[derive(Default)]
+pub struct History {
+    pub serial: u64,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    values: std::collections::VecDeque<(f64, f64)>,
+    problem: Option<String>,
+}
+impl History {
+    pub fn reset(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        self.values.clear();
+        self.problem = None;
+        self.stop = None;
+    }
+    pub fn start(&mut self, id: u32, m: Mail) {
+        self.reset();
+        let serial = self.serial;
+        let (sender, stop) = std::sync::mpsc::channel();
+        self.stop = Some(sender);
+        thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            // Dropping the sender cancels waits immediately on close/reconnect.
+            loop {
+                let reading = (|| -> Result<()> {
+                    let mut query = Stream::new()?;
+                    while let Err(Timeout) = stop.recv_timeout(ms(1000)) {
+                        let v = query.sample(id)?;
+                        m.post(Event::Rate(serial, Ok(v)));
+                    }
+                    Ok(())
+                })();
+                let Err(e) = reading else { break };
+                m.post(Event::Rate(serial, Err(e.to_string())));
+                if !matches!(stop.recv_timeout(ms(3000)), Err(Timeout)) {
+                    break;
+                }
+            }
+        });
+    }
+    pub fn accept(&mut self, sample: std::result::Result<(f64, f64), String>) -> String {
+        match sample {
+            Ok(v) => {
+                self.problem = None;
+                if self.values.len() >= 10 {
+                    self.values.pop_front();
+                }
+                self.values.push_back(v);
+                format!("RDP {:.1} FPS", v.1)
+            }
+            Err(s) => {
+                self.problem = Some(s);
+                self.values.clear();
+                "RDP — FPS".to_string()
+            }
+        }
+    }
+    pub fn detail(&self) -> String {
+        if let Some(s) = &self.problem {
+            return format!(
+                "目前无法读取分身帧率，将自动重试。\n{s}\n\n请确认分身已登录并且只有一个可用的 RemoteFX Graphics 实例。"
+            );
+        }
+        let Some(&(input, output)) = self.values.back() else {
+            return "正在等待第一秒的画面数据…".into();
+        };
+        let count = self.values.len();
+        let mean = self.values.iter().map(|v| v.1).sum::<f64>() / count as f64;
+        let peak = self.values.iter().map(|v| v.1).fold(0f64, f64::max);
+        format!(
+            "分身输出   {output:.1} FPS\n分身输入   {input:.1} FPS\n\n最近 {count} 次采样   平均 {mean:.1} FPS    峰值 {peak:.1} FPS\n\n每秒更新一次。这里测量的是 RDP 传输的画面。静止时数值可能降低。游戏自身的帧率可用独立记录器查看。"
+        )
+    }
+}
 pub fn processes(id: u32) -> Result<BTreeMap<u32, String>> {
     unsafe {
         let snap = Handle::wrap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))?;
@@ -642,6 +773,15 @@ impl Opt {
     }
 }
 pub fn run(args: &[String]) -> i32 {
+    if args == ["--live"] {
+        return match live_console() {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("{}", json!({"ok":false,"error":format!("{e:#}")}));
+                1
+            }
+        };
+    }
     let mut dir = Some(exe().parent().unwrap().join("FPS"));
     let (code, v) = match Opt::parse(args) {
         Err(e) => (
@@ -687,6 +827,21 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_display_distinguishes_zero_stale_and_missing_samples() {
+        let mut history = History::default();
+        assert_eq!(history.accept(Ok((35., 0.))), "RDP 0.0 FPS");
+        for i in 1..=10 {
+            history.accept(Ok((80., i as f64)));
+        }
+        assert!(history.detail().contains("平均 5.5 FPS"));
+        assert_eq!(history.accept(Err("ambiguous".into())), "RDP — FPS");
+        assert!(history.detail().contains("ambiguous"));
+        let serial = history.serial;
+        history.reset();
+        assert_ne!(serial, history.serial);
+        assert!(history.detail().contains("等待"));
+    }
     #[test]
     fn etw_reports_loss() {
         assert!(trace_lost(&b"normal\n2 ETW events were lost\nmore\n"[..]).unwrap());

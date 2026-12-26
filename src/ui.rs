@@ -51,6 +51,8 @@ pub const LAST_ISSUE: u32 = 132;
 pub const DROP_EXE: u32 = 133;
 pub const QUICK_ADMIN: u32 = 134;
 pub const GAME_STATUS: u32 = 135;
+pub const TOGGLE_FPS: u32 = 136;
+pub const SHOW_FPS: u32 = 137;
 
 pub const RESOLUTIONS: [(i32, i32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
 const CLASS: &str = "DesktopTwin.Rust";
@@ -82,6 +84,8 @@ fn resize_now(h: HWND) {
 #[derive(Default)]
 struct Visual {
     status: String,
+    rate: String,
+    show_fps: bool,
     ready: bool,
     live: bool,
     actions: Vec<(u32, String, bool)>,
@@ -165,6 +169,7 @@ unsafe fn paint(h: HWND, bar: bool) {
             fill(dc, &full, 0x251d18);
             v.hits.clear();
             let mut right = width - dp(10);
+            let left = if v.show_fps { dp(145) } else { dp(28) };
             for (cmd, label, on) in &v.actions {
                 let bw = dp(20
                     + label
@@ -172,7 +177,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                         .map(|c| if c.is_ascii() { 8 } else { 14 })
                         .sum::<i32>())
                 .clamp(dp(42), dp(156));
-                if right - bw < dp(28) && *cmd != MENU {
+                if right - bw < left && *cmd != MENU {
                     continue;
                 }
                 let r = rect4(right - bw, dp(8), bw, height - dp(16));
@@ -209,7 +214,44 @@ unsafe fn paint(h: HWND, bar: bool) {
                 v.hits.push((r, *cmd));
                 right -= bw + dp(4)
             }
-            if right > dp(48) {
+            if v.show_fps {
+                let badge = rect4(dp(10), dp(8), dp(126), height - dp(16));
+                round(
+                    dc,
+                    &badge,
+                    if v.hover == SHOW_FPS {
+                        0x514339
+                    } else {
+                        0x403429
+                    },
+                    dp(12),
+                );
+                txt(
+                    dc,
+                    if v.rate.is_empty() {
+                        "RDP … FPS"
+                    } else {
+                        &v.rate
+                    },
+                    dp(13),
+                    600,
+                    0xd3d067,
+                    badge,
+                    DT_CENTER,
+                );
+                v.hits.push((badge, SHOW_FPS));
+                if right > left + dp(50) {
+                    txt(
+                        dc,
+                        &v.status,
+                        dp(13),
+                        500,
+                        0xd9cfc7,
+                        rect4(left, 0, right - left - dp(8), height),
+                        DT_LEFT,
+                    )
+                }
+            } else if right > dp(48) {
                 let dot = rect4(dp(17), height / 2 - dp(4), dp(8), dp(8));
                 round(dc, &dot, if v.live { 0xbdda64 } else { 0x8e8177 }, dp(8));
                 txt(
@@ -365,7 +407,7 @@ unsafe fn paint(h: HWND, bar: bool) {
 pub fn assert_launch_buttons(bar: HWND) {
     let (w, h) = client(bar);
     PAINT.with_borrow(|v| {
-        for cmd in [MENU, QUICK] {
+        for cmd in [MENU, QUICK, SHOW_FPS] {
             let r = &v
                 .hits
                 .iter()
@@ -389,6 +431,17 @@ fn hit(bar: bool, p: POINT) -> u32 {
             START
         } else {
             0
+        }
+    })
+}
+pub fn update_rate(bar: HWND, rate: String) {
+    PAINT.with_borrow_mut(|v| {
+        if v.rate != rate {
+            v.rate = rate;
+            let r = rect4(0, 0, dpi(bar, 144), dpi(bar, 50));
+            unsafe {
+                InvalidateRect(bar, &r, 0);
+            }
         }
     })
 }
@@ -469,6 +522,10 @@ pub fn update(
     ]);
     PAINT.with_borrow_mut(|v| {
         v.status = status;
+        v.show_fps = live && !s.window.hide_live_fps;
+        if !v.show_fps {
+            v.rate.clear();
+        }
         if !live {
             let child_id = child().ok().flatten();
             let feature = match enabled() {
@@ -976,6 +1033,10 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
             "Menu.Resolution.Custom",
             !RESOLUTIONS.contains(&a.size()),
         );
+        add(m, TOGGLE_FPS, "显示 RDP 帧率", !wi.hide_live_fps);
+        if live && !wi.hide_live_fps {
+            add(m, SHOW_FPS, "最近的帧率统计…", false);
+        }
         add(m, SMART, "Menu.Adaptive", a.smart_sizing);
         add(m, REL, "Menu.RelativeMouseMode", a.relative_mouse_mode);
         let mm = sub(m, "Menu.Window");

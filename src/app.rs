@@ -51,6 +51,7 @@ struct App {
     disable: bool,
     launching: bool,
     ready: Option<bridge::Ready>,
+    meter: fps::History,
     last_issue: Option<String>,
     closing_id: Option<u32>,
 }
@@ -185,6 +186,7 @@ impl App {
     }
     fn invalidate(&mut self) {
         self.active.store(false, Ordering::Release);
+        self.meter.reset();
         self.release();
         self.input = None;
         self.ready = None;
@@ -324,6 +326,9 @@ impl App {
         }
         self.mouse();
         self.warm();
+        if !self.agent && !self.cfg.window.hide_live_fps {
+            self.meter.start(id, self.mail.clone());
+        }
         self.announce(format!("Session {id}"));
         if self.auto
             && self.cfg.launch.auto_launch_on_connect
@@ -836,6 +841,19 @@ impl App {
                     }
                 }
             }
+            TOGGLE_FPS => {
+                self.cfg.window.hide_live_fps ^= true;
+                self.meter.reset();
+                if !self.cfg.window.hide_live_fps && self.phase == Phase::Live {
+                    self.meter.start(self.require(false)?, self.mail.clone());
+                }
+                self.mark();
+            }
+            SHOW_FPS => {
+                self.release();
+                info(self.h, &self.meter.detail());
+                self.poll();
+            }
             GAME_STATUS => {
                 let id = self.require(false)?;
                 self.release();
@@ -1259,6 +1277,14 @@ impl App {
                     self.shutdown(false, Some(id))?
                 }
             }
+            Event::Rate(serial, sample)
+                if self.phase == Phase::Live
+                    && serial == self.meter.serial
+                    && !self.agent
+                    && !self.cfg.window.hide_live_fps =>
+            {
+                ui::update_rate(self.bar, self.meter.accept(sample));
+            }
             Event::LaunchHint(n, id, file)
                 if n == self.epoch
                     && self.session == Some(id)
@@ -1572,6 +1598,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             disable: false,
             launching: false,
             ready: None,
+            meter: fps::History::default(),
             last_issue: None,
             closing_id: None,
         };

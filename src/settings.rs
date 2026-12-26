@@ -49,6 +49,7 @@ pub struct Window {
     pub small_position: Option<Position>,
     pub small_window_mode: bool,
     pub fullscreen_bar_pinned: bool,
+    pub hide_live_fps: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
