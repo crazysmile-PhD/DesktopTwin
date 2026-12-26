@@ -8,6 +8,27 @@ use std::{
     io::{BufRead, BufReader},
 };
 use windows_sys::Win32::System::{Diagnostics::ToolHelp::*, ProcessStatus::*};
+const PRESENTMON_SHA256: [u8; 32] = {
+    const fn digit(c: u8) -> u8 {
+        (c as char)
+            .to_digit(16)
+            .expect("invalid PresentMon SHA-256 digit") as u8
+    }
+    let hex = include_str!("../assets/PresentMon.sha256")
+        .trim_ascii()
+        .as_bytes();
+    assert!(
+        hex.len() == 64,
+        "expected 64 hex digits in assets/PresentMon.sha256"
+    );
+    let mut hash = [0; 32];
+    let mut i = 0;
+    while i < hash.len() {
+        hash[i] = (digit(hex[2 * i]) << 4) | digit(hex[2 * i + 1]);
+        i += 1;
+    }
+    hash
+};
 const NAMES: [&str; 6] = [
     "Input Frames/Second",
     "Output Frames/Second",
@@ -462,11 +483,6 @@ impl Game {
             .parent()
             .unwrap()
             .join(r"PresentMon\PresentMon-2.6.1-x64.exe");
-        const PRESENTMON_SHA256: [u8; 32] = [
-            0x80, 0x9C, 0x33, 0x96, 0x27, 0x13, 0x6C, 0xB6, 0x18, 0xB1, 0xC7, 0x02, 0xA3, 0x30,
-            0x04, 0x56, 0x14, 0xD9, 0x0B, 0xED, 0x42, 0xA9, 0xA4, 0xC7, 0x4F, 0x0D, 0x81, 0x7D,
-            0x81, 0x42, 0x84, 0x5A,
-        ];
         ensure!(
             Sha256::digest(fs::read(&tool)?) == PRESENTMON_SHA256,
             "PresentMon hash mismatch"
