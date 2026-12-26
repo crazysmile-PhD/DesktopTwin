@@ -8,11 +8,13 @@ try {
     if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use Windows x64.' }
     $out=(New-Item -ItemType Directory -Path $Destination -Force).FullName
     $version='2.6.1'
+    $presentMonHash=(Get-Content -LiteralPath 'assets/PresentMon.sha256' -Raw -ErrorAction Stop).Trim()
+    if ($presentMonHash -cnotmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid SHA-256 in assets/PresentMon.sha256' }
     $source="https://raw.githubusercontent.com/GameTechDev/PresentMon/v$version"
     $pm=(New-Item -ItemType Directory -Path (Join-Path $out 'PresentMon') -Force).FullName
     $cache=(New-Item -ItemType Directory -Path "target/PresentMon/$version" -Force).FullName
     foreach ($file in @(
-        @{Name="PresentMon-$version-x64.exe"; Base="https://github.com/GameTechDev/PresentMon/releases/download/v$version"; Hash='809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A'}
+        @{Name="PresentMon-$version-x64.exe"; Base="https://github.com/GameTechDev/PresentMon/releases/download/v$version"; Hash=$presentMonHash}
         @{Name="LICENSE.txt"; Base=$source; Hash='4C949341B1893C8C6AD82F7FB4EEDF622CD1FD9C22A9AF8F19B2DAC19D1947B6'}
         @{Name="THIRD_PARTY.txt"; Base=$source; Hash='E039937F1A2FC2EB8F24A25B4229551A5A8056026D2DA878507E20269EB56267'}
     )) {
