@@ -462,9 +462,13 @@ impl Game {
             .parent()
             .unwrap()
             .join(r"PresentMon\PresentMon-2.6.1-x64.exe");
+        const PRESENTMON_SHA256: [u8; 32] = [
+            0x80, 0x9C, 0x33, 0x96, 0x27, 0x13, 0x6C, 0xB6, 0x18, 0xB1, 0xC7, 0x02, 0xA3, 0x30,
+            0x04, 0x56, 0x14, 0xD9, 0x0B, 0xED, 0x42, 0xA9, 0xA4, 0xC7, 0x4F, 0x0D, 0x81, 0x7D,
+            0x81, 0x42, 0x84, 0x5A,
+        ];
         ensure!(
-            format!("{:X}", Sha256::digest(fs::read(&tool)?))
-                == "809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A",
+            Sha256::digest(fs::read(&tool)?) == PRESENTMON_SHA256,
             "PresentMon hash mismatch"
         );
         let session = format!("DesktopTwin_{}", nonce());
