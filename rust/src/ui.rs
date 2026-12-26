@@ -59,6 +59,9 @@ struct Visual {
     actions: Vec<(u32, String, bool)>,
     hits: Vec<(RECT, u32)>,
     start: RECT,
+    copy: RECT,
+    detail: String,
+    note: String,
     hover: u32,
 }
 pub fn dpi(h: HWND, n: i32) -> i32 {
@@ -197,48 +200,68 @@ unsafe fn paint(h: HWND, bar: bool) {
         } else {
             fill(dc, &full, 0x19120e);
             let mid = width / 2;
-            let y = (height + dp(48)) / 2;
-            let center = |dy, ht| rect4(dp(20), y + dp(dy), width - dp(40), dp(ht));
-            if height > dp(355) {
+            let spacious = height >= dp(480);
+            let y = (height + dp(50)) / 2;
+            let center = |dy, ht| rect4(dp(16), y + dp(dy), width - dp(32), dp(ht));
+            if spacious {
                 let ico = LoadImageW(
                     GetModuleHandleW(null()),
                     1 as _,
                     IMAGE_ICON,
-                    dp(72),
-                    dp(72),
+                    dp(60),
+                    dp(60),
                     LR_SHARED,
                 );
                 DrawIconEx(
                     dc,
-                    mid - dp(36),
-                    y - dp(144),
+                    mid - dp(30),
+                    y - dp(164),
                     ico,
-                    dp(72),
-                    dp(72),
+                    dp(60),
+                    dp(60),
                     0,
                     null_mut(),
                     DI_NORMAL,
                 );
             }
-            txt(
-                dc,
-                &tr("Main.Title"),
-                dp(29),
-                650,
-                0xf8f5ee,
-                center(-57, 42),
-                DT_CENTER,
-            );
+            let title_top = if spacious { -88 } else { -72 };
             txt(
                 dc,
                 &v.status,
-                dp(14),
-                400,
-                0xbfb4a8,
-                center(-10, 28),
+                dp(if v.status.chars().count() > 20 {
+                    16
+                } else {
+                    24
+                }),
+                650,
+                0xf8f5ee,
+                center(title_top, 36),
                 DT_CENTER,
             );
-            v.start = rect4(mid - dp(100), y + dp(39), dp(200), dp(46));
+            if spacious && width >= dp(610) {
+                txt(
+                    dc,
+                    &v.note,
+                    dp(13),
+                    400,
+                    0xbfb4a8,
+                    center(-46, 25),
+                    DT_CENTER,
+                );
+            }
+            let info_width = dp(432).min(width - dp(36));
+            let info = rect4(
+                mid - info_width / 2,
+                y + dp(if spacious { -3 } else { -28 }),
+                info_width,
+                dp(40),
+            );
+            round(dc, &info, 0x29211b, dp(14));
+            txt(dc, &v.detail, dp(13), 400, 0xded1c2, info, DT_CENTER);
+            let start_y = y + dp(if spacious { 61 } else { 25 });
+            let bx = if v.ready { mid - dp(166) } else { mid - dp(86) };
+            v.start = rect4(bx, start_y, dp(172), dp(42));
+            v.copy = RECT::default();
             round(
                 dc,
                 &v.start,
@@ -247,7 +270,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                 } else {
                     0x504740
                 },
-                dp(16),
+                dp(15),
             );
             txt(
                 dc,
@@ -262,13 +285,42 @@ unsafe fn paint(h: HWND, bar: bool) {
                 v.start,
                 DT_CENTER,
             );
-            if height > dp(350) {
+            if v.ready {
+                v.copy = rect4(mid + dp(18), start_y, dp(148), dp(42));
+                round(
+                    dc,
+                    &v.copy,
+                    if v.hover == COPY { 0x493a31 } else { 0x302721 },
+                    dp(15),
+                );
+                txt(
+                    dc,
+                    &tr("Startup.CopyDiagnostics"),
+                    dp(14),
+                    500,
+                    0xf1e4d8,
+                    v.copy,
+                    DT_CENTER,
+                )
+            }
+            if height >= dp(555) && width >= dp(605) {
+                txt(
+                    dc,
+                    &tr("Startup.Hint.FirstLogin"),
+                    dp(12),
+                    400,
+                    0xae9e91,
+                    center(127, 24),
+                    DT_CENTER,
+                )
+            }
+            if height > dp(340) {
                 txt(
                     dc,
                     &tr("Startup.Hint.Close"),
                     dp(12),
                     400,
-                    0x9e9288,
+                    0xafa297,
                     rect4(dp(12), height - dp(41), width - dp(24), dp(30)),
                     DT_CENTER,
                 )
@@ -288,6 +340,8 @@ fn hit(bar: bool, p: POINT) -> u32 {
                 .iter()
                 .find(|(r, _)| PtInRect(r, p) != 0)
                 .map_or(0, |x| x.1)
+        } else if !v.live && v.ready && PtInRect(&v.copy, p) != 0 {
+            COPY
         } else if !v.live && v.ready && PtInRect(&v.start, p) != 0 {
             START
         } else {
@@ -349,7 +403,11 @@ pub fn update(
                 "Main.Audio.Unmute"
             } else {
                 "Main.Audio.Mute"
-            }),
+            })
+            .split(['，', ',', '；'])
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
             a.audio_muted,
         ),
         (
@@ -365,6 +423,43 @@ pub fn update(
     ]);
     PAINT.with_borrow_mut(|v| {
         v.status = status;
+        if !live {
+            let child_id = child().ok().flatten();
+            let feature = match enabled() {
+                Ok(true) => "已启用",
+                Ok(false) => "未启用",
+                Err(_) => "未知",
+            };
+            let item = child_id.map_or_else(
+                || tr("Main.Session.None"),
+                |id| tr("Main.Session.Number").replace("{0}", &id.to_string()),
+            );
+            let rdp = if ready {
+                "Main.Rdp.NotConnected"
+            } else {
+                "Main.Rdp.Connecting"
+            };
+            v.detail = format!(
+                "{}    ·    {}    ·    Child Sessions {}",
+                tr(rdp),
+                item,
+                feature
+            );
+            v.note = tr(if !ready {
+                "Main.Status.Connecting.Description"
+            } else if child_id.is_some() {
+                "Main.Status.Started.Description"
+            } else {
+                "Main.Status.Description"
+            });
+            if ready && (v.status.is_empty() || v.status == tr("Main.Status.NotStarted")) {
+                v.status = tr(if child_id.is_some() {
+                    "Main.Status.Started"
+                } else {
+                    "Main.Status.NotStarted"
+                });
+            }
+        }
         v.actions = items;
         v.live = live;
         v.ready = ready

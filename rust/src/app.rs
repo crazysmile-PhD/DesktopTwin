@@ -117,6 +117,9 @@ impl App {
         )
     }
     fn refresh(&self) {
+        if self.agent {
+            return;
+        }
         let live = self.phase == Phase::Live;
         let (x, y) = self.cfg.session.size();
         let label = if live {
@@ -399,7 +402,10 @@ impl App {
         self.phase = Phase::Closing;
         self.closing_id = id;
         self.rdp.disconnect();
-        self.announce(tr("Main.Status.Closing.LoggingOff"));
+        self.announce(id.map_or_else(
+            || tr("Main.Status.Closing"),
+            |session| tr("Main.Status.Closing.LoggingOff").replace("{0}", &session.to_string()),
+        ));
         let epoch = self.epoch;
         let m = self.mail.clone();
         self.timer(7, 15000);
@@ -1130,7 +1136,11 @@ impl App {
                 self.announce(s)
             }
             Event::Report(s) => {
-                self.announce(String::new());
+                self.announce(if self.phase == Phase::Failure {
+                    self.error.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                });
                 crate::diag::show(self.h, &s, self.mail.clone())?;
                 self.poll()
             }
@@ -1165,7 +1175,19 @@ impl App {
                             .get("ExtendedDisconnectReason")
                             .map(|v| v.int())
                             .unwrap_or(0);
-                        let text = format!("RDP {kind} · {a} / {detail}");
+                        let text = if a == 2055 {
+                            format!(
+                                "RDP 登录失败（2055，扩展原因 {detail}），请检查 Windows 登录环境。"
+                            )
+                        } else {
+                            let reason = self
+                                .rdp
+                                .c
+                                .call("GetErrorDescription", &mut [a.into(), detail.into()])
+                                .map(|v| v.text())
+                                .unwrap_or_default();
+                            format!("RDP 连接失败（{a}，扩展原因 {detail}）{reason}")
+                        };
                         if self.phase == Phase::Live {
                             self.fail(text)
                         } else if self.phase == Phase::Drain {
