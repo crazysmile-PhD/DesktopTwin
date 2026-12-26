@@ -40,3 +40,34 @@ try{
 }
 Get-FileHash ./dist/*.exe | Select-Object @{n='file';e={Split-Path -Leaf $_.Path}},Hash | Export-Csv "$out/hashes.csv"
 Write-Host 'Portable GUI and automation client passed on a fresh desktop'
+$PSNativeCommandUseErrorActionPreference = $false
+$scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('fps-' + [guid]::NewGuid().ToString('N')))).FullName
+$cli = Join-Path $scratch 'FrameRecorder.exe'
+Copy-Item -LiteralPath ./dist/DesktopTwin.FrameRecorder.exe -Destination $cli
+function Invoke-RecorderTest([string]$Path, [int]$Code, [string[]]$Arguments) {
+    $lines = @(& $Path @Arguments)
+    if ($LASTEXITCODE -ne $Code -or $lines.Count -ne 1) { throw "Unexpected exit code or output ($LASTEXITCODE) $lines" }
+    $reply = $lines[0] | ConvertFrom-Json
+    if ($reply.ok -ne ($Code -eq 0)) { throw "Unexpected result $lines" }
+    if ($Code -ne 0 -and !$reply.error) { throw 'Failure lacked a reason.' }
+    return $reply
+}
+    $invalidCases = @(
+        @('--seconds','0'), @('--seconds','3601'), @('--seconds','0.5'), @('--seconds','1','--seconds','2'),
+        @('--process','C:\test.exe'), @('--process','*'), @('--process','.exe'), @('--out','--seconds'),
+        @('--command','connect'), @('--out'),
+        @('--game'), @('--game','C:\test.exe'), @('--game','*.exe'), @('--game','.exe'),
+        @('--game','a.exe','--game','b.exe'), @('--game-pid'), @('--game-pid','0'), @('--game-pid','-1'),
+        @('--game-pid','3.5'), @('--game-pid','2147483648'), @('--game-pid','42','--game-pid','42'),
+        @('--game','a.exe','--game-pid','42'), @('--process','a','--game','b.exe'),
+        @('--game-pid','42','--process','a'), @('--list','--seconds','2'), @('--list','--list')
+    )
+    foreach ($invalid in $invalidCases) {
+        $null = Invoke-RecorderTest $cli 2 $invalid
+    }
+    $logs = @(Get-ChildItem -LiteralPath (Join-Path $scratch 'FPS') -Filter '*.json')
+    if ($logs.Count -ne $invalidCases.Count) { throw 'Argument failures must write distinct logs next to the executable.' }
+
+
+Write-Host "FrameRecorder passed $($invalidCases.Count) original CLI rejection and report cases"
+$global:LASTEXITCODE=0

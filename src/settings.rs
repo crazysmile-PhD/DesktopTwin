@@ -306,7 +306,10 @@ mod tests {
     fn i18n() {
         let mut m = HashMap::new();
         parse(&mut m, TEMPLATE);
-        assert_eq!(m.len(), 407);
+        assert_eq!(m.len(), 410);
+        for key in ["main.quickopen", "menu.quickopenadmin", "menu.lastissue"] {
+            assert!(m.get(key).is_some_and(|text| !text.is_empty()));
+        }
         parse(&mut m, "main.TITLE= Test\\n1\nMAIN.Title=");
         assert_eq!(m["main.title"], " Test\n1");
     }

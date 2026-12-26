@@ -179,7 +179,7 @@ fn working(id: u32, process: &str) -> String {
     let mut pids = vec![];
     let mut mem = vec![];
     for (pid, name) in processes(id).unwrap_or_default() {
-        if !name.eq_ignore_ascii_case(stem(process)) {
+        if !name.eq_ignore_ascii_case(process) {
             continue;
         }
         unsafe {
@@ -279,6 +279,21 @@ impl Frames {
         out
     }
 }
+fn trace_lost(input: impl BufRead) -> io::Result<bool> {
+    let mut lost = false;
+    for line in input.split(b'\n') {
+        let data = line?;
+        let s = String::from_utf8_lossy(&data);
+        lost |= [
+            "ETW buffers were lost",
+            "ETW events were lost",
+            "overflowed present events",
+        ]
+        .iter()
+        .any(|m| s.contains(m));
+    }
+    Ok(lost)
+}
 struct Game {
     pid: u32,
     id: u32,
@@ -287,6 +302,7 @@ struct Game {
     created: String,
     task: std::process::Child,
     reader: Option<thread::JoinHandle<Result<Frames>>>,
+    lost: Option<thread::JoinHandle<io::Result<bool>>>,
     tool: PathBuf,
     session: String,
 }
@@ -298,11 +314,12 @@ impl Game {
                 if req > 0 {
                     req == *pid
                 } else {
-                    name.eq_ignore_ascii_case(stem(game))
+                    name.eq_ignore_ascii_case(game)
                 }
             })
             .collect();
-        ensure!(choices.len() == 1, "expected one matching game");
+        ensure!(!choices.is_empty(), "notFound");
+        ensure!(choices.len() == 1, "ambiguous");
         let (pid, name) = choices.into_iter().next().unwrap();
         let alive = Handle::process(pid).ok();
         let created = if alive.is_none() {
@@ -337,8 +354,10 @@ impl Game {
                 "--terminate_after_timed",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
+        let stderr = task.stderr.take().unwrap();
+        let lost = thread::spawn(move || trace_lost(BufReader::new(stderr)));
         let pipe = task.stdout.take().unwrap();
         let reader = thread::spawn(move || {
             let mut f = Frames::default();
@@ -356,6 +375,7 @@ impl Game {
             created,
             task,
             reader: Some(reader),
+            lost: Some(lost),
             tool,
             session,
         })
@@ -387,6 +407,15 @@ impl Game {
             .unwrap()
             .join()
             .map_err(|_| anyhow!("trace reader"))??;
+        ensure!(
+            !self
+                .lost
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| anyhow!("traceUnavailable"))??,
+            "traceLost"
+        );
         ensure!(trace.cols.is_some(), "missingTrace");
         Ok(trace.counts(rows))
     }
@@ -432,12 +461,33 @@ impl Opt {
                 continue;
             }
             let v = it.next().context("missing value")?;
-            ensure!(!v.trim().is_empty());
+            ensure!(
+                !v.trim().is_empty() && !v.starts_with("--"),
+                "missing value for {k}"
+            );
+            if k == "--seconds" || k == "--game-pid" {
+                ensure!(
+                    v.bytes().all(|b| b.is_ascii_digit()),
+                    "expected positive integer for {k}"
+                );
+            }
+            if k == "--game" || k == "--process" {
+                let name = stem(v);
+                ensure!(
+                    !name.is_empty()
+                        && name.trim() == name
+                        && !name.ends_with('.')
+                        && name.encode_utf16().count() <= 255
+                        && !name.chars().any(|c| c.is_control())
+                        && !name.contains(['/', ':', '\\', '*', '?', '<', '>', '|', '"']),
+                    "expected executable name for {k}"
+                );
+            }
             match k.as_str() {
                 "--seconds" => opt.seconds = v.parse()?,
                 "--out" => opt.out = v.into(),
-                "--game" => opt.game = v.to_owned(),
-                "--process" => opt.process = v.to_owned(),
+                "--game" => opt.game = stem(v).to_owned(),
+                "--process" => opt.process = stem(v).to_owned(),
                 "--game-pid" => {
                     opt.pid = v.parse()?;
                     ensure!(opt.pid > 0 && opt.pid <= i32::MAX as u32)
@@ -454,9 +504,6 @@ impl Opt {
                     <= 1,
             "incompatible options"
         );
-        for s in [&opt.game, &opt.process] {
-            ensure!(!s.contains(['/', ':', '\\', '*', '?']))
-        }
         ensure!(!opt.out.to_string_lossy().starts_with(r"\\"));
         Ok(opt)
     }
@@ -544,7 +591,11 @@ impl Opt {
                         if failure.is_empty() {
                             "noFrames"
                         } else {
-                            "unavailable"
+                            match failure.as_str() {
+                                "notFound" | "ambiguous" | "traceLost" | "exited"
+                                | "gameChanged" | "missingTrace" => failure.as_str(),
+                                _ => "traceUnavailable",
+                            }
                         }
                     )?,
                 }
@@ -591,19 +642,56 @@ impl Opt {
     }
 }
 pub fn run(args: &[String]) -> i32 {
+    let mut dir = Some(exe().parent().unwrap().join("FPS"));
     let (code, v) = match Opt::parse(args) {
-        Err(e) => (2, json!({"ok":false,"error":e.to_string()})),
-        Ok(opt) => match opt.record() {
-            Ok(v) => ((v["ok"] != true) as i32, v),
-            Err(e) => (1, json!({"ok":false,"error":format!("{e:#}")})),
-        },
+        Err(e) => (
+            2,
+            json!({"ok":false,"error":e.to_string(),"utc":stamp(true),"sampleCount":0}),
+        ),
+        Ok(opt) => {
+            dir = (!opt.list).then(|| opt.out.clone());
+            match opt.record() {
+                Ok(v) => {
+                    dir = None;
+                    ((v["ok"] != true) as i32, v)
+                }
+                Err(e) => (
+                    1,
+                    json!({"ok":false,"error":format!("{e:#}"),"utc":stamp(true),"sampleCount":0}),
+                ),
+            }
+        }
     };
+    if let Some(dir) = dir {
+        let persist = || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            let file = dir.join(format!(
+                "DesktopTwin-{}-{}.json",
+                stamp(true).replace(':', "-"),
+                nonce()
+            ));
+            serde_json::to_writer(fs::File::create_new(file)?, &v)?;
+            Ok(())
+        };
+        if let Err(e) = persist() {
+            println!(
+                "{}",
+                json!({"ok":false,"error":format!("Could not save report · {e}"),"recording":v})
+            );
+            return code.max(1);
+        }
+    }
     println!("{v}");
     code
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn etw_reports_loss() {
+        assert!(trace_lost(&b"normal\n2 ETW events were lost\nmore\n"[..]).unwrap());
+        assert!(!trace_lost(&b"normal\n"[..]).unwrap());
+    }
     #[test]
     fn intervals() {
         let mut f = Frames::default();
