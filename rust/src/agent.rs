@@ -422,3 +422,19 @@ mod tests {
         }
     }
 }
+
+pub fn cursor_state() -> Json {
+    unsafe {
+        let pt = cursor();
+        let mut clip: RECT = zeroed();
+        let bounds = (GetClipCursor(&mut clip) != 0).then(
+            || json!({"left":clip.left,"top":clip.top,"right":clip.right,"bottom":clip.bottom}),
+        );
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as _,
+            ..Default::default()
+        };
+        let visible = (GetCursorInfo(&mut info) != 0).then_some(info.flags & 1 != 0);
+        json!({"x":pt.x,"y":pt.y,"captureWindow":GetCapture() as isize,"clip":bounds,"visible":visible})
+    }
+}

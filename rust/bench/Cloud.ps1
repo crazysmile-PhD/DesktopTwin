@@ -11,7 +11,7 @@ $workload=(Resolve-Path "$PSScriptRoot/Workload.exe").Path
 $bin=(Resolve-Path "$PSScriptRoot/../rust-agent/DesktopTwin-AI.exe").Path
 $reg='HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations'
 $name='DWMFRAMEINTERVAL'
-$old=Get-ItemPropertyValue -LiteralPath $reg -Name $name -ErrorAction SilentlyContinue
+$old=(Get-Item -LiteralPath $reg).GetValue($name,$null)
 $probe=& $bin --probe | ConvertFrom-Json
 if($LASTEXITCODE -or $null -eq $probe -or $null -ne $probe.child){throw 'No fresh RDP environment'}
 $envinfo=[ordered]@{
@@ -22,6 +22,7 @@ $envinfo=[ordered]@{
   mstscax=(Get-Item "$env:windir/System32/mstscax.dll").VersionInfo.FileVersion
   before=$probe;originalFrameInterval=$old;testFrameInterval=15
 }
+Write-Host "Interactive user session $($envinfo.sessionId)"
 $envinfo | ConvertTo-Json -Depth 4 | Tee-Object -FilePath "$folder/environment.json"
 $enabledHere=$false
 $wrote=$false
@@ -48,6 +49,7 @@ try{
      }
   }
   $global:LASTEXITCODE=0
+  $script:LASTEXITCODE=0
 } finally{
   if($wrote -and (Get-ItemPropertyValue -LiteralPath $reg -Name $name) -eq 15){
     if($null -eq $old){Remove-ItemProperty -LiteralPath $reg -Name $name}

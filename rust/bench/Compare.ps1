@@ -42,6 +42,7 @@ foreach($v in $plan){
     $index++
     Wait-Clean
     $sid=$null
+    $active=$null
     $opened=$null
     $line=$null
     $tag=('{0:d2}-{1}' -f $index,$v)

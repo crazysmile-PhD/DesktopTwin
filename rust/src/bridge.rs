@@ -177,18 +177,20 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
                 let raw = p.recv(4096, Some(deadline))?;
                 let mut q = json!({});
                 for (k, v) in raw.as_object().context("invalid request")? {
-                    q[k.to_ascii_lowercase()] = v.clone()
+                    let key = k.to_ascii_lowercase();
+                    ensure!(q.get(&key).is_none(), "Duplicate field");
+                    q[key] = v.clone()
                 }
+                crate::protocol::validate(&q, agent)?;
                 let (tx, rx) = mpsc::sync_channel(1);
-                mail.post(Event::Reply(q.clone(), tx, deadline));
+                let closing = agent && q["command"] == "exit";
+                let token = closing.then(|| fstr(&q, "exittoken"));
+                mail.post(Event::Reply(q, tx, deadline));
                 let value = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
                     .map_err(|e| anyhow!(e))?;
-                if agent && q["command"] == "exit" {
-                    exit = Some((
-                        fstr(&q, "exittoken"),
-                        value["sessionId"].as_u64().map(|x| x as u32),
-                    ))
+                if let Some(token) = token {
+                    exit = Some((token, value["sessionId"].as_u64().map(|x| x as u32)))
                 }
                 Ok(value)
             })();
@@ -196,7 +198,11 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
                 Ok(v) => json!({"ok":true,"result":v}),
                 Err(e) => json!({"ok":false,"error":format!("{e:#}")}),
             };
-            if p.send(&msg, deadline).is_ok() && p.read(&mut [0], Some(deadline)).is_ok() {
+            let mut ack = [0];
+            if p.send(&msg, deadline).is_ok()
+                && p.read(&mut ack, Some(deadline)).is_ok()
+                && ack == [1]
+            {
                 if let Some((tok, s)) = exit {
                     mail.post(Event::Exit(tok, s));
                 }

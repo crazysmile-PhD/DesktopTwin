@@ -318,7 +318,7 @@ impl Input {
     pub fn status(&self) -> Json {
         let q = self.sig.q.lock().unwrap();
         let a = &q.reply;
-        json!({"ready":q.ready,"captured":self.captured,"rawMoves":self.raw,"nativeClicks":self.clicks,"nativeKeys":self.native_keys,"capturePolling":self.polling,"status":{"sessionId":get(a,0),"foregroundPid":get(a,4),"cursorVisible":get(a,8)==1,"cursorX":get(a,12),"cursorY":get(a,16),"injectedMoves":i64::from_le_bytes(a[20..28].try_into().unwrap()),"heldCount":get(a,32),"sequence":q.seq}})
+        json!({"ready":q.ready,"captured":self.captured,"rawMoves":self.raw,"nativeClicks":self.clicks,"nativeKeys":self.native_keys,"capturePolling":self.polling,"failure":null,"status":{"sessionId":get(a,0),"foregroundPid":get(a,4),"cursorVisible":get(a,8)==1,"cursorX":get(a,12),"cursorY":get(a,16),"injectedMoves":i64::from_le_bytes(a[20..28].try_into().unwrap()),"heldCount":get(a,32),"sequence":q.seq}})
     }
     pub fn send(&self, p: Packet) -> bool {
         let mut q = self.sig.q.lock().unwrap();
@@ -593,6 +593,10 @@ mod tests {
     }
 }
 impl Input {
+    pub fn visible_cursor(&self) -> bool {
+        let q = self.sig.q.lock().unwrap();
+        q.ready && q.seq > 0 && get(&q.reply, 8) == 1
+    }
     pub fn diagnostic_ready(&self) -> bool {
         self.sig.q.lock().unwrap().ready
     }

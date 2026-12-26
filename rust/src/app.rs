@@ -52,6 +52,12 @@ struct App {
     launching: bool,
     closing_id: Option<u32>,
 }
+struct AltRelease;
+impl Drop for AltRelease {
+    fn drop(&mut self) {
+        let _ = agent::send(&[agent::key(0, 0x38, 10)]);
+    }
+}
 impl App {
     fn timer(&self, id: usize, delay: u32) {
         unsafe {
@@ -751,7 +757,9 @@ impl App {
             self.reported = id;
             self.token = nonce()
         }
-        let logged = self.phase == Phase::Live && id.is_some() && id == self.session;
+        let connected = self.rdp.state();
+        let logged =
+            self.phase == Phase::Live && id.is_some() && id == self.session && connected == 1;
         let status = match self.phase {
             Phase::Closing => "closing",
             Phase::Failure => "error",
@@ -765,12 +773,17 @@ impl App {
             .try_lock()
             .ok()
             .is_some_and(|p| p.as_ref().is_some_and(|p| p.process.alive()));
-        let p = agent::cursor();
+        // Agent clients only need the compact response used by the original protocol.
+        if self.agent {
+            return Ok(
+                json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":self.token,"connected":connected,"loggedIn":logged && connected==1,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready}),
+            );
+        }
         let f = unsafe { GetFocus() };
         let v = self.rdp.h;
         let (x, y) = self.rdp.reported.unwrap_or(self.cfg.session.size());
         Ok(
-            json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":if self.agent{&self.token}else{""},"connected":self.rdp.state(),"loggedIn":logged,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"foreground":self.focus(),"window":agent::bounds(rect(self.h)),"surface":agent::bounds(rect(v)),"desktop":{"width":x,"height":y},"relativeRequested":self.cfg.session.relative_mouse_mode,"nativeAbsoluteResetAccepted":self.rdp.abs,"sessionInput":self.input.as_ref().map(Input::status).unwrap_or(json!({"ready":false,"captured":false,"capturePolling":false,"rawMoves":0,"status":null})),"inputFocused":f==v||unsafe{IsChild(v,f)!=0},"cursor":{"x":p.x,"y":p.y}}),
+            json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":if self.agent{&self.token}else{""},"connected":connected,"loggedIn":logged,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"foreground":self.focus(),"window":agent::bounds(rect(self.h)),"surface":agent::bounds(rect(v)),"desktop":{"width":x,"height":y},"relativeRequested":self.cfg.session.relative_mouse_mode,"nativeAbsoluteResetAccepted":self.rdp.abs,"sessionInput":self.input.as_ref().map(Input::status).unwrap_or(json!({"ready":false,"captured":false,"capturePolling":false,"rawMoves":0,"nativeClicks":0,"nativeKeys":0,"failure":null,"status":null})),"inputFocused":f==v||unsafe{IsChild(v,f)!=0},"cursor":agent::cursor_state()}),
         )
     }
     fn request(
@@ -909,6 +922,36 @@ impl App {
                 ensure!((0..=1000).contains(&hold));
                 let send = agent::send;
                 let key = agent::key;
+                let alt = q["alt"] == true
+                    && matches!(cmd.as_str(), "key" | "mouse" | "click")
+                    && !fstr(&q, "key").eq_ignore_ascii_case("ALT");
+                let _modifier = if alt {
+                    send(&[key(0, 0x38, 8)])?;
+                    let guard = AltRelease;
+                    if self.input.as_ref().is_some_and(Input::diagnostic_ready) {
+                        let end = Instant::now() + ms(1200);
+                        loop {
+                            self.control_wait(20)?;
+                            if self
+                                .input
+                                .as_ref()
+                                .is_some_and(|i| !i.captured && i.visible_cursor())
+                            {
+                                break;
+                            }
+                            ensure!(
+                                Instant::now() < end,
+                                "The game did not release its cursor for Alt"
+                            )
+                        }
+                    } else {
+                        self.control_wait(200)?
+                    }
+                    self.require_focus()?;
+                    Some(guard)
+                } else {
+                    None
+                };
                 let r = rect(self.rdp.h);
                 match cmd.as_str() {
                     "probe_focus" => unsafe {
@@ -941,8 +984,9 @@ impl App {
                     },
                     "release_mouse" => {
                         send(&[key(17, 0, 0), key(18, 0, 0)])?;
-                        pause(hold as _);
-                        send(&[key(18, 0, 2), key(17, 0, 2)])?
+                        let result = self.control_wait(hold as _);
+                        send(&[key(18, 0, 2), key(17, 0, 2)])?;
+                        result?
                     }
                     "mouse" => {
                         ensure!(x.unsigned_abs() <= 500 && y.unsigned_abs() <= 500);
@@ -951,8 +995,14 @@ impl App {
                             .as_ref()
                             .is_some_and(|i| i.captured && i.send(Packet(1, x, y)))
                         {
-                            ensure!(unsafe { PtInRect(&r, agent::cursor()) != 0 });
-                            send(&[agent::mouse(x, y, 1, 0)])?
+                            let at = agent::cursor();
+                            ensure!(unsafe { PtInRect(&r, at) != 0 });
+                            send(&[agent::mouse(
+                                x.clamp(r.left - at.x, r.right - 1 - at.x),
+                                y.clamp(r.top - at.y, r.bottom - 1 - at.y),
+                                1,
+                                0,
+                            )])?
                         }
                     }
                     "key" => {
@@ -980,34 +1030,33 @@ impl App {
                             ensure!(i.diagnostic(Packet(3, scan, 0)))
                         } else {
                             send(&[key(0, scan as _, 8)])?;
-                            pause(hold as _);
-                            send(&[key(0, scan as _, 10)])?
+                            let result = self.control_wait(hold as _);
+                            send(&[key(0, scan as _, 10)])?;
+                            result?
                         }
                     }
                     "click" => {
                         ensure!(x >= 0 && x < r.right - r.left && y >= 0 && y < r.bottom - r.top);
-                        let alt = q["alt"] == true;
-                        if alt {
-                            self.release();
-                            send(&[key(18, 0, 0)])?;
-                        }
-                        let result = (|| -> Result<()> {
-                            if alt {
-                                pause(120)
-                            }
-                            self.require_focus()?;
+                        if let Some(i) = self.input.as_ref().filter(|i| i.captured) {
+                            ensure!(
+                                i.send(Packet(2, 1, 1)) && i.send(Packet(2, 1, 0)),
+                                "Input channel closed"
+                            );
+                        } else {
                             unsafe { yes(SetCursorPos(r.left + x, r.top + y))? }
-                            pause(35);
+                            self.control_wait(150)?;
                             self.require_focus()?;
+                            let p = agent::cursor();
+                            ensure!(
+                                unsafe { PtInRect(&r, p) != 0 },
+                                "Cursor left the RDP surface"
+                            );
                             send(&[agent::button(1, true)])?;
-                            pause(hold as _);
-                            send(&[agent::button(1, false)])
-                        })();
-                        if alt {
-                            let _ = send(&[key(18, 0, 2)]);
-                            self.poll()
+                            let result = self.control_wait(hold as _);
+                            send(&[agent::button(1, false)])?;
+                            result?;
+                            self.control_wait(250)?;
                         }
-                        result?
                     }
                     _ => bail!("unknown command"),
                 };
@@ -1016,11 +1065,45 @@ impl App {
         }
         Ok(Some(json!({"accepted":true})))
     }
+    // Deliver synthetic input to ActiveX while the command is in progress.
+    // Avoid dispatching reentrant control requests or queued window actions.
+    fn control_wait(&mut self, duration: u64) -> Result<()> {
+        let end = Instant::now() + ms(duration);
+        loop {
+            ensure!(self.focus(), "Focus changed");
+            unsafe {
+                let mut message: MSG = zeroed();
+                for (min, max) in [
+                    (WM_KEYDOWN, WM_SYSKEYUP),
+                    (WM_MOUSEMOVE, WM_MOUSEHWHEEL),
+                    (WM_INPUT, WM_INPUT),
+                ] {
+                    for _ in 0..32 {
+                        if PeekMessageW(&mut message, self.h, min, max, PM_REMOVE) == 0 {
+                            break;
+                        }
+                        if message.message == WM_QUIT {
+                            PostQuitMessage(message.wParam as _);
+                            bail!("Closing")
+                        }
+                        self.msg(&message)?
+                    }
+                }
+            }
+            self.poll();
+            let remember = end.saturating_duration_since(Instant::now());
+            if remember.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(remember.min(ms(12)))
+        }
+    }
     fn require_focus(&self) -> Result<()> {
         self.require(true)?;
         let f = unsafe { GetFocus() };
         ensure!(
-            self.focus() && (f == self.rdp.h || unsafe { IsChild(self.rdp.h, f) != 0 }),
+            self.focus()
+                && (f == self.rdp.h || unsafe { IsChild(self.rdp.h, f) != 0 } || self.rdp.focus()),
             "RDP input needs foreground focus"
         );
         Ok(())

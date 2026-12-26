@@ -45,7 +45,11 @@ pub fn start(a: &[String]) -> Result<()> {
         id,
         exe().to_str().unwrap(),
         &format!("--pattern {id} {name} {period}"),
-        false,
+        // The hosted VM's runner account may have no standard token. Only
+        // the fixed synthetic workload, on a hosted VM, may use its own elevation.
+        elevated()
+            && env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"),
         &AtomicBool::new(true),
     )?;
     println!("{result}");

@@ -9,6 +9,7 @@ use common::*;
 mod agent;
 mod guard;
 mod input;
+mod protocol;
 fn probe() -> Result<Json> {
     let _apt = com::Apartment::new()?;
     let h = unsafe {
