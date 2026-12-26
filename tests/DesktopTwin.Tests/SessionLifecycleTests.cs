@@ -421,6 +421,35 @@ public sealed class SessionLifecycleTests
     }
 
     [Fact]
+    public async Task SettingsWaitForTheNextStartWhileLogoffIsUnresolved()
+    {
+        using var rig = new SessionTestRig();
+        rig.Platform.SessionId = 17;
+        var native = new TaskCompletionSource<uint?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Platform.LogoffRequest = native.Task;
+        var logoff = rig.Service.LogoffAndHideAsync();
+        rig.Advance(TimeSpan.FromSeconds(15));
+        await Assert.ThrowsAsync<TimeoutException>(() => logoff);
+
+        Assert.False(rig.Service.SetAudioMuted(true));
+        native.SetResult(17);
+        Assert.False(rig.Service.SetSendSystemShortcutsToRemote(false));
+        Assert.True(rig.Service.SetDesktopSize(1280, 720));
+        rig.Advance(TimeSpan.FromMinutes(2));
+        Assert.Empty(rig.View.Client.Connections);
+        Assert.Equal(0, rig.View.Client.DisconnectCalls);
+        Assert.Single(rig.Platform.Logoffs);
+
+        rig.Platform.SessionId = null;
+        var start = rig.Service.StartAsync();
+        Assert.Equal(new Size(1280, 720), Assert.Single(rig.View.Client.Connections));
+        Assert.True(rig.View.Client.AudioMuted);
+        Assert.False(rig.View.Client.RemoteShortcuts);
+        rig.View.Client.Login();
+        await start;
+    }
+
+    [Fact]
     public async Task ExitMayJoinLateAcceptedLogoffWithoutSendingItAgain()
     {
         using var rig = new SessionTestRig();
@@ -567,6 +596,25 @@ public sealed class SessionLifecycleTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => rig.Service.LogoffConfirmedSessionAsync(snapshot));
         Assert.Single(rig.Platform.Logoffs);
         rig.Platform.SessionId = null;
+    }
+
+    [Fact]
+    public async Task QueuedLaunchCannotFollowAReplacementSession()
+    {
+        using var rig = new SessionTestRig();
+        rig.Platform.SessionId = 17;
+        var native = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Platform.Launch = native.Task;
+        var first = rig.Service.LaunchProgramAsync("first.exe", false);
+        var queued = rig.Service.LaunchProgramAsync("queued.exe", true);
+        Assert.False(queued.IsCompleted);
+        rig.Platform.SessionId = 18;
+        native.SetResult();
+        await first;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => queued);
+        Assert.Equal(17u, Assert.Single(rig.Platform.Launches).Session);
+        await rig.Service.LaunchProgramAsync("fresh.exe", false);
+        Assert.Equal(18u, rig.Platform.Launches[1].Session);
     }
 
     [Fact]

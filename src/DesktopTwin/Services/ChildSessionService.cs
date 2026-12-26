@@ -45,7 +45,7 @@ public sealed class ChildSessionService : IDisposable
 
     private readonly record struct SessionViewState(string Text, uint? SessionId, int Connection,
         bool Visible, bool Topmost, bool SmartSizing, bool Shortcuts,
-        bool Muted, bool WatchMode, bool RelativeMouse, DrawingSize Size);
+        bool Muted, bool WatchMode, bool RelativeMouse, DrawingSize Size, RdpSettingChange Reconnecting);
 
     private bool _windowHiddenByUser;
 
@@ -55,6 +55,13 @@ public sealed class ChildSessionService : IDisposable
     private ChildSessionConnectionFailedEventArgs? _lastConnectionFailure;
 
     private RdpSettingChange _pendingRdpSettingChanges;
+
+    private RdpSettingChange ReconnectingSettings =>
+        _connection.IsActive ? _pendingRdpSettingChanges : RdpSettingChange.None;
+
+    internal bool IsAudioReconnectPending => ReconnectingSettings.HasFlag(RdpSettingChange.Audio);
+
+    internal bool IsSystemShortcutsReconnectPending => ReconnectingSettings.HasFlag(RdpSettingChange.SystemShortcuts);
 
     private bool _disposed;
     private string? _lastOperationMessage;
@@ -362,17 +369,11 @@ public sealed class ChildSessionService : IDisposable
 
         DesktopSizeChanged?.Invoke(this, EventArgs.Empty);
 
-        var window = EnsureDesktopWindow();
-        if (window.RdpHost.ConnectedState == 0 && ChildSessionId is null)
-        {
-            RefreshState(Locale.Format("Svc.Status.ResolutionSetNext", width, height));
-            return true;
-        }
-
         ReconnectForRdpSettingChange(
-            window,
+            EnsureDesktopWindow(),
             RdpSettingChange.Resolution,
-            Locale.Format("Svc.Status.ResolutionApplied", width, height));
+            Locale.Format("Svc.Status.ResolutionApplied", width, height),
+            Locale.Format("Svc.Status.ResolutionSetNext", width, height));
         return true;
     }
 
@@ -390,14 +391,13 @@ public sealed class ChildSessionService : IDisposable
         return LaunchProgramCoreAsync(
             launch.TargetPath,
             launch.TargetArguments,
-            launch.RunAsAdministrator,
-            isAutomatic: false);
+            launch.RunAsAdministrator);
     }
 
     public Task LaunchProgramAsync(string executablePath, bool runAsAdministrator)
     {
         ThrowIfDisposed();
-        return LaunchProgramCoreAsync(executablePath, string.Empty, runAsAdministrator, isAutomatic: false);
+        return LaunchProgramCoreAsync(executablePath, string.Empty, runAsAdministrator);
     }
 
     public Task LogoffAndHideAsync(uint? expectedSessionId = null)
@@ -594,7 +594,7 @@ public sealed class ChildSessionService : IDisposable
         var session = _settings.Current.Session;
         var state = new SessionViewState(StatusText, ChildSessionId, ConnectedState, IsDesktopVisible,
             session.Topmost, session.SmartSizing, SendSystemShortcutsToRemote,
-            session.AudioMuted, session.WatchMode, session.RelativeMouseMode, GetDesktopSize(session));
+            session.AudioMuted, session.WatchMode, session.RelativeMouseMode, GetDesktopSize(session), ReconnectingSettings);
         if (_publishedState != state)
         {
             _publishedState = state;
@@ -696,11 +696,12 @@ public sealed class ChildSessionService : IDisposable
         string executablePath,
         string arguments,
         bool runAsAdministrator,
-        bool isAutomatic)
+        uint? automaticSessionId = null)
     {
         var generation = StartGeneration;
         var cancellationToken = SessionCancellationToken;
         if (_sessionClosing) return;
+        var childSessionId = automaticSessionId ?? GetRequiredChildSessionId();
         try
         {
             await _launchSemaphore.WaitAsync(cancellationToken);
@@ -714,10 +715,11 @@ public sealed class ChildSessionService : IDisposable
             if (_disposed || _sessionClosing || generation != StartGeneration) return;
             if (HasUnfinishedLogoff())
                 throw new InvalidOperationException("上一项注销尚未完成，请稍后重试。");
-            var childSessionId = GetRequiredChildSessionId();
+            if (GetRequiredChildSessionId() != childSessionId)
+                throw new InvalidOperationException(Locale.Get("Svc.Error.NewSessionAppeared"));
 
             var fileName = Path.GetFileName(executablePath);
-            RefreshState(isAutomatic
+            RefreshState(automaticSessionId is not null
                 ? Locale.Format("Svc.Status.ReadyAutoLaunching", fileName)
                 : Locale.Format("Svc.Status.Launching", fileName));
             await _platform.LaunchAsync(
@@ -808,13 +810,19 @@ public sealed class ChildSessionService : IDisposable
 
         if (!_autoLaunchPending) return;
         _autoLaunchPending = false;
+        await AutoLaunchAfterLoginAsync(new SessionSnapshot(ChildSessionId, generation));
+    }
+
+    private async Task AutoLaunchAfterLoginAsync(SessionSnapshot login)
+    {
         await Task.Yield();
-        if (_disposed || _sessionClosing || generation != StartGeneration) return;
+        if (_disposed || _sessionClosing || login.Generation != StartGeneration) return;
 
         try
         {
             RefreshState();
-            if (ConnectedState != 1 || ChildSessionId is null) return;
+            if (ConnectedState != 1 || ChildSessionId is not { } currentSessionId
+                || (login.SessionId is { } expected && expected != currentSessionId)) return;
             var launch = _settings.Current.Launch;
             if (!launch.AutoLaunchOnConnect || string.IsNullOrWhiteSpace(launch.TargetPath)) return;
 
@@ -830,11 +838,12 @@ public sealed class ChildSessionService : IDisposable
             }
 
             await LaunchProgramCoreAsync(launch.TargetPath, launch.TargetArguments,
-                launch.RunAsAdministrator, isAutomatic: true);
+                launch.RunAsAdministrator, automaticSessionId: currentSessionId);
         }
         catch (Exception exception) when (IsExpectedChildSessionException(exception))
         {
-            RefreshState(Locale.Format("Svc.Status.AutoLaunchFailed", exception.GetBaseException().Message));
+            if (!_disposed && login.Generation == StartGeneration)
+                RefreshState(Locale.Format("Svc.Status.AutoLaunchFailed", exception.GetBaseException().Message));
         }
     }
 
@@ -926,16 +935,18 @@ public sealed class ChildSessionService : IDisposable
     }
 
     private bool ReconnectForRdpSettingChange(
-        IDesktopSessionView window, RdpSettingChange settingChange, string operationMessage)
+        IDesktopSessionView window, RdpSettingChange settingChange, string operationMessage,
+        string? nextConnectMessage = null)
     {
-        if (_sessionClosing) return false;
         RefreshState();
-        _pendingRdpSettingChanges |= settingChange;
-        if (window.RdpHost.ConnectedState == 0 && ChildSessionId is null && !_connection.IsActive)
+        if (_sessionClosing) return false;
+        if (HasUnfinishedLogoff()
+            || (window.RdpHost.ConnectedState == 0 && ChildSessionId is null && !_connection.IsActive))
         {
-            RefreshState(Locale.Format("Svc.Status.SettingAppliedNextConnect", operationMessage));
+            RefreshState(nextConnectMessage ?? Locale.Format("Svc.Status.SettingAppliedNextConnect", operationMessage));
             return false;
         }
+        _pendingRdpSettingChanges |= settingChange;
         _lastOperationMessage = Locale.Format("Svc.Status.SettingAppliedReconnecting", operationMessage);
         _ = _connection.Start(reconnect: true, settingsChange: true);
         RefreshState();

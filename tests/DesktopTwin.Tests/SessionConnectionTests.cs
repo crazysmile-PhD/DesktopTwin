@@ -192,6 +192,84 @@ public sealed class SessionConnectionTests
     }
 
     [Fact]
+    public async Task ConnectFailureAfterReleasePollingUsesTheSettingsRetryBudget()
+    {
+        using var probe = new Probe { Active = true };
+        var reconnect = probe.Connection.Start(true, settingsChange: true);
+        Assert.Equal(SessionConnectionPhase.WaitingForRelease, probe.Connection.Phase);
+        probe.Active = false;
+        probe.Client.ConnectError = new InvalidOperationException("connect rejected");
+        probe.Advance(.2);
+        Assert.Equal(TimeSpan.FromSeconds(2), Assert.Single(probe.Retries));
+        Assert.Empty(probe.Failures);
+        Assert.False(reconnect.IsCompleted);
+        probe.Client.ConnectError = null;
+        probe.Advance(2);
+        Assert.Equal(2, probe.Client.Connections.Count);
+        probe.Client.Login();
+        await reconnect;
+        Assert.Equal(0, probe.Time.TimerCount);
+    }
+
+    [Fact]
+    public async Task CancellationInsideDisconnectCannotResumeTheCancelledAttempt()
+    {
+        using var probe = new Probe();
+        probe.Client.ConnectedState = 1;
+        probe.Client.ConnectionStateChanged += (_, _) => probe.Connection.Cancel();
+        var cancelled = probe.Connection.Start(true);
+        Assert.True(cancelled.IsCompleted);
+        await cancelled;
+        Assert.Empty(probe.Client.Connections);
+        Assert.False(probe.Connection.IsActive);
+        Assert.Equal(0, probe.Time.TimerCount);
+    }
+
+    [Fact]
+    public async Task ReplacementStartedInsideDisconnectKeepsItsOwnTaskAndDeadline()
+    {
+        using var probe = new Probe();
+        probe.Client.ConnectedState = 1;
+        Task? replacement = null;
+        probe.Client.ConnectionStateChanged += (_, _) =>
+        {
+            if (probe.Client.ConnectedState != 0) return;
+            probe.Connection.Cancel();
+            replacement = probe.Connection.Start(false);
+        };
+        var cancelled = probe.Connection.Start(true);
+        Assert.NotNull(replacement);
+        Assert.NotSame(cancelled, replacement);
+        Assert.True(cancelled.IsCompleted);
+        Assert.False(replacement.IsCompleted);
+        Assert.Equal(SessionConnectionPhase.Connecting, probe.Connection.Phase);
+        probe.Client.Login();
+        await Task.WhenAll(cancelled, replacement);
+        Assert.Single(probe.Client.Connections);
+        Assert.Equal(0, probe.Time.TimerCount);
+    }
+
+    [Fact]
+    public async Task NativeExceptionAfterFailureCallbackCannotCancelTheScheduledRetry()
+    {
+        using var probe = new Probe();
+        probe.Client.OnConnect = () =>
+        {
+            probe.Client.Fail();
+            throw new InvalidOperationException("same failure");
+        };
+        var start = probe.Connection.Start(false);
+        Assert.False(start.IsCompleted);
+        Assert.Single(probe.Retries);
+        Assert.Empty(probe.Failures);
+        probe.Client.OnConnect = probe.Client.Login;
+        probe.Advance(4);
+        await start;
+        Assert.Equal(2, probe.Client.Connections.Count);
+        Assert.Equal(0, probe.Time.TimerCount);
+    }
+
+    [Fact]
     public async Task NativeDisconnectAndPollingErrorsFinishWaitersEvenIfCleanupAlsoFails()
     {
         using var probe = new Probe();
