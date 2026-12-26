@@ -1,0 +1,50 @@
+# DesktopTwin 原生 Rust 版
+
+本目錄是 [DesktopTwin 2933ae82](https://github.com/crazysmile-PhD/DesktopTwin/tree/2933ae82c09fb5fd93f25b63fa63ed3aa5b4423b) 的 Windows x64 移植。GUI、RDP 事件、分身啟動代理、控制通道、相對輸入、環境檢查、設定儲存與幀率記錄器均使用 Rust。直接使用系統的 Win32、ATL、RDP ActiveX、WTS、DWM 和 PDH。使用者介面為原生視窗，沿用原版的簡體中文資源。PowerShell 客戶端沿用原版的協定。遊戲幀率選用 Intel PresentMon。主程式不需要安裝 .NET。
+
+## 執行
+
+1. 將整個執行包解壓至可寫入的本機資料夾。需要有互動式桌面、Windows Child Sessions 和系統 RDP 用戶端控制項。先結束另一個 DesktopTwin 實例。正常啟動 DesktopTwin.exe 時會要求 UAC。程式沿用 %APPDATA%\\DesktopTwin 的設定與日誌，首次試用可先備份 settings.json。
+2. 按「启动并连接」。第一次會詢問是否啟用系統 Child Sessions。分身共用這個帳戶的檔案與電腦資源，沒有虛擬機的隔離。新建分身且有管理權時會嘗試短暫調整全機 WinStations 的 DWMFRAMEINTERVAL 至 15，再由獨立程序回復。這項設定不保證達到 60 FPS。
+3. 在控制中心設定目標路徑、參數、權限、自動啟動、解析度、縮放、全螢幕、置頂、小窗、靜音、觀看模式、遊戲滑鼠與系統組合鍵。變更聲音、組合鍵或桌面尺寸會重連。更動管理員自動啟動目標或參數後需重新授權。
+4. 隱藏仍保留連線。關閉並確認會登出分身並結束其中的程式，請先存檔。診斷頁面的修復、重新啟動和關閉系統功能均涉及系統狀態，使用前請詳閱提示。
+
+## 幀率和自動化
+
+DesktopTwin.exe、DesktopTwin-AI.exe、DesktopTwin.FrameRecorder.exe 使用同一個原生執行檔，名稱決定入口。請保留 PresentMon 子目錄。以下命令使用 PowerShell 7。
+
+```powershell
+.\DesktopTwin.exe --probe | Out-String
+.\DesktopTwin.exe --diagnose | Out-String
+.\DesktopTwin.exe --export-lng | Out-Null
+.\DesktopTwin.FrameRecorder.exe --seconds 60 | Out-String
+.\DesktopTwin.FrameRecorder.exe --list | Out-String
+.\DesktopTwin.FrameRecorder.exe --game example.exe --seconds 60 | Out-String
+.\DesktopTwin.FrameRecorder.exe --game-pid 123 --seconds 60 --out .\FPS | Out-String
+```
+
+輸出的 gameFps 來自遊戲提交事件，inputFps 和 outputFps 來自分身傳輸。缺少遊戲事件時請檢查 PID、ETW 權限與 PresentMon 目錄。匯出語言檔寫到目前工作目錄，使用時置於程式旁並使用同名 .lng。
+
+```powershell
+$s = .\agent.ps1 open
+.\agent.ps1 state -PipeName $s.pipeName
+.\agent.ps1 exit -PipeName $s.pipeName
+```
+
+這個範例假設目前沒有分身。使用 start -EnableChildSessions 可建立分身。已存在的分身需要明確指定 -AttachExisting。結束有分身的工作階段需同時傳入 -Logoff 及 -ExitToken，會登出分身。請勿將控制管道名稱、結束權杖或截圖分享至公開日誌。控制客戶端另支援 fps、windows、activate、screenshot、tap、move、drag、scroll、type、press 及 launch_target。一般權限不能控制較高權限的視窗或安全桌面。
+
+## 編譯與測試
+
+需要 Windows x64、Rust stable MSVC、Visual Studio C++ 建置工具、Windows SDK 與 PowerShell 7。在本目錄執行以下命令。
+
+```powershell
+cargo test --release --locked
+cargo test --release --locked -- --ignored --test-threads=1
+.\build.ps1
+```
+
+第二個指令須有可用的 Windows 桌面與 RDP ActiveX。建置腳本會驗證三份 PresentMon 檔案的 SHA-256，將成品放在 dist。使用 -IncludeBenchmark 可額外建置 D3D11 測試程式，正常發行檔未啟用該功能。bench 目錄的 Compare-Host.ps1 使用相同的 PowerShell 用戶端，Compare.ps1 則需要已啟用的 Child Sessions、沒有既有分身並明確同意登出本輪建立的分身。Cloud.ps1 僅用於 GitHub 託管的暫時機器。對照用 C# 建置腳本在上述基準版本的 build 目錄。
+
+## 版本範圍
+
+保留原版應用流程，原生工具列、選單與診斷對話框重新排版。舊版 Automation 資料隨設定保留，不用來登入。部分診斷和提示直接使用簡體中文。原版的所有 UI 路徑與遊戲相容性仍須逐項驗證。授權與原始來源見 LICENSE、THIRD-PARTY-NOTICES.md 和 notices 目錄。

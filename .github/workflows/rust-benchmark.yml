@@ -1,0 +1,86 @@
+name: DesktopTwin Rust · Windows A/B
+on:
+  push:
+    branches: ['rust/windows-bench-20261226']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: rust-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check toolchain and Windows desktop
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -V
+          "Session ID $((Get-Process -Id $PID).SessionId)"
+          Get-CimInstance Win32_VideoController | Select-Object Name
+          Get-Service TermService
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: global.json
+      - name: Publish original Release C# agent and recorder
+        run: |
+          ./build/publish-agent.ps1 -OutputDirectory ./artifacts/ab/csharp-agent
+      - name: Publish Rust x64 and the D3D11 workload separately
+        run: |
+          $d = (New-Item -ItemType Directory -Path ./artifacts/ab/rust-agent -Force).FullName
+          $cache = New-Item -ItemType Directory -Path rust/target/PresentMon/2.6.1 -Force
+          Copy-Item ./artifacts/ab/csharp-agent/PresentMon/* -Destination $cache
+          ./rust/build.ps1 -IncludeBenchmark -UseCachedPresentMon -Destination $d
+          $bench=New-Item -ItemType Directory -Path ./artifacts/ab/bench -Force
+          Copy-Item ./rust/bench/*.ps1 -Destination $bench
+          Move-Item -LiteralPath (Join-Path $d 'Workload.exe') -Destination $bench.FullName
+          $result = New-Item -ItemType Directory -Path ./artifacts/ab/results
+          Get-ChildItem ./artifacts/ab/*/*.exe -File | ForEach-Object {
+            [pscustomobject]@{folder=$_.Directory.Name; name=$_.Name; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}
+          } | Export-Csv (Join-Path $result 'files.csv')
+      - name: Test Rust and hidden native toolbar with the system RDP control
+        id: tests
+        continue-on-error: true
+        working-directory: rust
+        run: |
+          cargo test --release --locked --all-features -- --include-ignored --test-threads=1
+          if ($LASTEXITCODE) {throw 'Rust tests failed'}
+      - name: Compare agent startup, memory and control round trips
+        run: |
+          ./artifacts/ab/bench/Compare-Host.ps1 -OutDir ./artifacts/ab/results
+      - name: Attempt eight fresh child sessions for live RDP measurements
+        timeout-minutes: 12
+        run: |
+          ./artifacts/ab/bench/Cloud.ps1 -OutDir ./artifacts/ab/results
+      - name: Save binaries and non-sensitive raw samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-test-kit
+          retention-days: 7
+          path: |
+            artifacts/ab/csharp-agent/
+            artifacts/ab/rust-agent/
+            artifacts/ab/bench/*.ps1
+            artifacts/ab/bench/Workload.exe
+            artifacts/ab/results/*.csv
+            artifacts/ab/results/environment.json
+            artifacts/ab/results/live-status.txt
+            artifacts/ab/results/live/*.csv
+            artifacts/ab/results/live/*/source.csv
+            artifacts/ab/results/live/*/remote.csv
+      - name: Check acceptance
+        if: always()
+        run: |
+          if ('${{ steps.tests.outcome }}' -ne 'success') { throw 'Rust tests failed or did not run.' }
+          if (@(Import-Csv ./artifacts/ab/results/host.csv).Count -ne 16){throw 'Host measurements incomplete'}
+          if ((Get-Content ./artifacts/ab/results/live-status.txt) -ne 'complete'){Write-Warning 'Live measurements unavailable. See live-status.txt.'}

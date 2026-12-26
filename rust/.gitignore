@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.pdb
+*.exe
+*.log
+*.tmp
+/FPS/
+!assets/*.lng
+!Localization/*.lng
+/bench/test-*/
+/bench/dt_*.csv
