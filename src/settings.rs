@@ -85,6 +85,7 @@ pub struct Launch {
     pub run_as_administrator: bool,
     pub elevated_auto_launch_consent: Option<String>,
     pub recent_targets: Vec<String>,
+    pub quick_targets: Vec<String>,
 }
 impl Default for Launch {
     fn default() -> Self {
@@ -95,10 +96,26 @@ impl Default for Launch {
             run_as_administrator: false,
             elevated_auto_launch_consent: None,
             recent_targets: vec![],
+            quick_targets: vec![],
         }
     }
 }
 impl Launch {
+    // One-click entries never inherit arguments or an elevation preference.
+    pub fn remember_quick(&mut self, path: &str) -> bool {
+        if !crate::quick_open::executable_name(path)
+            || self
+                .quick_targets
+                .first()
+                .is_some_and(|p| p.eq_ignore_ascii_case(path))
+        {
+            return false;
+        }
+        self.quick_targets.retain(|p| !p.eq_ignore_ascii_case(path));
+        self.quick_targets.insert(0, path.to_owned());
+        self.quick_targets.truncate(8);
+        true
+    }
     pub fn select(&mut self, p: String, args: String) {
         if self.target_path.as_ref() != Some(&p) || self.target_arguments != args {
             self.elevated_auto_launch_consent = None;
@@ -197,11 +214,13 @@ impl Settings {
             ensure!(v[k].is_object(), "{k} 应为对象");
         }
         let smart = v["Session"]["AutomaticDesktopSize"] == true;
-        if v["Launch"]["RecentTargets"].is_null() {
-            v["Launch"]["RecentTargets"] = json!([])
-        }
-        if let Some(a) = v["Launch"]["RecentTargets"].as_array_mut() {
-            a.retain(Json::is_string)
+        for key in ["RecentTargets", "QuickTargets"] {
+            if v["Launch"][key].is_null() {
+                v["Launch"][key] = json!([])
+            }
+            if let Some(a) = v["Launch"][key].as_array_mut() {
+                a.retain(Json::is_string)
+            }
         }
         let mut c: Self = serde_json::from_value(v)?;
         if c.settings_version < 2 || smart {
@@ -221,6 +240,11 @@ impl Settings {
             .recent_targets
             .retain(|x| !x.trim().is_empty() && seen.insert(x.to_lowercase()));
         c.launch.recent_targets.truncate(8);
+        seen.clear();
+        c.launch
+            .quick_targets
+            .retain(|p| crate::quick_open::executable_name(p) && seen.insert(p.to_lowercase()));
+        c.launch.quick_targets.truncate(8);
         if !c.launch.permitted() {
             c.launch.auto_launch_on_connect = false;
         }
@@ -345,6 +369,27 @@ mod tests {
 #[cfg(test)]
 mod compatibility_tests {
     use super::*;
+    #[test]
+    fn quick_history_never_reconfigures_auto_launch() {
+        let mut cfg = Settings::default();
+        cfg.launch
+            .select(r"C:\My Game.exe".into(), "--start".into());
+        cfg.launch.run_as_administrator = true;
+        for n in 0..10 {
+            assert!(cfg.launch.remember_quick(&format!(r"C:\App{n}.exe")));
+        }
+        assert!(cfg.launch.remember_quick(r"C:\app5.exe"));
+        assert!(!cfg.launch.remember_quick(r"C:\APP5.exe"));
+        assert!(!cfg.launch.remember_quick(r"\\server\game.exe"));
+        let l = Settings::decode(&serde_json::to_string(&cfg).unwrap())
+            .unwrap()
+            .launch;
+        assert_eq!(l.quick_targets.len(), 8);
+        assert_eq!(l.quick_targets[0], r"C:\app5.exe");
+        assert_eq!(l.target_path.as_deref(), Some(r"C:\My Game.exe"));
+        assert_eq!(l.target_arguments, "--start");
+        assert!(l.run_as_administrator);
+    }
     #[test]
     fn rejects_malformed_sections_without_panicking() {
         for key in ["Launch", "Session", "Window"] {

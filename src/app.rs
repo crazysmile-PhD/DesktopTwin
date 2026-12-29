@@ -3,6 +3,7 @@ use crate::{
     common::*,
     fps, guard,
     input::{Input, Packet},
+    launch_watch::LastLaunch,
     rdp::Rdp,
     settings::{Position, Session, Settings, tr},
     ui::{self, *},
@@ -50,6 +51,7 @@ struct App {
     quit: bool,
     disable: bool,
     launching: bool,
+    last_launch: LastLaunch,
     ready: Option<bridge::Ready>,
     meter: fps::History,
     last_issue: Option<String>,
@@ -155,6 +157,38 @@ impl App {
         self.status = s;
         self.refresh()
     }
+    fn launch_status(&mut self, status: &str) {
+        if self.last_launch.state == status {
+            return;
+        }
+        self.last_launch.state = status.to_owned();
+        log(format!("启动状态 {status} · PID {}", self.last_launch.pid));
+        if self.agent {
+            return;
+        }
+        if matches!(
+            status,
+            "visible" | "focused" | "minimized" | "handoff" | "background"
+        ) && self.last_launch.remember
+        {
+            self.last_launch.remember = false;
+            if self.cfg.launch.remember_quick(&self.last_launch.file) {
+                self.mark();
+                self.refresh();
+            }
+        }
+        ui::update_launch(self.bar, self.last_launch.label());
+        self.last_over = Instant::now();
+        self.toolbar();
+        self.timer(
+            9,
+            match status {
+                "starting" | "waiting" | "slow" | "hung" => 0,
+                "visible" | "focused" => 4000,
+                _ => 14000,
+            },
+        );
+    }
     fn focus(&self) -> bool {
         unsafe {
             GetForegroundWindow() == self.h && IsIconic(self.h) == 0 && IsWindowVisible(self.h) != 0
@@ -195,6 +229,11 @@ impl App {
         self.agent_peer = Arc::new(Mutex::new(None));
         self.epoch += 1;
         self.launching = false;
+        self.last_launch = LastLaunch::default();
+        self.timer(9, 0);
+        if !self.agent {
+            ui::update_launch(self.bar, String::new());
+        }
         self.guard.take();
         self.token.clear();
         self.timer(1, 0)
@@ -224,13 +263,22 @@ impl App {
             if self.agent {
                 bail!("请明确提供 -EnableChildSessions")
             }
-            if !confirm(self.h, &tr("Startup.FirstRun.Message")) {
+            let message = if elevated() {
+                tr("Startup.FirstRun.Message")
+            } else {
+                "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
+            };
+            if !confirm(self.h, &message) {
                 return Ok(());
             }
             self.cfg.child_session_notice_accepted = true;
             self.mark();
         }
         if !enabled()? {
+            ensure!(
+                elevated(),
+                "请以管理员身份运行 DesktopTwin.exe，先启用 Windows 子会话。"
+            );
             unsafe { yes(WTSEnableChildSessions(1))? }
         }
         self.auto = existing.is_none() && !settings && !self.agent;
@@ -342,7 +390,11 @@ impl App {
                     "EnableLUA",
                 ) == Some(1))
         {
-            if let Err(e) = self.launch(false) {
+            if self.cfg.launch.run_as_administrator && !elevated() {
+                self.last_launch.file = self.cfg.launch.target_path.clone().unwrap_or_default();
+                self.last_launch.detail = "目标设为管理员启动。可在控制中心取消管理员选项，或保存工作后以管理员身份重新运行 DesktopTwin.exe。".into();
+                self.launch_status("skipped");
+            } else if let Err(e) = self.launch(false) {
                 self.announce(e.to_string())
             }
         }
@@ -383,7 +435,13 @@ impl App {
                     ) == Some(1)),
             "管理员目标需要手动启动"
         );
-        self.open_once(file, l.target_arguments, l.run_as_administrator, !control)
+        self.open_once(
+            file,
+            l.target_arguments,
+            l.run_as_administrator,
+            !control,
+            false,
+        )
     }
     fn select_once(&mut self, admin: bool) -> Result<()> {
         self.require(true)?;
@@ -395,7 +453,7 @@ impl App {
             if admin {
                 self.approve(file, String::new(), "你已选择以管理员身份打开一次。")?
             } else {
-                self.open_once(file, String::new(), false, true)?
+                self.open_once(file, String::new(), false, true, true)?
             }
         }
         Ok(())
@@ -404,6 +462,16 @@ impl App {
         self.require(true)?;
         crate::quick_open::check(&file)?;
         self.release();
+        if !elevated() {
+            info(
+                self.h,
+                &format!(
+                    "{why}\n\n{file}\n\n如需使用此程序，请保存分身内的工作，退出后右键点击 DesktopTwin.exe，选择「以管理员身份运行」。"
+                ),
+            );
+            self.poll();
+            return Ok(());
+        }
         let details = if args.is_empty() {
             String::new()
         } else {
@@ -417,7 +485,7 @@ impl App {
         );
         self.poll();
         if accepted {
-            self.open_once(file, args, true, true)
+            self.open_once(file, args, true, true, false)
         } else {
             self.announce("已取消本次启动".into());
             Ok(())
@@ -429,22 +497,59 @@ impl App {
         args: String,
         admin: bool,
         interactive: bool,
+        reuse: bool,
     ) -> Result<()> {
         let id = self.require(true)?;
-        ensure!(!self.launching, "正在处理上一次启动请求，请勿重复打开");
+        ensure!(
+            !admin || elevated(),
+            "当前为普通权限，请取消目标的管理员选项或以管理员身份重新运行 DesktopTwin.exe。"
+        );
+        if interactive && self.launching && self.last_launch.file.eq_ignore_ascii_case(&file) {
+            return Ok(());
+        }
+        ensure!(!self.launching, "正在处理上一次启动请求，请稍后再试");
+        if self.last_launch.pending(&file) {
+            if interactive {
+                ui::update_launch(self.bar, self.last_launch.label());
+                return Ok(());
+            }
+            bail!("该程序正在等待窗口出现，未重复启动")
+        }
+        let serial = self.last_launch.serial.wrapping_add(1);
+        self.last_launch = LastLaunch {
+            serial,
+            file: file.clone(),
+            remember: interactive && !admin && args.is_empty(),
+            ..Default::default()
+        };
         let active = self.active.clone();
         let epoch = self.epoch;
         let m = self.mail.clone();
         let ready = self.ready.clone();
         self.launching = true;
-        self.announce("正在分身中启动程序…".into());
+        self.launch_status("starting");
         thread::spawn(move || {
             let start = Instant::now();
-            let r = bridge::dispatch(id, &file, &args, admin, &active, ready.as_ref());
-            let elapsed = start.elapsed().as_millis();
+            let options = bridge::LaunchOptions {
+                watch: true,
+                reuse,
+                interactive,
+            };
+            let r = bridge::dispatch(id, &file, &args, admin, &active, ready.as_ref(), options);
+            let elapsed = start.elapsed().as_millis() as u64;
             m.post(match r {
-                Ok(bridge::Started::Process(pid)) => {
-                    Event::Done(epoch, format!("进程已创建 · PID {pid} · {elapsed} ms"))
+                Ok(bridge::Started::Focused(pid)) => Event::Launched(epoch, pid, elapsed, true),
+                Ok(bridge::Started::Rejected(reason)) => Event::LaunchFailed(epoch, reason),
+                Ok(bridge::Started::Process(pid, watch)) => {
+                    m.post(Event::Launched(epoch, pid, elapsed, false));
+                    let update = |state| m.post(Event::LaunchUpdate(epoch, serial, pid, state));
+                    if let Some(watch) = watch
+                        && let Err(e) = watch.receive(&active, update)
+                    {
+                        log(format!("窗口检查失败 {e:#}"));
+                        update("unknown".into());
+                    }
+                    return;
                 }
                 Ok(bridge::Started::Elevation(code)) if interactive && !admin => {
                     Event::NeedsApproval(epoch, file, args, code)
@@ -465,6 +570,7 @@ impl App {
         Ok(())
     }
     fn shutdown(&mut self, disable: bool, confirmed: Option<Option<u32>>) -> Result<()> {
+        ensure!(!disable || elevated(), "更改系统子会话设置需要管理员权限。");
         ensure!(self.phase != Phase::Closing);
         let id = child()?;
         if let Some(expected) = confirmed {
@@ -834,6 +940,34 @@ impl App {
                 self.save()?
             }
             QUICK | QUICK_ADMIN => self.select_once(id == QUICK_ADMIN)?,
+            RECENTS => {
+                self.require(true)?;
+                self.release();
+                let result = ui::recent_menu(self.h, self.bar, &self.cfg);
+                self.poll();
+                return self.action(result, false);
+            }
+            CLEAR_RECENTS => {
+                self.cfg.launch.quick_targets.clear();
+                self.last_launch.remember = false;
+                self.mark();
+            }
+            QUICK_FIRST..=227 => {
+                if let Some(path) = self
+                    .cfg
+                    .launch
+                    .quick_targets
+                    .get((id - QUICK_FIRST) as usize)
+                    .cloned()
+                {
+                    self.open_once(path, String::new(), false, true, true)?;
+                }
+            }
+            SHOW_LAUNCH => {
+                self.release();
+                info(self.h, &self.last_launch.details());
+                self.poll();
+            }
             DROP_EXE => {
                 if let Some(file) = ui::take_drop() {
                     self.require(true)?;
@@ -842,7 +976,7 @@ impl App {
                     let ok = confirm(self.h, &format!("在分身中打开此程序？\n\n{file}"));
                     self.poll();
                     if ok {
-                        self.open_once(file, String::new(), false, true)?
+                        self.open_once(file, String::new(), false, true, true)?
                     }
                 }
             }
@@ -936,14 +1070,14 @@ impl App {
         // Agent clients only need the compact response used by the original protocol.
         if self.agent {
             return Ok(
-                json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":self.token,"connected":connected,"loggedIn":logged && connected==1,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready}),
+                json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":self.token,"connected":connected,"loggedIn":logged && connected==1,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"launch":self.last_launch.snapshot()}),
             );
         }
         let f = unsafe { GetFocus() };
         let v = self.rdp.h;
         let (x, y) = self.rdp.reported.unwrap_or(self.cfg.session.size());
         Ok(
-            json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":if self.agent{&self.token}else{""},"connected":connected,"loggedIn":logged,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"foreground":self.focus(),"window":agent::bounds(rect(self.h)),"surface":agent::bounds(rect(v)),"desktop":{"width":x,"height":y},"relativeRequested":self.cfg.session.relative_mouse_mode,"nativeAbsoluteResetAccepted":self.rdp.abs,"sessionInput":self.input.as_ref().map(Input::status).unwrap_or(json!({"ready":false,"captured":false,"capturePolling":false,"rawMoves":0,"nativeClicks":0,"nativeKeys":0,"failure":null,"status":null})),"inputFocused":f==v||unsafe{IsChild(v,f)!=0},"cursor":agent::cursor_state()}),
+            json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":if self.agent{&self.token}else{""},"connected":connected,"loggedIn":logged,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"launch":self.last_launch.snapshot(),"foreground":self.focus(),"window":agent::bounds(rect(self.h)),"surface":agent::bounds(rect(v)),"desktop":{"width":x,"height":y},"relativeRequested":self.cfg.session.relative_mouse_mode,"nativeAbsoluteResetAccepted":self.rdp.abs,"sessionInput":self.input.as_ref().map(Input::status).unwrap_or(json!({"ready":false,"captured":false,"capturePolling":false,"rawMoves":0,"nativeClicks":0,"nativeKeys":0,"failure":null,"status":null})),"inputFocused":f==v||unsafe{IsChild(v,f)!=0},"cursor":agent::cursor_state()}),
         )
     }
     fn request(
@@ -1290,7 +1424,7 @@ impl App {
             {
                 ui::update_rate(self.bar, self.meter.accept(sample));
             }
-            Event::LaunchHint(n, id, file)
+            Event::LaunchHint(n, id, file, elevation)
                 if n == self.epoch
                     && self.session == Some(id)
                     && self.phase == Phase::Live
@@ -1302,7 +1436,25 @@ impl App {
                 self.require(true)?;
                 self.remember("分身资源管理器拒绝了打开程序的请求。未自动重试。");
                 if let Some(file) = file.filter(|p| crate::quick_open::check(p).is_ok()) {
-                    self.approve(file,String::new(),"分身中的资源管理器无法打开以下文件。请核对完整路径。此次不带快捷方式参数。")?;
+                    if elevation {
+                        self.approve(
+                            file,
+                            String::new(),
+                            "Windows 提示需要提升权限。请核对完整路径。此次不带快捷方式参数。",
+                        )?;
+                    } else {
+                        self.release();
+                        let accepted = confirm(
+                            self.h,
+                            &format!(
+                                "资源管理器不支持此次请求。改用普通权限在分身中打开？\n\n{file}\n\n此次不带快捷方式参数。"
+                            ),
+                        );
+                        self.poll();
+                        if accepted {
+                            self.open_once(file, String::new(), false, true, true)?;
+                        }
+                    }
                 } else {
                     self.release();
                     let choose = confirm(
@@ -1317,14 +1469,10 @@ impl App {
             }
             Event::NeedsApproval(n, file, args, code) if n == self.epoch => {
                 self.launching = false;
+                self.last_launch.detail = format!("Windows 要求提升权限（{code}）。");
+                self.launch_status("failed");
                 if self.phase == Phase::Live && !self.cfg.session.watch_mode && !self.agent {
-                    let why = if code == 740 {
-                        "Windows 要求提升权限（740）。"
-                    } else {
-                        "Windows 不支持此启动请求（50）。以管理员权限启动也可能失败。"
-                    };
-                    self.remember(why);
-                    self.approve(file, args, why)?;
+                    self.approve(file, args, "Windows 要求提升权限（740）。")?;
                 }
             }
             Event::LaunchFailed(n, s) if n == self.epoch => {
@@ -1335,11 +1483,28 @@ impl App {
                     info(self.h, &s);
                     self.poll()
                 }
-                self.announce("启动失败 · 请查看诊断 → 最近一次错误".into());
+                self.last_launch.detail = s;
+                self.launch_status("failed");
             }
-            Event::Done(n, s) if n == self.epoch => {
+            Event::Launched(n, pid, elapsed, focused) if n == self.epoch => {
                 self.launching = false;
-                self.announce(s)
+                self.last_launch.pid = pid;
+                self.last_launch.detail = format!(
+                    "{}耗时 {elapsed} ms",
+                    if focused {
+                        "切换窗口"
+                    } else {
+                        "助手响应"
+                    }
+                );
+                self.launch_status(if focused { "focused" } else { "waiting" })
+            }
+            Event::LaunchUpdate(n, serial, pid, state)
+                if n == self.epoch
+                    && serial == self.last_launch.serial
+                    && pid == self.last_launch.pid =>
+            {
+                self.launch_status(&state);
             }
             Event::Error(n, s) if n == self.epoch => {
                 self.input = None;
@@ -1445,6 +1610,7 @@ impl App {
             5 => self.toolbar(),
             7 if self.phase == Phase::Closing => self.fail("注销超时，请检查分身会话状态。".into()),
             8 => self.position(),
+            9 => ui::update_launch(self.bar, String::new()),
             _ => {}
         }
         Ok(())
@@ -1454,6 +1620,9 @@ impl App {
             if m.hwnd == self.h {
                 match m.message {
                     ACTION => {
+                        if !ui::action_current(m.wParam as u32, m.lParam) {
+                            return Ok(());
+                        }
                         self.action(m.wParam as _, m.lParam != 0)
                             .with_context(|| crate::issue::action(m.wParam as u32))?;
                         return Ok(());
@@ -1602,6 +1771,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             quit: false,
             disable: false,
             launching: false,
+            last_launch: LastLaunch::default(),
             ready: None,
             meter: fps::History::default(),
             last_issue: None,

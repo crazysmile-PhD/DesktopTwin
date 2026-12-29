@@ -54,6 +54,8 @@ mod app;
 mod diag;
 mod game_status;
 mod issue;
+mod launch_watch;
+mod launch_window;
 mod maintenance;
 #[cfg(feature = "bench")]
 mod pattern;
@@ -117,7 +119,9 @@ fn start(a: &[String]) -> Result<i32> {
             if let Some(p) = a.get(1) {
                 ensure!(bridge::valid(p, "DesktopTwin.Control."))
             }
-            if !elevated() {
+            // An ordinary interactive session only requires elevation at initial
+            // system setup. Keep the existing permission contract for control.
+            if !elevated() && (!a.is_empty() || !enabled()?) {
                 let args = a.join(" ");
                 let result = unsafe {
                     windows_sys::Win32::UI::Shell::ShellExecuteW(

@@ -1,4 +1,4 @@
-use crate::{com::*, common::*};
+use crate::{com::*, common::*, launch_watch::Watch};
 use std::sync::mpsc;
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::{
@@ -348,6 +348,10 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
         admin || hello["admin"] == false,
         "Windows 未能以普通权限启动，已取消"
     );
+    ensure!(
+        !admin || mode != "launch" || hello["admin"] == true,
+        "Windows 未授予本次启动所需的管理员权限"
+    );
     let registered_name = task.name.clone();
     task.remove()?;
     ensure!(
@@ -396,7 +400,12 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
                     .as_str()
                     .filter(|p| crate::quick_open::executable_name(p))
                     .map(str::to_owned);
-                mail.post(Event::LaunchHint(epoch, id, file));
+                mail.post(Event::LaunchHint(
+                    epoch,
+                    id,
+                    file,
+                    hint["elevation"] == true,
+                ));
             }
             Ok(())
         })();
@@ -409,8 +418,16 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
     slot
 }
 pub enum Started {
-    Process(u32),
+    Process(u32, Option<Watch>),
+    Focused(u32),
     Elevation(u32),
+    Rejected(String),
+}
+#[derive(Clone, Copy, Default)]
+pub struct LaunchOptions {
+    pub watch: bool,
+    pub reuse: bool,
+    pub interactive: bool,
 }
 pub fn dispatch(
     id: u32,
@@ -419,6 +436,7 @@ pub fn dispatch(
     admin: bool,
     active: &AtomicBool,
     ready: Option<&Ready>,
+    options: LaunchOptions,
 ) -> Result<Started> {
     crate::quick_open::check(file)?;
     ensure!(
@@ -430,40 +448,83 @@ pub fn dispatch(
         "分身已改变"
     );
     crate::game_status::check_existing(id, file, admin)?;
-    if !admin {
-        if let Some(slot) = ready {
-            let mut lock = slot.lock().unwrap();
+    if !admin && let Some(slot) = ready {
+        // Preparing the worker may still be waiting on the scheduler or on
+        // Explorer events. Only fall back before a command has been sent.
+        // A fresh logon often takes more than a second to start the first
+        // worker. Avoid scheduling two competing tasks during that interval.
+        let until = Instant::now() + ms(2000);
+        loop {
+            let Ok(mut lock) = slot.try_lock() else {
+                if Instant::now() >= until || !active.load(Ordering::Acquire) {
+                    break;
+                }
+                pause(15);
+                continue;
+            };
             if let Some(p) = lock
                 .as_mut()
                 .filter(|p| p.session == id && p.process.alive())
             {
-                let r = submit(p, id, file, args, active);
+                let r = submit(p, id, file, args, active, options);
                 if r.is_err() {
                     *lock = None
                 }
                 return r; // never replay an ambiguous request
             }
+            break;
         }
     }
     let mut p = launch(id, "launch", admin, active)?;
-    submit(&mut p, id, file, args, active)
+    submit(&mut p, id, file, args, active, options)
 }
-fn submit(p: &mut Peer, id: u32, file: &str, args: &str, active: &AtomicBool) -> Result<Started> {
+fn submit(
+    p: &mut Peer,
+    id: u32,
+    file: &str,
+    args: &str,
+    active: &AtomicBool,
+    options: LaunchOptions,
+) -> Result<Started> {
     ensure!(
         active.load(Ordering::Acquire) && child()? == Some(id),
         "分身已改变"
     );
     let end = Instant::now() + ms(14000);
-    p.pipe.send(&json!({"file":file,"args":args}), end)?;
+    let watch = options
+        .watch
+        .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
+        .transpose()?;
+    p.pipe.send(
+        &json!({"file":file,"args":args,"reuse":options.reuse && args.is_empty(),
+        "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive}),
+        end,
+    )?;
     let msg = p.pipe.recv(16384, Some(end))?;
     if msg["ok"] != true {
         let code = number(&msg, "code", 0);
-        if matches!(code, 740 | 50) {
+        if code == 740 {
             return Ok(Started::Elevation(code as u32));
         }
-        bail!("{}", fstr(&msg, "error"))
+        // The command channel is still healthy after a negative reply.
+        return Ok(Started::Rejected(if code == 50 {
+            "Windows 不支持此启动请求（50）。请检查程序兼容性和启动方式。".to_owned()
+        } else {
+            fstr(&msg, "error")
+        }));
     }
     let target = number(&msg, "pid", 0) as u32;
+    if msg["focused"] == true {
+        ensure!(
+            options.reuse
+                && target != 0
+                && session(target)? == id
+                && active.load(Ordering::Acquire)
+                && child()? == Some(id),
+            "分身已改变"
+        );
+        return Ok(Started::Focused(target));
+    }
     let proc = Handle::process(target)
         .context("程序已创建，无法确认进程信息。请先查看分身，避免重复启动。")?;
     ensure!(
@@ -474,19 +535,36 @@ fn submit(p: &mut Peer, id: u32, file: &str, args: &str, active: &AtomicBool) ->
         "程序已创建，分身或进程已改变。"
     );
     p.pipe.write(&[1], end)?;
-    Ok(Started::Process(target))
+    Ok(Started::Process(target, watch))
 }
 #[cfg(feature = "bench")]
 pub fn target(id: u32, file: &str, args: &str, admin: bool, active: &AtomicBool) -> Result<String> {
-    match dispatch(id, file, args, admin, active, None)? {
-        Started::Process(pid) => Ok(format!("{file}   PID {pid}")),
+    match dispatch(
+        id,
+        file,
+        args,
+        admin,
+        active,
+        None,
+        LaunchOptions::default(),
+    )? {
+        Started::Process(pid, _) | Started::Focused(pid) => Ok(format!("{file}   PID {pid}")),
         Started::Elevation(code) => bail!("Workload launch failed {code}"),
+        Started::Rejected(reason) => bail!("{reason}"),
     }
 }
-fn run_request(p: &mut Pipe, q: Json) -> Result<()> {
-    let result = (|| -> Result<(std::process::Child, u64)> {
-        let file = fstr(&q, "file");
+fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
+    let file = fstr(&q, "file");
+    let ticket = crate::launch_watch::begin(q["interactive"] == true);
+    let result = (|| -> Result<(Option<std::process::Child>, u32, u64, bool)> {
         crate::quick_open::check(&file)?;
+        if q["reuse"] == true
+            && fstr(&q, "args").is_empty()
+            && !elevated()
+            && let Some((id, created, focused)) = crate::launch_window::existing(&file)?
+        {
+            return Ok((None, id, created, focused));
+        }
         let mut cmd = Command::new(&file);
         cmd.current_dir(Path::new(&file).parent().context("invalid folder")?);
         let args = fstr(&q, "args");
@@ -502,16 +580,34 @@ fn run_request(p: &mut Pipe, q: Json) -> Result<()> {
         let created = handle
             .creation()
             .context("程序已创建，无法确认启动时间。")?;
-        Ok((proc, created))
+        let id = proc.id();
+        Ok((Some(proc), id, created, false))
     })();
     let t = Instant::now() + ms(3000);
     match result {
-        Ok((proc, created)) => {
-            p.send(&json!({"ok":true,"pid":proc.id(),"created":created}), t)?;
+        Ok((proc, target, created, focused)) => {
+            p.send(
+                &json!({"ok":true,"pid":target,"created":created,"focused":focused}),
+                t,
+            )?;
+            if focused {
+                return Ok(());
+            }
             let mut ack = [0];
             p.read(&mut ack, Some(t))?;
             ensure!(ack == [1]);
             drop(proc);
+            if let Some(name) = q["watch"].as_str().map(str::to_owned) {
+                let observe = move || {
+                    let _ =
+                        crate::launch_watch::observe(&name, parent, &file, target, created, ticket);
+                };
+                if shared {
+                    thread::spawn(observe);
+                } else {
+                    observe();
+                }
+            }
         }
         Err(e) => {
             let code = if e.chain().count() == 1 {
@@ -547,7 +643,7 @@ pub fn worker(args: &[String]) -> Result<()> {
     match mode.as_str() {
         "launch" => {
             let q = p.recv(131072, Some(t))?;
-            run_request(&mut p, q)
+            run_request(&mut p, q, parent, false)
         }
         "ready" => {
             ensure!(!elevated());
@@ -561,7 +657,7 @@ pub fn worker(args: &[String]) -> Result<()> {
                 }
             });
             while let Ok(q) = p.recv(131072, None) {
-                run_request(&mut p, q)?;
+                run_request(&mut p, q, parent, true)?;
             }
             Ok(())
         }
@@ -650,7 +746,7 @@ mod tests {
             let mut client = Pipe::open(&name, pid())?;
             for _ in 0..3 {
                 let q = client.recv(32768, Some(end))?;
-                run_request(&mut client, q)?;
+                run_request(&mut client, q, pid(), true)?;
             }
             Ok(())
         });

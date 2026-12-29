@@ -53,6 +53,11 @@ pub const QUICK_ADMIN: u32 = 134;
 pub const GAME_STATUS: u32 = 135;
 pub const TOGGLE_FPS: u32 = 136;
 pub const SHOW_FPS: u32 = 137;
+pub const RECENTS: u32 = 138;
+pub const CLEAR_RECENTS: u32 = 139;
+pub const SHOW_LAUNCH: u32 = 140;
+pub const QUICK_FIRST: u32 = 220;
+const QUICK_COUNT: usize = 8;
 
 pub const RESOLUTIONS: [(i32, i32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
 const CLASS: &str = "DesktopTwin.Rust";
@@ -84,11 +89,14 @@ fn resize_now(h: HWND) {
 #[derive(Default)]
 struct Visual {
     status: String,
+    launch: String,
     rate: String,
     show_fps: bool,
     ready: bool,
     live: bool,
     actions: Vec<(u32, String, bool)>,
+    quick_paths: Vec<String>,
+    quick_revision: isize,
     hits: Vec<(RECT, u32)>,
     start: RECT,
     copy: RECT,
@@ -121,8 +129,8 @@ unsafe fn round(dc: HDC, r: &RECT, c: u32, k: i32) {
     SelectObject(dc, old);
     DeleteObject(b);
 }
-unsafe fn txt(dc: HDC, s: &str, sz: i32, weight: i32, color: u32, mut r: RECT, align: u32) {
-    let f = CreateFontW(
+unsafe fn text_font(sz: i32, weight: i32) -> HFONT {
+    CreateFontW(
         -sz,
         0,
         0,
@@ -137,7 +145,10 @@ unsafe fn txt(dc: HDC, s: &str, sz: i32, weight: i32, color: u32, mut r: RECT, a
         5,
         0,
         w("Microsoft YaHei UI").as_ptr(),
-    );
+    )
+}
+unsafe fn txt(dc: HDC, s: &str, sz: i32, weight: i32, color: u32, mut r: RECT, align: u32) {
+    let f = text_font(sz, weight);
     let prev = SelectObject(dc, f);
     SetTextColor(dc, color);
     SetBkMode(dc, TRANSPARENT as _);
@@ -150,6 +161,41 @@ unsafe fn txt(dc: HDC, s: &str, sz: i32, weight: i32, color: u32, mut r: RECT, a
     );
     SelectObject(dc, prev);
     DeleteObject(f);
+}
+fn button_width(label: &str) -> i32 {
+    20 + label
+        .chars()
+        .map(|c| if c.is_ascii() { 8 } else { 14 })
+        .sum::<i32>()
+}
+// Keep room for the two primary actions even on narrow or highly scaled displays.
+fn toolbar_inset(v: &Visual, width: i32, dp: impl Fn(i32) -> i32) -> i32 {
+    if v.launch.is_empty() {
+        return dp(if v.show_fps { 145 } else { 28 });
+    }
+    let primary: i32 = v
+        .actions
+        .iter()
+        .take_while(|(id, _, _)| matches!(*id, MENU | QUICK))
+        .map(|(_, label, _)| dp(button_width(label).clamp(42, 156)) + dp(4))
+        .sum();
+    (width - dp(10) - primary).clamp(dp(28), dp(244))
+}
+// A clipped filename can turn two different executables into identical shortcuts.
+unsafe fn fits_shortcut(dc: HDC, label: &str, size: i32, width: i32) -> bool {
+    let font = text_font(size, 500);
+    let old = SelectObject(dc, font);
+    let mut bounds = RECT::default();
+    let measured = DrawTextW(
+        dc,
+        w(label).as_ptr(),
+        -1,
+        &mut bounds,
+        DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE,
+    );
+    SelectObject(dc, old);
+    DeleteObject(font);
+    measured > 0 && bounds.right <= width
 }
 unsafe fn paint(h: HWND, bar: bool) {
     let mut ps = zeroed();
@@ -169,20 +215,20 @@ unsafe fn paint(h: HWND, bar: bool) {
             fill(dc, &full, 0x251d18);
             v.hits.clear();
             let mut right = width - dp(10);
-            let left = if v.show_fps { dp(145) } else { dp(28) };
+            let left = toolbar_inset(v, width, dp);
+            let launching = !v.launch.is_empty();
             for (cmd, label, on) in &v.actions {
-                let bw = dp(20
-                    + label
-                        .chars()
-                        .map(|c| if c.is_ascii() { 8 } else { 14 })
-                        .sum::<i32>())
-                .clamp(dp(42), dp(156));
+                let bw = dp(button_width(label).clamp(42, 156));
                 if right - bw < left && *cmd != MENU {
+                    continue;
+                }
+                let shortcut = (QUICK_FIRST..QUICK_FIRST + QUICK_COUNT as u32).contains(cmd);
+                if shortcut && !fits_shortcut(dc, label, dp(13), bw - dp(8)) {
                     continue;
                 }
                 let r = rect4(right - bw, dp(8), bw, height - dp(16));
                 let hover = v.hover == *cmd;
-                if hover || *on || *cmd == MENU {
+                if hover || *on || *cmd == MENU || shortcut {
                     round(
                         dc,
                         &r,
@@ -214,8 +260,52 @@ unsafe fn paint(h: HWND, bar: bool) {
                 v.hits.push((r, *cmd));
                 right -= bw + dp(4)
             }
-            if v.show_fps {
-                let badge = rect4(dp(10), dp(8), dp(126), height - dp(16));
+            if launching && left > dp(48) {
+                let badge = rect4(dp(10), dp(8), left - dp(16), height - dp(16));
+                round(
+                    dc,
+                    &badge,
+                    if v.hover == SHOW_LAUNCH {
+                        0xb1eeff
+                    } else {
+                        0x8be3ff
+                    },
+                    dp(12),
+                );
+                txt(
+                    dc,
+                    &v.launch,
+                    dp(13),
+                    600,
+                    0x231711,
+                    RECT {
+                        left: badge.left + dp(9),
+                        right: badge.right - dp(19),
+                        ..badge
+                    },
+                    DT_LEFT,
+                );
+                txt(
+                    dc,
+                    "›",
+                    dp(18),
+                    600,
+                    0x231711,
+                    RECT {
+                        left: badge.right - dp(18),
+                        ..badge
+                    },
+                    DT_CENTER,
+                );
+                v.hits.push((badge, SHOW_LAUNCH));
+            }
+            if v.show_fps && (!launching || right >= left + dp(130)) {
+                let badge = rect4(
+                    if launching { left } else { dp(10) },
+                    dp(8),
+                    dp(126),
+                    height - dp(16),
+                );
                 round(
                     dc,
                     &badge,
@@ -240,7 +330,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                     DT_CENTER,
                 );
                 v.hits.push((badge, SHOW_FPS));
-                if right > left + dp(50) {
+                if !launching && right > left + dp(50) {
                     txt(
                         dc,
                         &v.status,
@@ -251,7 +341,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                         DT_LEFT,
                     )
                 }
-            } else if right > dp(48) {
+            } else if !launching && right > dp(48) {
                 let dot = rect4(dp(17), height / 2 - dp(4), dp(8), dp(8));
                 round(dc, &dot, if v.live { 0xbdda64 } else { 0x8e8177 }, dp(8));
                 txt(
@@ -438,18 +528,58 @@ pub fn update_rate(bar: HWND, rate: String) {
     PAINT.with_borrow_mut(|v| {
         if v.rate != rate {
             v.rate = rate;
-            let r = rect4(0, 0, dpi(bar, 144), dpi(bar, 50));
+            let end = if v.launch.is_empty() { 144 } else { 378 };
+            let r = rect4(0, 0, dpi(bar, end), dpi(bar, 50));
             unsafe {
                 InvalidateRect(bar, &r, 0);
             }
         }
     })
 }
+pub fn update_launch(bar: HWND, label: String) {
+    PAINT.with_borrow_mut(|v| {
+        if v.launch != label {
+            v.launch = label;
+            v.hits.clear();
+            unsafe {
+                InvalidateRect(bar, null(), 0);
+            }
+        }
+    });
+}
+fn recent_actions(paths: &[String]) -> Vec<(u32, String, bool)> {
+    let stems: Vec<_> = paths
+        .iter()
+        .take(QUICK_COUNT)
+        .enumerate()
+        .filter_map(|(i, path)| {
+            let name = Path::new(path).file_stem()?.to_str()?;
+            Some((i, name, name.to_lowercase()))
+        })
+        .collect();
+    let mut shortcuts: Vec<_> = stems
+        .iter()
+        .filter(|(i, name, key)| {
+            !name.trim().is_empty()
+                && button_width(name) <= 156
+                && !stems.iter().any(|(j, _, other)| j != i && other == key)
+        })
+        .take(2)
+        .map(|(i, name, _)| (QUICK_FIRST + *i as u32, (*name).to_owned(), false))
+        .collect();
+    // Keep the same two shortcuts under the pointer when MRU order changes.
+    shortcuts.sort_by(|a, b| a.1.cmp(&b.1));
+    shortcuts
+}
 fn toolbar_actions(s: &Settings, live: bool, full: bool) -> Vec<(u32, String, bool)> {
     let a = &s.session;
     let mut items = vec![(MENU, tr("Main.ControlCenter"), false)];
     if live && !a.watch_mode {
         items.push((QUICK, tr("Main.QuickOpen"), false));
+        if !s.launch.quick_targets.is_empty() {
+            items.push((RECENTS, "最近".into(), false));
+            items.extend(recent_actions(&s.launch.quick_targets));
+        }
     }
     if full {
         items.extend([
@@ -533,6 +663,7 @@ pub fn update(
             v.rate.clear();
         }
         if !live {
+            v.launch.clear();
             let child_id = child().ok().flatten();
             let feature = match enabled() {
                 Ok(true) => "已启用",
@@ -569,7 +700,15 @@ pub fn update(
                 });
             }
         }
-        v.actions = items;
+        if v.quick_paths != s.launch.quick_targets || v.live != live {
+            v.quick_paths.clone_from(&s.launch.quick_targets);
+            v.quick_revision = v.quick_revision.wrapping_add(1);
+            v.hits.clear();
+        }
+        if v.actions != items {
+            v.hits.clear();
+            v.actions = items;
+        }
         v.live = live;
         v.ready = ready
     });
@@ -577,6 +716,12 @@ pub fn update(
         InvalidateRect(h, null(), 0);
         InvalidateRect(bar, null(), 0);
     }
+}
+fn shortcut(id: u32) -> bool {
+    (QUICK_FIRST..QUICK_FIRST + QUICK_COUNT as u32).contains(&id)
+}
+pub fn action_current(id: u32, revision: isize) -> bool {
+    !shortcut(id) || PAINT.with_borrow(|v| v.quick_revision == revision)
 }
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(h);
@@ -603,7 +748,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
             }
             if msg == WM_LBUTTONUP {
                 if hit != 0 {
-                    PostMessageW(dest, ACTION, hit as _, 0);
+                    let revision = if shortcut(hit) {
+                        PAINT.with_borrow(|v| v.quick_revision)
+                    } else {
+                        0
+                    };
+                    PostMessageW(dest, ACTION, hit as _, revision);
                 }
             } else {
                 PAINT.with_borrow_mut(|v| {
@@ -934,6 +1084,57 @@ pub fn open(h: HWND, s: &str) {
     }
 }
 
+pub fn recent_menu(h: HWND, bar: HWND, s: &Settings) -> u32 {
+    let paths = &s.launch.quick_targets;
+    if s.session.watch_mode || paths.is_empty() {
+        return 0;
+    }
+    unsafe {
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return 0;
+        }
+        AppendMenuW(m, MF_GRAYED, 0, w("打开或切换程序 · 普通权限").as_ptr());
+        for (i, path) in paths.iter().take(QUICK_COUNT).enumerate() {
+            AppendMenuW(
+                m,
+                MF_STRING,
+                QUICK_FIRST as usize + i,
+                w(path.replace('&', "&&")).as_ptr(),
+            );
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            m,
+            MF_STRING,
+            CLEAR_RECENTS as usize,
+            w("清空最近打开记录").as_ptr(),
+        );
+        let mut at = cursor();
+        if IsWindowVisible(bar) != 0 {
+            let r = rect(bar);
+            at.x = PAINT.with_borrow(|v| {
+                v.hits
+                    .iter()
+                    .find(|(_, id)| *id == RECENTS)
+                    .map_or(r.right - dpi(h, 10), |(button, _)| r.left + button.right)
+            });
+            at.y = r.bottom;
+        }
+        SetForegroundWindow(h);
+        let id = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+            at.x,
+            at.y,
+            0,
+            h,
+            null(),
+        );
+        DestroyMenu(m);
+        id as u32
+    }
+}
 pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full: bool) -> u32 {
     unsafe {
         let m = CreatePopupMenu();
@@ -982,13 +1183,19 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
         add(m, HIDE, "Tray.Hide", false);
         sep(m);
         let can_control = live && !a.watch_mode;
+        let admin = elevated();
         if can_control {
             add(m, QUICK, "Main.QuickOpen", false);
-            add(m, QUICK_ADMIN, "Menu.QuickOpenAdmin", false);
+            if !l.quick_targets.is_empty() {
+                add(m, RECENTS, "最近打开或切换…", false);
+            }
+            if admin {
+                add(m, QUICK_ADMIN, "Menu.QuickOpenAdmin", false);
+            }
         }
         add(m, SET, "Menu.SelectTarget", false);
         if let Some(file) = &l.target_path {
-            if can_control {
+            if can_control && (admin || !l.run_as_administrator) {
                 add(
                     m,
                     LAUNCH,
@@ -1005,7 +1212,7 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
             add(m, ARGS, "启动参数…", false)
         }
         if !l.recent_targets.is_empty() {
-            let targets = sub(m, "最近使用");
+            let targets = sub(m, "选择历史启动目标");
             for (i, p) in l.recent_targets.iter().enumerate() {
                 add(
                     targets,
@@ -1015,17 +1222,21 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
                 )
             }
         }
-        add(m, ADMIN, "Menu.RunAsAdmin", l.run_as_administrator);
-        add(
-            m,
-            AUTO,
-            if l.run_as_administrator {
-                "Menu.AutoLaunchElevated"
-            } else {
-                "Menu.AutoLaunch"
-            },
-            l.auto_launch_on_connect,
-        );
+        if admin || l.run_as_administrator {
+            add(m, ADMIN, "Menu.RunAsAdmin", l.run_as_administrator);
+        }
+        if admin || !l.run_as_administrator || l.auto_launch_on_connect {
+            add(
+                m,
+                AUTO,
+                if l.run_as_administrator {
+                    "Menu.AutoLaunchElevated"
+                } else {
+                    "Menu.AutoLaunch"
+                },
+                l.auto_launch_on_connect,
+            );
+        }
         sep(m);
         let rs = sub(m, "Menu.Resolution");
         for (i, &(x, y)) in RESOLUTIONS.iter().enumerate() {
@@ -1077,13 +1288,15 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
         add(diag, LOGS, "Menu.Diagnostics.Logs", false);
         add(diag, FILES, "Menu.Diagnostics.Settings", false);
         add(diag, FEED, "Diag.Button.Feedback", false);
-        sep(diag);
-        add(
-            diag,
-            DISABLE,
-            "Menu.Diagnostics.DisableChildSessions",
-            false,
-        );
+        if admin {
+            sep(diag);
+            add(
+                diag,
+                DISABLE,
+                "Menu.Diagnostics.DisableChildSessions",
+                false,
+            );
+        }
         add(m, CLOSE, "Tray.Exit", false);
         SetForegroundWindow(h);
         let p = cursor();
@@ -1279,13 +1492,80 @@ mod tests {
     #[test]
     fn toolbar_only_offers_remote_input_in_control_mode() {
         let mut cfg = Settings::default();
+        assert!(
+            !toolbar_actions(&cfg, true, false)
+                .iter()
+                .any(|a| a.0 == RECENTS)
+        );
+        cfg.launch.quick_targets.push(r"C:\Apps\Demo.exe".into());
         for (live, watch) in [(false, false), (true, true), (true, false)] {
             cfg.session.watch_mode = watch;
-            let items = toolbar_actions(&cfg, live, false);
-            for id in [QUICK, TASK] {
-                assert_eq!(items.iter().any(|a| a.0 == id), live && !watch);
+            for full in [false, true] {
+                let items = toolbar_actions(&cfg, live, full);
+                for id in [QUICK, TASK, RECENTS, QUICK_FIRST] {
+                    assert_eq!(items.iter().any(|a| a.0 == id), live && !watch);
+                }
+                if live && !watch {
+                    assert_eq!(
+                        items[..4].iter().map(|a| a.0).collect::<Vec<_>>(),
+                        [MENU, QUICK, RECENTS, QUICK_FIRST]
+                    );
+                }
             }
         }
+    }
+    #[test]
+    fn shortcuts_keep_history_indices_and_skip_ambiguous_stems() {
+        let paths = [
+            r"C:\Apps\Game.exe",
+            r"C:\Other\game.EXE",
+            r"C:\Apps\VeryLongApplicationName.exe",
+            r"C:\Apps\工具.exe",
+            r"C:\Apps\A&B.exe",
+            r"C:\Apps\Other.exe",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            recent_actions(&paths),
+            [
+                (QUICK_FIRST + 4, "A&B".to_owned(), false),
+                (QUICK_FIRST + 3, "工具".to_owned(), false),
+            ]
+        );
+    }
+    #[test]
+    fn a_quick_launch_never_retargets_a_pending_click() {
+        let mut files = [r"C:\Apps\B.exe", r"C:\Apps\A.exe"].map(str::to_owned);
+        let before = recent_actions(&files);
+        files.swap(0, 1);
+        let after = recent_actions(&files);
+        assert_eq!(before[0].1, after[0].1);
+        assert_ne!(before[0].0, after[0].0);
+        PAINT.with_borrow_mut(|v| v.quick_revision = 2);
+        assert!(!action_current(before[0].0, 1));
+        assert!(action_current(after[0].0, 2));
+        assert!(action_current(MENU, 1));
+    }
+    #[test]
+    fn launch_badge_yields_to_primary_actions_and_releases_space_when_cleared() {
+        let mut v = Visual {
+            actions: vec![
+                (MENU, "控制中心".into(), false),
+                (QUICK, "打开程序…".into(), false),
+            ],
+            show_fps: true,
+            launch: "正在打开".into(),
+            ..Default::default()
+        };
+        for scale in [1, 2] {
+            let dp = |n| n * scale;
+            assert_eq!(toolbar_inset(&v, dp(900), dp), dp(244));
+            assert_eq!(toolbar_inset(&v, dp(400), dp), dp(400 - 10 - 80 - 94));
+        }
+        v.launch.clear();
+        assert_eq!(toolbar_inset(&v, 400, |n| n), 145);
+        v.show_fps = false;
+        assert_eq!(toolbar_inset(&v, 400, |n| n), 28);
     }
     #[test]
     fn ratios() {

@@ -441,6 +441,10 @@ pub fn show(h: HWND, s: &str, m: Mail) -> Result<()> {
             );
             match result {
                 1 => request(m, RECHECK),
+                3 if !elevated() => info(
+                    h,
+                    "系统修复需要管理员权限。请先保存分身内的工作，再以管理员身份重新运行 DesktopTwin.exe。",
+                ),
                 3 => {
                     let list: Vec<_> = findings()
                         .into_iter()

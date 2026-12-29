@@ -1,0 +1,288 @@
+//! A launch receipt only confirms process creation. Watch the window on the
+//! worker's desktop, independently of the command pipe and its next launch.
+use crate::{
+    bridge::{Pipe, valid},
+    common::*,
+    launch_window,
+};
+
+const PREFIX: &str = "DesktopTwin.Window.";
+
+#[derive(Default)]
+pub struct LastLaunch {
+    pub serial: u64,
+    pub file: String,
+    pub pid: u32,
+    pub state: String,
+    pub detail: String,
+    pub remember: bool,
+}
+impl LastLaunch {
+    pub fn snapshot(&self) -> Json {
+        if self.state.is_empty() {
+            return Json::Null;
+        }
+        let current_pid = (self.pid != 0 && self.state != "handoff").then_some(self.pid);
+        let label = message(&self.state).trim_end_matches(" · 点此查看");
+        json!({"status":self.state,"pid":current_pid,"message":label})
+    }
+    pub fn label(&self) -> String {
+        let name = Path::new(&self.file)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        format!("{} · {}", message(&self.state), name)
+    }
+    pub fn details(&self) -> String {
+        let pid = if self.pid != 0 {
+            format!(" · PID {}", self.pid)
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{pid}\n{}\n{}\n\n{}",
+            message(&self.state),
+            self.file,
+            self.detail,
+            help(&self.state)
+        )
+    }
+    pub fn pending(&self, path: &str) -> bool {
+        self.file.eq_ignore_ascii_case(path)
+            && matches!(self.state.as_str(), "waiting" | "slow" | "hung")
+    }
+}
+pub struct Watch {
+    pub name: String,
+    channel: Pipe,
+    worker: u32,
+}
+impl Watch {
+    pub fn new(worker: u32) -> Result<Self> {
+        let name = format!("{PREFIX}{}", nonce());
+        Ok(Self {
+            channel: Pipe::server(&name)?,
+            name,
+            worker,
+        })
+    }
+    pub fn receive(mut self, active: &AtomicBool, mut update: impl FnMut(String)) -> Result<()> {
+        let begin = Instant::now();
+        ensure!(
+            self.channel.accept(Some(begin + ms(4000)))? == self.worker,
+            "窗口检查助手已改变"
+        );
+        while active.load(Ordering::Acquire) {
+            let report = self.channel.recv(256, Some(begin + ms(36000)))?;
+            let state = fstr(&report, "state");
+            ensure!(matches!(
+                state.as_str(),
+                "waiting"
+                    | "slow"
+                    | "unresponsive"
+                    | "offscreen"
+                    | "timeout"
+                    | "exited"
+                    | "hung"
+                    | "minimized"
+                    | "visible"
+                    | "background"
+                    | "handoff"
+                    | "unknown"
+            ));
+            update(state);
+            if report["done"] == true {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn feedback(state: &'static str, elapsed: Duration) -> (&'static str, bool) {
+    let expired = elapsed >= ms(30000);
+    match state {
+        "waiting" if expired => ("timeout", true),
+        "waiting" if elapsed >= ms(3000) => ("slow", false),
+        "unknown" => ("unknown", expired),
+        "hung" if expired => ("unresponsive", true),
+        "offscreen" => ("offscreen", expired),
+        "minimized" => ("minimized", true),
+        "exited" | "handoff" => (state, true),
+        _ => (state, false),
+    }
+}
+
+static LATEST: AtomicU64 = AtomicU64::new(0);
+pub struct Ticket {
+    serial: u64,
+    previous: Option<usize>,
+}
+pub fn begin(interactive: bool) -> Ticket {
+    Ticket {
+        serial: LATEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
+        previous: interactive.then(|| unsafe { GetForegroundWindow() as usize }),
+    }
+}
+
+pub fn observe(
+    name: &str,
+    parent: u32,
+    file: &str,
+    target: u32,
+    created: u64,
+    ticket: Ticket,
+) -> Result<()> {
+    ensure!(valid(name, PREFIX));
+    let mut pipe = Pipe::open(name, parent)?;
+    let start = Instant::now();
+    let mut visible_since = None;
+    let mut offered = false;
+    let mut button = None;
+    let mut last = "";
+    loop {
+        // Only the first window of a recent interactive request may ask for focus.
+        // Never pull a window back after the user switches to something else.
+        let latest = ticket.serial == LATEST.load(Ordering::Relaxed);
+        let focus = ticket
+            .previous
+            .filter(|_| latest && visible_since.is_none() && start.elapsed() < ms(3000));
+        let mut state = launch_window::inspect_with_focus(target, created, focus);
+        if state == "background" && last == "visible" {
+            return pipe.send(
+                &json!({"state":last,"done":true}),
+                Instant::now() + ms(1500),
+            );
+        }
+        if state != "background" || !latest {
+            button = None;
+        } else if ticket.previous.is_some() && !offered && !elevated() {
+            button = launch_window::SwitchButton::new(file, target, created);
+            offered = button.is_some();
+        }
+        if state == "exited" {
+            // A short-lived bootstrapper can hand off to a different PID.
+            // Never report an unrelated window or automatically run it twice.
+            for _ in 0..5 {
+                if launch_window::visible_for_file(file).is_some() {
+                    state = "handoff";
+                    break;
+                }
+                pause(180);
+            }
+        }
+        let elapsed = start.elapsed();
+        let (status, mut done) = feedback(state, elapsed);
+        if matches!(status, "visible" | "background") {
+            // Keep checking briefly after first paint to catch a stalled UI.
+            let duration = if button.is_some() {
+                ms(12000)
+            } else {
+                ms(7500)
+            };
+            done = visible_since.get_or_insert_with(Instant::now).elapsed() >= duration
+                || elapsed >= ms(30000);
+        } else {
+            visible_since = None;
+        }
+        if status != last || done {
+            pipe.send(
+                &json!({"state":status,"done":done}),
+                Instant::now() + ms(1500),
+            )?;
+            last = status;
+        }
+        if done {
+            return Ok(());
+        }
+        if let Some(switch) = button.as_ref() {
+            if !switch.wait(120) {
+                button = None;
+            }
+        } else {
+            pause(if elapsed < ms(2000) && status != "visible" {
+                100
+            } else {
+                500
+            });
+        }
+    }
+}
+
+pub fn message(state: &str) -> &'static str {
+    match state {
+        "starting" => "正在启动",
+        "waiting" => "等待窗口出现",
+        "slow" => "仍未出现窗口 · 点此查看",
+        "timeout" => "30 秒未见窗口 · 点此查看",
+        "visible" => "已显示窗口",
+        "background" => "窗口在后台",
+        "focused" => "已切换到原窗口",
+        "handoff" => "检测到同程序窗口",
+        "minimized" => "窗口已最小化",
+        "offscreen" => "窗口在屏幕外 · 点此查看",
+        "skipped" => "已跳过管理员目标 · 点此查看",
+        "hung" => "窗口未响应 · 点此查看",
+        "unresponsive" => "窗口仍未响应 · 点此查看",
+        "exited" => "进程已退出 · 点此查看",
+        "failed" => "启动失败 · 点此查看",
+        _ => "无法确认窗口 · 点此查看",
+    }
+}
+
+pub fn help(state: &str) -> &'static str {
+    match state {
+        "slow" | "waiting" | "timeout" => {
+            "程序仍在运行，但尚未检测到可用窗口。请查看分身的任务栏和托盘。部分程序只允许一个实例，也请检查主桌面是否已打开。请勿反复启动。"
+        }
+        "exited" => {
+            "启动的进程已经退出，未确认同一程序的窗口。它可能已转交给其他程序，或启动时出错。请检查主桌面和分身的任务栏。"
+        }
+        "hung" | "unresponsive" => {
+            "Windows 报告窗口未响应。程序可能还在加载，请先等待恢复，避免重复启动。"
+        }
+        "minimized" => "请从分身任务栏还原窗口。",
+        "background" => "请点击分身内的「切换到」按钮或任务栏上的程序图标。无需再次启动。",
+        "offscreen" => "窗口在分身显示区域之外。可再次从工具栏打开同一程序，尝试将原窗口移回屏幕。",
+        "handoff" => "启动进程已退出，分身中有相同路径的程序窗口。请检查该窗口。",
+        "unknown" => "无法确认程序的窗口状态。请检查分身的任务栏和托盘。",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinguishes_slow_start_from_a_hung_or_exited_process() {
+        assert_eq!(feedback("waiting", ms(2999)), ("waiting", false));
+        assert_eq!(feedback("waiting", ms(3000)), ("slow", false));
+        assert_eq!(feedback("waiting", ms(30000)), ("timeout", true));
+        assert_eq!(feedback("hung", ms(9000)), ("hung", false));
+        assert_eq!(feedback("hung", ms(30000)), ("unresponsive", true));
+        assert_eq!(feedback("exited", ms(300)), ("exited", true));
+        for s in ["slow", "hung", "exited", "timeout", "unknown"] {
+            assert!(!help(s).is_empty());
+            assert_ne!(message(s), message("visible"));
+        }
+    }
+
+    #[test]
+    fn completion_allows_retry_and_snapshot_omits_local_paths() {
+        let mut item = LastLaunch {
+            file: r"C:\Private\app.exe".into(),
+            detail: "sensitive text".into(),
+            state: "hung".into(),
+            ..Default::default()
+        };
+        assert!(item.pending(r"c:\private\APP.EXE"));
+        item.state = feedback("hung", ms(30000)).0.into();
+        assert!(!item.pending(&item.file));
+        let state = item.snapshot().to_string();
+        assert!(!state.contains("Private") && !state.contains("sensitive"));
+        assert!(!state.contains("点此查看"));
+        item.pid = 42;
+        item.state = "handoff".into();
+        assert!(item.snapshot()["pid"].is_null());
+    }
+}

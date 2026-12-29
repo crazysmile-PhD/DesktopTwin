@@ -1,17 +1,25 @@
 //! Shell errors are observed in the user's own child desktop only. A hint is
 //! never authorization. The main window verifies the path and asks the user.
 use crate::{bridge::Pipe, common::*};
+use std::collections::HashSet;
 use windows_sys::Win32::UI::Accessibility::*;
 const INSPECT: u32 = WM_APP + 76;
-fn unsupported(s: &str) -> bool {
-    let s: String = s
-        .chars()
+#[derive(Debug, PartialEq, Eq)]
+enum ShellError {
+    Unsupported,
+    Elevation,
+}
+fn normalized(s: &str) -> String {
+    s.chars()
         .filter(|c| {
             !c.is_whitespace() && !matches!(c, '。' | '.' | '，' | ',' | '！' | '!' | '：' | ':')
         })
         .flat_map(char::to_lowercase)
-        .collect();
-    [
+        .collect()
+}
+fn shell_error(body: &str) -> Option<ShellError> {
+    let s = normalized(body);
+    if [
         "不支持该请求",
         "不支持此请求",
         "不支持这种请求",
@@ -23,13 +31,24 @@ fn unsupported(s: &str) -> bool {
         "不支援這個要求",
         "不支援要求",
         "不支援的要求",
-        "请求的操作需要提升",
-        "要求的作業需要提高權限",
         "therequestisnotsupported",
-        "therequestedoperationrequireselevation",
     ]
     .iter()
     .any(|v| s.contains(v))
+    {
+        return Some(ShellError::Unsupported);
+    }
+    // A path or other text containing these words is not an elevation error.
+    body.lines()
+        .any(|line| {
+            matches!(
+                normalized(line).as_str(),
+                "请求的操作需要提升"
+                    | "要求的作業需要提高權限"
+                    | "therequestedoperationrequireselevation"
+            )
+        })
+        .then_some(ShellError::Elevation)
 }
 // Reject command lines, device/UNC paths, alternate streams and bidi control
 // characters. Only one drive-qualified regular executable may be proposed.
@@ -57,21 +76,19 @@ pub fn check(file: &str) -> Result<()> {
     ensure!(matches!(kind, 2 | 3 | 6), "请输入本机程序路径");
     Ok(())
 }
-fn candidate(title: &str, body: &str) -> Option<Option<String>> {
-    if !unsupported(body) {
-        return None;
-    }
+fn candidate(title: &str, body: &str) -> Option<(ShellError, Option<String>)> {
+    let error = shell_error(body)?;
     let mut path: Option<&str> = None;
     for line in title.lines().chain(body.lines()) {
         let name = line.trim().trim_matches('"');
         if executable_name(name) {
             if path.is_some_and(|old| !old.eq_ignore_ascii_case(name)) {
-                return Some(None);
+                return Some((error, None));
             }
             path = Some(name);
         }
     }
-    Some(path.map(str::to_owned))
+    Some((error, path.map(str::to_owned)))
 }
 fn class(h: HWND) -> String {
     let mut b = [0u16; 80];
@@ -108,7 +125,7 @@ unsafe extern "system" fn collect(h: HWND, state: isize) -> i32 {
     }
     1
 }
-fn inspect(h: HWND, id: u32) -> Option<Option<String>> {
+fn inspect(h: HWND, id: u32) -> Option<(ShellError, Option<String>)> {
     unsafe {
         if h.is_null()
             || GetForegroundWindow() != h
@@ -141,7 +158,7 @@ fn inspect(h: HWND, id: u32) -> Option<Option<String>> {
 }
 unsafe extern "system" fn notice(
     _: HWINEVENTHOOK,
-    _: u32,
+    event: u32,
     h: HWND,
     _: i32,
     _: i32,
@@ -150,9 +167,28 @@ unsafe extern "system" fn notice(
 ) {
     if !h.is_null() {
         unsafe {
-            PostThreadMessageW(GetCurrentThreadId(), INSPECT, h as _, 0);
+            PostThreadMessageW(GetCurrentThreadId(), INSPECT, h as _, event as _);
         }
     }
+}
+// Foreground can return to the same dialog after the user answers our prompt.
+// Remember only recognized errors, so an early notification can be retried.
+fn first_hint<T>(
+    seen: &mut HashSet<usize>,
+    window: usize,
+    event: u32,
+    inspect: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if event == EVENT_SYSTEM_DIALOGEND {
+        seen.remove(&window);
+        return None;
+    }
+    if seen.contains(&window) {
+        return None;
+    }
+    let hint = inspect()?;
+    seen.insert(window);
+    Some(hint)
 }
 pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
     ensure!(
@@ -163,23 +199,32 @@ pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
         let mut msg: MSG = zeroed();
         PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DIALOGSTART]
-            .map(|event| SetWinEventHook(event, event, null_mut(), Some(notice), 0, 0, flags));
+        let hooks = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_DIALOGEND),
+        ]
+        .map(|(first, last)| SetWinEventHook(first, last, null_mut(), Some(notice), 0, 0, flags));
         ensure!(
             hooks.iter().any(|h| !h.is_null()),
             "Shell notifications unavailable"
         );
-        let mut last: Option<(usize, Instant)> = None;
+        let mut seen = HashSet::new();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == INSPECT {
-                if last.is_some_and(|(h, t)| h == msg.wParam && t.elapsed() < ms(2000)) {
-                    continue;
-                }
-                if let Some(file) = inspect(msg.wParam as HWND, id) {
-                    last = Some((msg.wParam, Instant::now()));
-                    // Only the executable path, never the dialog text, leaves the session.
+                // Prune stale handles if a dialog did not emit a matching end event.
+                seen.retain(|&h| IsWindow(h as HWND) != 0);
+                if let Some((error, file)) =
+                    first_hint(&mut seen, msg.wParam, msg.lParam as u32, || {
+                        inspect(msg.wParam as HWND, id)
+                    })
+                {
+                    let elevation = error == ShellError::Elevation;
+                    // Never send the dialog text outside the child session.
                     if pipe
-                        .send(&json!({"file":file}), Instant::now() + ms(2000))
+                        .send(
+                            &json!({"file":file,"elevation":elevation}),
+                            Instant::now() + ms(2000),
+                        )
                         .is_err()
                     {
                         break;
@@ -209,18 +254,53 @@ mod tests {
             "不支持该请求。",
             "不支援這個請求",
             "The request is not supported.",
-            "The requested operation requires elevation.",
         ] {
             assert_eq!(
                 candidate(r"C:\Games\Demo App.exe", s),
-                Some(Some(r"C:\Games\Demo App.exe".into()))
+                Some((
+                    ShellError::Unsupported,
+                    Some(r"C:\Games\Demo App.exe".into())
+                ))
             );
         }
         assert_eq!(
             candidate("Explorer", "Unsupported request for printer"),
             None
         );
-        assert_eq!(candidate("", "不支持该请求。"), Some(None));
+        assert_eq!(
+            candidate("", "不支持该请求。"),
+            Some((ShellError::Unsupported, None))
+        );
+    }
+    #[test]
+    fn elevation_requires_an_explicit_message() {
+        for s in [
+            "请求的操作需要提升。",
+            "要求的作業需要提高權限。",
+            "The requested operation requires elevation.",
+        ] {
+            assert_eq!(
+                candidate("Explorer", &format!("C:\\Games\\test.exe\r\n{s}")),
+                Some((ShellError::Elevation, Some(r"C:\Games\test.exe".into())))
+            );
+        }
+        assert_eq!(candidate("Explorer", r"C:\请求的操作需要提升.exe"), None);
+        assert_eq!(
+            candidate("Explorer", "不支持该请求。\r\n请求的操作需要提升。"),
+            Some((ShellError::Unsupported, None))
+        );
+    }
+    #[test]
+    fn prompt_once_per_dialog_lifetime() {
+        let mut seen = HashSet::new();
+        let mut event = |window, kind, hint| first_hint(&mut seen, window, kind, || hint);
+        assert_eq!(event(1, EVENT_SYSTEM_DIALOGSTART, None), None);
+        assert_eq!(event(1, EVENT_SYSTEM_FOREGROUND, Some(1)), Some(1));
+        assert_eq!(event(2, EVENT_SYSTEM_DIALOGSTART, Some(2)), Some(2));
+        assert_eq!(event(1, EVENT_SYSTEM_FOREGROUND, Some(1)), None);
+        assert_eq!(event(1, EVENT_SYSTEM_DIALOGEND, Some(1)), None);
+        assert_eq!(event(1, EVENT_SYSTEM_DIALOGSTART, Some(3)), Some(3));
+        assert_eq!(event(2, EVENT_SYSTEM_FOREGROUND, Some(2)), None);
     }
     #[test]
     fn no_implicit_arguments_or_network_targets() {
@@ -238,11 +318,11 @@ mod tests {
         }
         assert_eq!(
             candidate("Explorer", "C:\\Games\\test.exe\r\n不支持该请求。"),
-            Some(Some(r"C:\Games\test.exe".into()))
+            Some((ShellError::Unsupported, Some(r"C:\Games\test.exe".into())))
         );
         assert_eq!(
             candidate(r"C:\A.exe", "D:\\B.exe\n不支持该请求。"),
-            Some(None)
+            Some((ShellError::Unsupported, None))
         );
     }
 }
