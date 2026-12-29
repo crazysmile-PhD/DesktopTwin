@@ -21,10 +21,13 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $client = Join-Path $PSScriptRoot 'control-client.ps1'
 $action = $Action.ToLowerInvariant()
+# Preserve literal window titles that look like ISO dates on PowerShell 7.5+.
+$jsonOptions = @{}
+if ($PSVersionTable.PSVersion -ge [version]'7.5') { $jsonOptions.DateKind = 'String' }
 
 function Invoke-DesktopTwinRequest([hashtable]$Body, [int]$Timeout = 30000) {
     $packet = ConvertTo-Json $Body -Compress
-    $response = & $client -PipeName $PipeName -RequestJson $packet -TimeoutMilliseconds $Timeout | ConvertFrom-Json
+    $response = & $client -PipeName $PipeName -RequestJson $packet -TimeoutMilliseconds $Timeout | ConvertFrom-Json @jsonOptions
     if (!$response.ok) { throw $response.error }
     $response.result
 }
@@ -105,7 +108,8 @@ try {
     else {
         if (!$PipeName) { throw 'Supply the -PipeName returned by open or start.' }
         $body = @{command=$action}
-        foreach ($field in 'X','Y','EndX','EndY','Delta','Button','Count','Key','Text','WindowId','ProcessId') {
+        if ($PSBoundParameters.ContainsKey('Button')) { $body.button = $Button.ToLowerInvariant() }
+        foreach ($field in 'X','Y','EndX','EndY','Delta','Count','Key','Text','WindowId','ProcessId') {
             if ($PSBoundParameters.ContainsKey($field)) { $body[$field] = $PSBoundParameters[$field] }
         }
         $result = switch ($action) {
