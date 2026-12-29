@@ -605,57 +605,72 @@ impl Opt {
         let mut seen = HashSet::new();
         let mut it = args.iter();
         while let Some(k) = it.next() {
-            ensure!(seen.insert(k), "duplicate argument");
+            ensure!(seen.insert(k), "duplicate argument {k}");
             if k == "--list" {
-                ensure!(args.len() == 1);
+                ensure!(args.len() == 1, "--list must be used alone");
                 opt.list = true;
                 continue;
             }
-            let v = it.next().context("missing value")?;
-            ensure!(
-                !v.trim().is_empty() && !v.starts_with("--"),
-                "missing value for {k}"
-            );
-            if k == "--seconds" || k == "--game-pid" {
-                ensure!(
-                    v.bytes().all(|b| b.is_ascii_digit()),
-                    "expected positive integer for {k}"
-                );
-            }
-            if k == "--game" || k == "--process" {
-                let name = stem(v);
-                ensure!(
-                    !name.is_empty()
-                        && name.trim() == name
-                        && !name.ends_with('.')
-                        && name.encode_utf16().count() <= 255
-                        && !name.chars().any(|c| c.is_control())
-                        && !name.contains(['/', ':', '\\', '*', '?', '<', '>', '|', '"']),
-                    "expected executable name for {k}"
-                );
-            }
+            let mut value = || {
+                it.next()
+                    .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                    .with_context(|| format!("missing value for {k}"))
+            };
             match k.as_str() {
-                "--seconds" => opt.seconds = v.parse()?,
-                "--out" => opt.out = v.into(),
-                "--game" => opt.game = stem(v).to_owned(),
-                "--process" => opt.process = stem(v).to_owned(),
-                "--game-pid" => {
-                    opt.pid = v.parse()?;
-                    ensure!(opt.pid > 0 && opt.pid <= i32::MAX as u32)
+                "--out" => opt.out = value()?.into(),
+                "--seconds" | "--game-pid" => {
+                    let v = value()?;
+                    let max = if k == "--seconds" {
+                        3600
+                    } else {
+                        i32::MAX as u32
+                    };
+                    let n = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=max).contains(n) && v.bytes().all(|b| b.is_ascii_digit()))
+                        .with_context(|| format!("{k} expects an integer from 1 to {max}"))?;
+                    if k == "--seconds" {
+                        opt.seconds = n;
+                    } else {
+                        opt.pid = n;
+                    }
+                }
+                "--game" | "--process" => {
+                    let name = stem(value()?);
+                    ensure!(
+                        !name.is_empty()
+                            && name.trim() == name
+                            && !name.ends_with('.')
+                            && name.encode_utf16().count() <= 255
+                            && !name.chars().any(|c| c.is_control())
+                            && !name.contains(['/', ':', '\\', '*', '?', '<', '>', '|', '"']),
+                        "expected executable name for {k}"
+                    );
+                    if k == "--game" {
+                        opt.game = name.to_owned();
+                    } else {
+                        opt.process = name.to_owned();
+                    }
                 }
                 _ => bail!("unknown argument {k}"),
             }
         }
         ensure!(
-            (1..=3600).contains(&opt.seconds)
-                && [opt.pid != 0, !opt.game.is_empty(), !opt.process.is_empty()]
-                    .iter()
-                    .filter(|x| **x)
-                    .count()
-                    <= 1,
-            "incompatible options"
+            [opt.pid != 0, !opt.game.is_empty(), !opt.process.is_empty()]
+                .iter()
+                .filter(|x| **x)
+                .count()
+                <= 1,
+            "use only one of --game, --game-pid or --process"
         );
-        ensure!(!opt.out.to_string_lossy().starts_with(r"\\"));
+        ensure!(
+            !matches!(
+                opt.out.as_os_str().as_encoded_bytes(),
+                [b'/' | b'\\', b'/' | b'\\', ..]
+            ),
+            "--out expects a local folder"
+        );
         Ok(opt)
     }
     fn record(self) -> Result<Json> {
@@ -792,8 +807,32 @@ impl Opt {
         Ok(report)
     }
 }
-pub fn run(args: &[String]) -> i32 {
+// The live meter shares the recorder binary but must never write a report,
+// including when invoked with incorrect arguments or different filename casing.
+fn live_mode(path: &Path, args: &[String]) -> Result<bool> {
     if args == ["--live"] {
+        return Ok(true);
+    }
+    let live = path.file_stem().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("livefps")
+    });
+    ensure!(
+        !live || args.is_empty(),
+        "LiveFPS takes no arguments. Use DesktopTwin.FrameRecorder.exe to record."
+    );
+    Ok(live)
+}
+pub fn run(args: &[String]) -> i32 {
+    let live = match live_mode(&exe(), args) {
+        Ok(live) => live,
+        Err(e) => {
+            println!("{}", json!({"ok":false,"error":e.to_string()}));
+            return 2;
+        }
+    };
+    if live {
         return match live_console() {
             Ok(()) => 0,
             Err(e) => {
@@ -847,6 +886,43 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_meter_never_falls_through_to_recording() {
+        for name in ["DesktopTwin.LiveFPS.exe", "desktoptwin.livefps.EXE"] {
+            let path = Path::new(name);
+            assert!(live_mode(path, &[]).unwrap());
+            assert!(live_mode(path, &["--live".into()]).unwrap());
+            assert!(live_mode(path, &["--seconds".into(), "1".into()]).is_err());
+            assert!(live_mode(path, &["--bad".into()]).is_err());
+        }
+        let path = Path::new("DesktopTwin.FrameRecorder.exe");
+        assert!(!live_mode(path, &[]).unwrap());
+        assert!(live_mode(path, &["--live".into()]).unwrap());
+    }
+    #[test]
+    fn recorder_rejects_network_output_with_either_separator() {
+        for prefix in [r"\\", "//", r"\/", r"/\"] {
+            let path = format!("{prefix}host/share");
+            assert!(Opt::parse(&["--out".into(), path]).is_err());
+        }
+        for path in [r".\FPS", "C:/Local Folder/FPS"] {
+            assert!(Opt::parse(&["--out".into(), path.into()]).is_ok());
+        }
+    }
+    #[test]
+    fn recorder_errors_identify_the_bad_option() {
+        for input in [
+            "--seconds 0",
+            "--game-pid 0",
+            "--list --seconds 1",
+            "--bad",
+            "--out",
+        ] {
+            let args: Vec<_> = input.split_whitespace().map(str::to_owned).collect();
+            let message = Opt::parse(&args).err().unwrap().to_string();
+            assert!(message.contains(&args[0]), "{message}");
+        }
+    }
     #[test]
     fn live_display_distinguishes_zero_stale_and_missing_samples() {
         let mut history = History::default();
