@@ -4,7 +4,7 @@ use crate::{
     fps, guard,
     input::{Input, Packet},
     rdp::Rdp,
-    settings::{Position, Settings, tr},
+    settings::{Position, Session, Settings, tr},
     ui::{self, *},
 };
 use std::sync::mpsc;
@@ -71,7 +71,9 @@ impl App {
         }
     }
     fn mark(&mut self) {
-        if !self.agent {
+        // Protected settings are read-only for this entire run. Retrying on
+        // every window move or again on exit would only repeat the warning.
+        if !self.agent && !self.cfg.protected {
             self.dirty = true;
             self.timer(2, 800)
         }
@@ -733,28 +735,28 @@ impl App {
             RES | 210..=213 => {
                 let (x, y) = if id == RES {
                     let (a, b) = self.cfg.session.size();
-                    let (ans, val) = prompt(
-                        self.h,
-                        &tr("Resolution.Title"),
-                        "640 × 480 – 7680 × 4320",
-                        &format!("{a} x {b}"),
-                        false,
-                        &[&tr("Common.Apply")],
-                    );
-                    if ans != 1 {
-                        return Ok(());
+                    let mut value = format!("{a} x {b}");
+                    let mut hint = Session::range_text("Resolution.Range");
+                    loop {
+                        let (ans, input) = prompt(
+                            self.h,
+                            &tr("Resolution.Title"),
+                            &hint,
+                            &value,
+                            false,
+                            &[&tr("Common.Apply")],
+                        );
+                        if ans != 1 {
+                            return Ok(());
+                        }
+                        match Session::parse_size(&input) {
+                            Ok(size) => break size,
+                            Err(message) => {
+                                hint = message;
+                                value = input;
+                            }
+                        }
                     }
-                    let v = val
-                        .split(['×', 'X', 'x', ' ', ','])
-                        .filter(|s| !s.is_empty())
-                        .map(str::parse::<i32>)
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    ensure!(
-                        v.len() == 2 && crate::settings::Session::valid((v[0], v[1])),
-                        "{}",
-                        tr("Svc.Error.ResolutionRange")
-                    );
-                    (v[0], v[1])
                 } else {
                     RESOLUTIONS[id as usize - 210]
                 };
@@ -809,7 +811,10 @@ impl App {
             AUTO => {
                 let l = &mut self.cfg.launch;
                 if !l.auto_launch_on_connect && l.run_as_administrator {
-                    ensure!(l.target_path.is_some());
+                    if l.target_path.is_none() {
+                        info(self.h, &tr("Startup.NeedTarget.Message"));
+                        return Ok(());
+                    }
                     if !confirm(
                         self.h,
                         &format!(
@@ -1615,7 +1620,11 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
             if a.cfg.protected {
-                info(h, "无法读取设置，本次不会覆盖旧文件。")
+                let path = data().join("settings.json");
+                info(
+                    h,
+                    &tr("App.SettingsProtected").replace("{0}", &path.to_string_lossy()),
+                )
             }
         }
         let mut m: MSG = zeroed();

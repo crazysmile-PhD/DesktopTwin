@@ -29,11 +29,36 @@ impl Default for Session {
     }
 }
 impl Session {
+    const MIN_SIZE: (i32, i32) = (640, 480);
+    const MAX_SIZE: (i32, i32) = (7680, 4320);
+
     pub fn size(&self) -> (i32, i32) {
         (self.desktop_width, self.desktop_height)
     }
     pub fn valid((x, y): (i32, i32)) -> bool {
-        (640..=7680).contains(&x) && (480..=4320).contains(&y)
+        (Self::MIN_SIZE.0..=Self::MAX_SIZE.0).contains(&x)
+            && (Self::MIN_SIZE.1..=Self::MAX_SIZE.1).contains(&y)
+    }
+    pub fn range_text(key: &str) -> String {
+        let (min_w, min_h) = Self::MIN_SIZE;
+        let (max_w, max_h) = Self::MAX_SIZE;
+        tr(key)
+            .replace("{0}", &min_w.to_string())
+            .replace("{1}", &min_h.to_string())
+            .replace("{2}", &max_w.to_string())
+            .replace("{3}", &max_h.to_string())
+    }
+    pub fn parse_size(text: &str) -> std::result::Result<(i32, i32), String> {
+        let text = text.trim();
+        let (width, height) = text
+            .split_once(['×', 'X', 'x', ',', '，'])
+            .or_else(|| text.split_once(char::is_whitespace))
+            .ok_or_else(|| tr("Resolution.Error.NotInteger"))?;
+        match (width.trim().parse(), height.trim().parse()) {
+            (Ok(x), Ok(y)) if Self::valid((x, y)) => Ok((x, y)),
+            (Ok(_), Ok(_)) => Err(Self::range_text("Resolution.Error.OutOfRange")),
+            _ => Err(tr("Resolution.Error.NotInteger")),
+        }
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -169,6 +194,7 @@ impl Settings {
             if v[k].is_null() {
                 v[k] = json!({})
             }
+            ensure!(v[k].is_object(), "{k} 应为对象");
         }
         let smart = v["Session"]["AutomaticDesktopSize"] == true;
         if v["Launch"]["RecentTargets"].is_null() {
@@ -320,6 +346,26 @@ mod tests {
 mod compatibility_tests {
     use super::*;
     #[test]
+    fn rejects_malformed_sections_without_panicking() {
+        for key in ["Launch", "Session", "Window"] {
+            for invalid in [json!(false), json!(42), json!(""), json!([])] {
+                let doc = json!({ (key): invalid });
+                assert!(Settings::decode(&doc.to_string()).is_err(), "{doc}");
+            }
+        }
+    }
+    #[test]
+    fn accepts_null_sections_and_recent_targets() {
+        for doc in [
+            r#"{"Launch":null,"Session":null,"Window":null}"#,
+            r#"{"Launch":{"RecentTargets":null}}"#,
+        ] {
+            let settings = Settings::decode(doc).unwrap();
+            assert!(!settings.protected && settings.launch.recent_targets.is_empty());
+            assert_eq!(settings.session.size(), Session::default().size());
+        }
+    }
+    #[test]
     fn rejects_incompatible_documents_without_writing() {
         for s in ["null", "[]", "42", "{", r#"{"SettingsVersion":"9"}"#] {
             assert!(Settings::decode(s).is_err());
@@ -341,6 +387,39 @@ mod compatibility_tests {
     fn administrator_auto_launch_needs_valid_authorization() {
         let cfg=Settings::decode(r#"{"SettingsVersion":2,"Launch":{"TargetPath":"C:\\App.exe","RunAsAdministrator":true,"AutoLaunchOnConnect":true,"ElevatedAutoLaunchConsent":"not a token"}}"#).unwrap();
         assert!(!cfg.launch.permitted() && !cfg.launch.auto_launch_on_connect);
+    }
+    #[test]
+    fn custom_resolution_input_and_messages() {
+        for text in [
+            "1920x1080",
+            "1920 X 1080",
+            "1920 × 1080",
+            "1920，1080",
+            "1920 1080",
+        ] {
+            assert_eq!(Session::parse_size(text), Ok((1920, 1080)));
+        }
+        for text in [
+            "",
+            "x",
+            "1920",
+            "1920xabc",
+            "1920 1080 60",
+            "1920xx1080",
+            "640,480,",
+        ] {
+            assert_eq!(
+                Session::parse_size(text).unwrap_err(),
+                tr("Resolution.Error.NotInteger")
+            );
+        }
+        for text in ["639 x 480", "7680x4321"] {
+            let message = Session::parse_size(text).unwrap_err();
+            assert!(!message.contains('{'));
+            for bound in ["640", "480", "7680", "4320"] {
+                assert!(message.contains(bound));
+            }
+        }
     }
     #[test]
     fn resolution_boundaries() {

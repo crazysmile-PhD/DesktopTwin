@@ -7,7 +7,7 @@ use crate::{
 use std::cell::RefCell;
 use windows_sys::Win32::{
     Graphics::Dwm::*,
-    System::{DataExchange::*, Memory::*},
+    System::{DataExchange::*, Memory::*, SystemServices::SS_NOPREFIX},
     UI::{Controls::Dialogs::*, Shell::*},
 };
 pub const ACTION: u32 = WM_APP + 4;
@@ -445,15 +445,7 @@ pub fn update_rate(bar: HWND, rate: String) {
         }
     })
 }
-pub fn update(
-    h: HWND,
-    bar: HWND,
-    s: &Settings,
-    live: bool,
-    ready: bool,
-    full: bool,
-    status: String,
-) {
+fn toolbar_actions(s: &Settings, live: bool, full: bool) -> Vec<(u32, String, bool)> {
     let a = &s.session;
     let mut items = vec![(MENU, tr("Main.ControlCenter"), false)];
     if live && !a.watch_mode {
@@ -503,7 +495,7 @@ pub fn update(
             } else {
                 "Main.Audio.Mute"
             })
-            .split(['，', ',', '；'])
+            .split(['，', ',', '；', ';'])
             .next()
             .unwrap_or_default()
             .to_owned(),
@@ -518,8 +510,22 @@ pub fn update(
             }),
             a.watch_mode,
         ),
-        (TASK, tr("Main.SwitchWindow"), false),
     ]);
+    if live && !a.watch_mode {
+        items.push((TASK, tr("Main.SwitchWindow"), false));
+    }
+    items
+}
+pub fn update(
+    h: HWND,
+    bar: HWND,
+    s: &Settings,
+    live: bool,
+    ready: bool,
+    full: bool,
+    status: String,
+) {
+    let items = toolbar_actions(s, live, full);
     PAINT.with_borrow_mut(|v| {
         v.status = status;
         v.show_fps = live && !s.window.hide_live_fps;
@@ -975,24 +981,27 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
         );
         add(m, HIDE, "Tray.Hide", false);
         sep(m);
-        if live && !a.watch_mode {
+        let can_control = live && !a.watch_mode;
+        if can_control {
             add(m, QUICK, "Main.QuickOpen", false);
             add(m, QUICK_ADMIN, "Menu.QuickOpenAdmin", false);
         }
         add(m, SET, "Menu.SelectTarget", false);
         if let Some(file) = &l.target_path {
-            add(
-                m,
-                LAUNCH,
-                if l.run_as_administrator {
-                    "Menu.LaunchElevated"
-                } else {
-                    "Menu.LaunchTarget"
-                },
-                false,
-            );
+            if can_control {
+                add(
+                    m,
+                    LAUNCH,
+                    if l.run_as_administrator {
+                        "Menu.LaunchElevated"
+                    } else {
+                        "Menu.LaunchTarget"
+                    },
+                    false,
+                );
+            }
             let label = format!("{}   {}", file, l.target_arguments);
-            AppendMenuW(m, MF_GRAYED, 0, w(label).as_ptr());
+            AppendMenuW(m, MF_GRAYED, 0, w(label.replace('&', "&&")).as_ptr());
             add(m, ARGS, "启动参数…", false)
         }
         if !l.recent_targets.is_empty() {
@@ -1052,8 +1061,10 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
             "Menu.SendSystemShortcuts",
             a.send_system_shortcuts_to_remote,
         );
-        add(keys, DESK, "Menu.SendWinD", false);
-        add(keys, TASK, "Menu.SendWinTab", false);
+        if can_control {
+            add(keys, DESK, "Menu.SendWinD", false);
+            add(keys, TASK, "Menu.SendWinTab", false);
+        }
         sep(m);
         let diag = sub(m, "Menu.Diagnostics");
         add(diag, LAST_ISSUE, "Menu.LastIssue", false);
@@ -1189,7 +1200,7 @@ pub fn prompt(
             11,
             "STATIC",
             text,
-            0,
+            SS_NOPREFIX as u32,
             rect4(dp(17), dp(12), cw - dp(34), dp(24)),
         );
         let edit = make(
@@ -1242,7 +1253,8 @@ pub fn prompt(
                 if m.wParam == 27 {
                     break 2;
                 }
-                if m.wParam == 13 && !report {
+                // Let IsDialogMessage activate the focused button, including Cancel.
+                if m.wParam == 13 && !report && m.hwnd == edit {
                     break 1;
                 }
             }
@@ -1264,6 +1276,17 @@ pub fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn toolbar_only_offers_remote_input_in_control_mode() {
+        let mut cfg = Settings::default();
+        for (live, watch) in [(false, false), (true, true), (true, false)] {
+            cfg.session.watch_mode = watch;
+            let items = toolbar_actions(&cfg, live, false);
+            for id in [QUICK, TASK] {
+                assert_eq!(items.iter().any(|a| a.0 == id), live && !watch);
+            }
+        }
+    }
     #[test]
     fn ratios() {
         assert_eq!(aspect(1920, 1080, (1920, 1080)), (0, 0, 1920, 1080));
