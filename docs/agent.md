@@ -61,11 +61,11 @@ $job = Start-Process -FilePath .\DesktopTwin.FrameRecorder.exe -WindowStyle Hidd
 
 ### 从源码构建
 
-只需记录器时运行 `pwsh -File build/publish-agent.ps1 -RecorderOnly`。省略 `-RecorderOnly` 可一并构建 AI 控制工具，添加 `-SelfContained` 可让 AI 宿主附带运行时。默认输出到 `artifacts/publish/agent`。首次构建从 GitHub 下载固定版本的 PresentMon 和两份许可文件，并校验各自的 SHA-256。若 `artifacts/cache/PresentMon/2.6.1` 已有三个校验通过的文件，可离线复用这些文件。
+在 Windows x64 上安装 Rust stable MSVC、Visual Studio C++ 生成工具、Windows SDK 和 PowerShell 7。在仓库根目录运行 `pwsh -File ./build.ps1`，主程序、AI 控制工具、帧率记录器和实时帧率工具默认输出到 `dist`。首次构建从 GitHub 下载固定版本的 PresentMon 和两份许可文件，并校验各自的 SHA-256。若 `target/PresentMon/2.6.1` 已有三个校验通过的文件，可添加 `-UseCachedPresentMon` 只使用本地的 PresentMon 缓存。
 
 ## 让 AI 从启动到退出操作分身
 
-在 Windows 上用 PowerShell 7 运行下列命令。框架依赖版需要 .NET 11 Desktop Runtime。保留 `DesktopTwin-AI.exe`、`agent.ps1` 和 `control-client.ps1` 在同一目录。`DesktopTwin-AI.exe` 由脚本传入每次新建的本机管道名，直接双击不会启用控制。
+在 Windows 上用 PowerShell 7 进入解压后的程序目录或构建生成的 `dist` 目录，运行下列命令。保留 `DesktopTwin-AI.exe`、`agent.ps1` 和 `control-client.ps1` 在同一目录。`DesktopTwin-AI.exe` 由脚本传入每次新建的本机管道名，直接双击不会启用控制。
 
 ```powershell
 $dt = .\agent.ps1 start -EnableChildSessions
