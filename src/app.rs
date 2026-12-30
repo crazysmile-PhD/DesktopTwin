@@ -8,7 +8,7 @@ use crate::{
     control::{Control, Dispatch, Receiver, Snapshot},
     fps, guard,
     input::{Input, Packet, RelativeInput},
-    launch_watch::{LastLaunch, displayed},
+    launch_watch::{Admission, Approval, Badge, LastLaunch},
     rdp::Rdp,
     settings::{Position, Session, Settings, tr},
     timers::{self, Timer},
@@ -142,15 +142,10 @@ impl App {
         self.status = s;
         self.refresh()
     }
-    fn launch_status(&mut self, status: &str) {
-        if self.last_launch.state == status {
+    fn launch_status(&mut self, status: LaunchState) {
+        let Some(badge) = self.last_launch.transition(status, Instant::now()) else {
             return;
-        }
-        self.last_launch.state = status.to_owned();
-        self.last_launch.elapsed_ms = self
-            .last_launch
-            .requested
-            .map(|t| t.elapsed().as_millis() as u64);
+        };
         log(format!(
             "启动状态 {status} · PID {} · 请求后 {} ms",
             self.last_launch.pid,
@@ -159,7 +154,7 @@ impl App {
         if self.role.agent() {
             return;
         }
-        if self.last_launch.remember && (displayed(status) || status == "minimized") {
+        if self.last_launch.remember && (status.displayed() || status == LaunchState::Minimized) {
             self.last_launch.remember = false;
             if self.cfg.launch.remember_quick(&self.last_launch.file) {
                 self.mark();
@@ -169,15 +164,7 @@ impl App {
         ui::update_launch(self.bar, self.last_launch.label());
         self.last_over = Instant::now();
         self.toolbar();
-        self.timer(
-            Timer::Launch,
-            match status {
-                "starting" => 1500,
-                "preparing" | "waiting" | "slow" | "hung" | "hypWaiting" => 0,
-                "visible" | "focused" | "hypWindow" => 4000,
-                _ => 14000,
-            },
-        );
+        self.timer(Timer::Launch, badge.timer());
     }
     fn focus(&self) -> bool {
         unsafe {
@@ -409,7 +396,7 @@ impl App {
             if self.cfg.launch.run_as_administrator && !elevated() {
                 self.last_launch.file = self.cfg.launch.target_path.clone().unwrap_or_default();
                 self.last_launch.detail = "目标设为管理员启动。可在控制中心取消管理员选项，或保存工作后以管理员身份重新运行 DesktopTwin.exe。".into();
-                self.launch_status("skipped");
+                self.launch_status(LaunchState::Skipped);
             } else if let Err(e) = self.launch(false) {
                 self.announce(e.to_string())
             }
@@ -515,7 +502,15 @@ impl App {
     fn show_batch_progress(&mut self) {
         if let Some(batch) = &self.batch {
             ui::update_launch(self.bar, batch.label());
-            self.timer(Timer::Launch, if batch.pending() { 0 } else { 18000 });
+            self.timer(
+                Timer::Launch,
+                if batch.pending() {
+                    Badge::Persistent
+                } else {
+                    Badge::Batch
+                }
+                .timer(),
+            );
             self.last_over = Instant::now();
             self.toolbar();
         }
@@ -564,6 +559,10 @@ impl App {
         let prompt = format!(
             "要在当前分身中以管理员权限打开 {name} 吗？\n\n{file}{details}\n\n{why}\n仅授权这一次。"
         );
+        let permission = Approval {
+            session: id,
+            epoch: self.work.epoch(),
+        };
         let accepted = self.dialog(|app| unsafe {
             MessageBoxW(
                 app.h,
@@ -572,8 +571,7 @@ impl App {
                 MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
             ) == IDOK
         });
-        if accepted {
-            ensure!(self.require(true)? == id, "分身已改变，未启动。");
+        if permission.confirm(accepted, || Ok((self.require(true)?, self.work.epoch())))? {
             self.open_in(file, args, true, true, true, cwd)
         } else {
             self.announce("已取消本次启动".into());
@@ -597,17 +595,18 @@ impl App {
             !admin || elevated(),
             "当前为普通权限，请取消目标的管理员选项或以管理员身份重新运行 DesktopTwin.exe。"
         );
-        if interactive && self.dispatch.busy() && self.last_launch.file.eq_ignore_ascii_case(&file)
+        match self
+            .last_launch
+            .admit(&file, self.dispatch.busy(), interactive)
         {
-            return Ok(());
-        }
-        ensure!(!self.dispatch.busy(), "正在处理上一次启动请求，请稍后再试");
-        if self.last_launch.pending(&file) {
-            if interactive {
+            Admission::Ignored => return Ok(()),
+            Admission::Busy => bail!("正在处理上一次启动请求，请稍后再试"),
+            Admission::ShowPrevious => {
                 ui::update_launch(self.bar, self.last_launch.label());
                 return Ok(());
             }
-            bail!("该程序正在等待窗口出现，未重复启动")
+            Admission::Duplicate => bail!("该程序正在等待窗口出现，未重复启动"),
+            Admission::Start => {}
         }
         let active = self.work.active().context("No active connection")?;
         self.batch = None;
@@ -628,7 +627,7 @@ impl App {
         let attached = self.control.attached();
         let background = self.role.agent();
         self.dispatch = Dispatch::Single(key);
-        self.launch_status("starting");
+        self.launch_status(LaunchState::Starting);
         thread::spawn(move || {
             let start = Instant::now();
             let options = bridge::LaunchOptions {
@@ -1087,7 +1086,9 @@ impl App {
                     self.dialog(|app| {
                         prompt(app.h, "启动清单 · 结果", &label, &details, true, &[])
                     });
-                } else if self.last_launch.state == "hypAdmin" && !self.cfg.session.watch_mode {
+                } else if self.last_launch.state == LaunchState::HypAdmin
+                    && !self.cfg.session.watch_mode
+                {
                     let id = self.require(true)?;
                     if self.ask(&format!(
                         "{}\n\n要请求 Windows 授权，在当前分身启动一次 HoYoPlay 吗？不传递额外参数。",
@@ -1630,7 +1631,7 @@ impl App {
                             serial: self.last_launch.serial.wrapping_add(1),
                             ..Default::default()
                         };
-                        self.launch_status("approvalRequired");
+                        self.launch_status(LaunchState::ApprovalRequired);
                     }
                 } else if self.dispatch.busy() {
                     self.announce("正在处理上一次启动请求，本次双击未启动。".into());
@@ -1664,7 +1665,7 @@ impl App {
             }
             Event::NeedsApproval(key, file, args, code) if self.finish_single(key) => {
                 self.last_launch.detail = format!("Windows 要求提升权限（{code}）。");
-                self.launch_status("approvalRequired");
+                self.launch_status(LaunchState::ApprovalRequired);
                 if self.phase == Phase::Live && !self.watch_mode() && !self.role.agent() {
                     self.approve(file, args, None, "Windows 要求提升权限（740）。")?;
                 }
@@ -1675,7 +1676,7 @@ impl App {
                     self.dialog(|app| info(app.h, &s))
                 }
                 self.last_launch.detail = s;
-                self.launch_status("failed");
+                self.launch_status(LaunchState::Failed);
             }
             Event::Launched(key, pid, elapsed, focused) if self.finish_single(key) => {
                 self.last_launch.pid = pid;
@@ -1687,14 +1688,16 @@ impl App {
                         "助手响应"
                     }
                 );
-                self.launch_status(if focused { "focused" } else { "waiting" })
+                self.launch_status(if focused {
+                    LaunchState::Focused
+                } else {
+                    LaunchState::Waiting
+                })
             }
             Event::LaunchUpdate(key, pid, state)
-                if key.epoch == self.work.epoch()
-                    && key.serial == self.last_launch.serial
-                    && pid == self.last_launch.pid =>
+                if self.last_launch.follows(self.work.epoch(), key, pid) =>
             {
-                self.launch_status(&state);
+                self.launch_status(state);
             }
             Event::InputFailed(id, s)
                 if id.epoch == self.work.epoch() && self.input.fail(id, &s) =>
@@ -1801,8 +1804,10 @@ impl App {
                 self.fail("注销超时，请检查分身会话状态。".into())
             }
             Timer::Position => self.position(),
-            Timer::Launch if self.dispatch.busy() && self.last_launch.state == "starting" => {
-                self.launch_status("preparing")
+            Timer::Launch
+                if self.dispatch.busy() && self.last_launch.state == LaunchState::Starting =>
+            {
+                self.launch_status(LaunchState::Preparing)
             }
             Timer::Launch => ui::update_launch(self.bar, String::new()),
             Timer::Logoff => {}

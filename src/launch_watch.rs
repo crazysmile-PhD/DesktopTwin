@@ -16,31 +16,29 @@ pub struct LastLaunch {
     pub elapsed_ms: Option<u64>,
     pub file: String,
     pub pid: u32,
-    pub state: String,
+    pub state: LaunchState,
     pub detail: String,
     pub remember: bool,
 }
 impl LastLaunch {
     pub fn snapshot(&self) -> Json {
-        if self.state.is_empty() {
+        if self.state == LaunchState::Idle {
             return Json::Null;
         }
-        let current_pid =
-            (self.pid != 0 && self.state != "handoff" && !self.state.starts_with("hyp"))
-                .then_some(self.pid);
-        let label = message(&self.state).trim_end_matches(" · 点此查看");
-        if self.state == "approvalRequired" {
-            return json!({"status":self.state,"pid":null,"message":label,
+        let current_pid = (self.pid != 0 && !self.state.hides_pid()).then_some(self.pid);
+        let label = message(self.state.as_str()).trim_end_matches(" · 点此查看");
+        if self.state == LaunchState::ApprovalRequired {
+            return json!({"status":self.state.as_str(),"pid":null,"message":label,
                "program":Path::new(&self.file).file_name().and_then(|s|s.to_str())});
         }
-        json!({"status":self.state,"pid":current_pid,"message":label})
+        json!({"status":self.state.as_str(),"pid":current_pid,"message":label})
     }
     pub fn label(&self) -> String {
         let name = Path::new(&self.file)
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy();
-        format!("{} · {}", message(&self.state), name)
+        format!("{} · {}", message(self.state.as_str()), name)
     }
     pub fn details(&self) -> String {
         let pid = if self.pid != 0 {
@@ -53,18 +51,107 @@ impl LastLaunch {
             .map_or_else(String::new, |ms| format!("\n收到该状态时距请求 {ms} ms"));
         format!(
             "{}{pid}{timing}\n{}\n{}\n\n{}",
-            message(&self.state),
+            message(self.state.as_str()),
             self.file,
             self.detail,
-            help(&self.state)
+            help(self.state.as_str())
         )
     }
     pub fn pending(&self, path: &str) -> bool {
-        self.file.eq_ignore_ascii_case(path)
-            && matches!(
-                self.state.as_str(),
-                "waiting" | "slow" | "hung" | "hypWaiting"
-            )
+        self.file.eq_ignore_ascii_case(path) && self.state.pending()
+    }
+    pub fn admit(&self, path: &str, busy: bool, interactive: bool) -> Admission {
+        match (busy, self.file.eq_ignore_ascii_case(path), interactive) {
+            (true, true, true) => Admission::Ignored,
+            (true, _, _) => Admission::Busy,
+            (false, true, true) if self.state.pending() => Admission::ShowPrevious,
+            (false, true, false) if self.state.pending() => Admission::Duplicate,
+            _ => Admission::Start,
+        }
+    }
+    pub fn follows(&self, epoch: u64, key: LaunchId, pid: u32) -> bool {
+        key.epoch == epoch && key.serial == self.serial && pid != 0 && pid == self.pid
+    }
+    pub fn transition(&mut self, next: LaunchState, now: Instant) -> Option<Badge> {
+        use LaunchState::*;
+        if self.state == next {
+            return None;
+        }
+        let allowed = match self.state {
+            Idle => matches!(next, Starting | ApprovalRequired | Skipped),
+            Starting | Preparing => {
+                matches!(next, Waiting | Focused | Failed | ApprovalRequired)
+                    || (self.state == Starting && next == Preparing)
+            }
+            Waiting | Hung | Slow | Visible | Background | Offscreen | Unknown | HypWaiting => {
+                LaunchState::worker(next.as_str()).is_some()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return None;
+        }
+        self.state = next;
+        self.elapsed_ms = self
+            .requested
+            .map(|start| now.saturating_duration_since(start).as_millis() as u64);
+        Some(match next {
+            Starting => Badge::Prepare,
+            Preparing | Waiting | Slow | Hung | HypWaiting => Badge::Persistent,
+            Visible | Focused | HypWindow => Badge::Brief,
+            _ => Badge::Detail,
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Admission {
+    Start,
+    Ignored,
+    Busy,
+    ShowPrevious,
+    Duplicate,
+}
+#[derive(Debug, Eq, PartialEq)]
+pub enum Badge {
+    Persistent,
+    Prepare,
+    Brief,
+    Detail,
+    Batch,
+}
+impl Badge {
+    pub fn timer(self) -> u32 {
+        match self {
+            Badge::Persistent => 0,
+            Badge::Prepare => 1500,
+            Badge::Brief => 4000,
+            Badge::Detail => 14000,
+            Badge::Batch => 18000,
+        }
+    }
+}
+
+/// An affirmative response is valid only for the exact session and
+/// connection that displayed the prompt. Consume it, including on cancel.
+pub struct Approval {
+    pub session: u32,
+    pub epoch: u64,
+}
+impl Approval {
+    pub fn confirm(
+        self,
+        accepted: bool,
+        current: impl FnOnce() -> Result<(u32, u64)>,
+    ) -> Result<bool> {
+        if !accepted {
+            return Ok(false);
+        }
+        ensure!(
+            current()? == (self.session, self.epoch),
+            "分身已改变，未启动。"
+        );
+        Ok(true)
     }
 }
 #[derive(Debug, Eq, PartialEq)]
@@ -93,14 +180,16 @@ impl WatchStream {
             }
         }
     }
-    fn report(&mut self, report: &Json) -> Result<(String, bool)> {
+    fn report(&mut self, report: &Json) -> Result<(LaunchState, bool)> {
         let previous = std::mem::replace(self, Self::Ended);
         ensure!(
             matches!(previous, Self::Streaming { .. }),
             "Unexpected window report"
         );
-        let state = fstr(report, "state");
-        ensure!(window_message(&state).is_some(), "无效的窗口检查状态");
+        let state = report["state"]
+            .as_str()
+            .and_then(LaunchState::worker)
+            .context("无效的窗口检查状态")?;
         let done = report["done"].as_bool().context("缺少窗口检查状态")?;
         if !done {
             *self = previous
@@ -130,7 +219,7 @@ impl Watch {
     pub fn receive(
         mut self,
         active: &AtomicBool,
-        mut update: impl FnMut(String, bool),
+        mut update: impl FnMut(LaunchState, bool),
     ) -> Result<()> {
         if !active.load(Ordering::Acquire) {
             return Ok(());
@@ -150,11 +239,11 @@ impl Watch {
         }
         Ok(())
     }
-    pub fn track(self, active: &AtomicBool, mut update: impl FnMut(String, bool)) {
+    pub fn track(self, active: &AtomicBool, mut update: impl FnMut(LaunchState, bool)) {
         if let Err(e) = self.receive(active, &mut update) {
             log(format!("窗口检查失败 {e:#}"));
             if active.load(Ordering::Acquire) {
-                update("unknown".into(), true);
+                update(LaunchState::Unknown, true);
             }
         }
     }
@@ -425,7 +514,7 @@ mod tests {
         let mut updates = Vec::new();
         watch.track(&active, |s, d| updates.push((s, d)));
         thread.join().unwrap()?;
-        assert_eq!(updates, vec![("unknown".to_owned(), true)]);
+        assert_eq!(updates, vec![(LaunchState::Unknown, true)]);
         active.store(false, Ordering::Release);
         Watch::new(pid())?.track(&active, |_, _| panic!("late report"));
         Ok(())
@@ -458,9 +547,9 @@ mod tests {
             "failed",
             "",
         ] {
-            assert!(window_message(state).is_none());
+            assert!(LaunchState::worker(state).is_none());
         }
-        assert!(window_message("unknown").is_some());
+        assert!(LaunchState::worker("unknown").is_some());
     }
 
     #[test]
@@ -494,21 +583,161 @@ mod tests {
         assert_eq!(check(Some(9), 30000), ("hypUnknown", true));
     }
     #[test]
+    fn single_receipts_are_serialized_and_badges_do_not_erase_the_result() {
+        use LaunchState::*;
+        let t = Instant::now();
+        let mut r = LastLaunch {
+            serial: 4,
+            requested: Some(t),
+            file: "A.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(r.admit("a.exe", false, true), Admission::Start);
+        assert_eq!(r.transition(Starting, t).unwrap().timer(), 1500);
+        assert_eq!(r.admit("A.exe", true, true), Admission::Ignored);
+        assert_eq!(r.admit("A.exe", true, false), Admission::Busy);
+        assert_eq!(r.admit("B.exe", true, true), Admission::Busy);
+        assert_eq!(
+            r.transition(Preparing, t + ms(1500)),
+            Some(Badge::Persistent)
+        );
+        assert!(r.transition(Preparing, t + ms(1600)).is_none());
+        assert_eq!(r.elapsed_ms, Some(1500));
+        r.pid = 10;
+        let key = LaunchId {
+            epoch: 2,
+            serial: 4,
+        };
+        assert!(r.follows(2, key, 10));
+        assert!(!r.follows(3, key, 10));
+        assert!(!r.follows(2, key, 11));
+        assert!(!r.follows(2, LaunchId { serial: 5, ..key }, 10));
+        assert_eq!(r.transition(Waiting, t + ms(2000)).unwrap().timer(), 0);
+        assert_eq!(r.admit("a.EXE", false, true), Admission::ShowPrevious);
+        assert_eq!(r.admit("A.exe", false, false), Admission::Duplicate);
+        assert_eq!(r.admit("B.exe", false, false), Admission::Start);
+        assert_eq!(r.transition(Visible, t + ms(2300)).unwrap().timer(), 4000);
+        assert_eq!(r.transition(Hung, t + ms(3000)).unwrap().timer(), 0);
+        assert_eq!(
+            r.transition(Unresponsive, t + ms(30000)).unwrap().timer(),
+            14000
+        );
+        assert!(r.transition(Visible, t + ms(30001)).is_none());
+        assert_eq!(r.snapshot()["status"], "unresponsive");
+        assert_eq!(r.elapsed_ms, Some(30000));
+        assert_eq!(Badge::Batch.timer(), 18000);
+    }
+    #[test]
+    fn cancelled_or_stale_approval_cannot_submit_an_elevated_request() -> Result<()> {
+        let ask = || Approval {
+            session: 3,
+            epoch: 5,
+        };
+        assert!(!ask().confirm(false, || panic!())?);
+        assert!(ask().confirm(true, || Ok((3, 6))).is_err());
+        assert!(ask().confirm(true, || Ok((4, 5))).is_err());
+        assert!(ask().confirm(true, || bail!("watch mode")).is_err());
+        assert!(ask().confirm(true, || Ok((3, 5)))?);
+        let mut r = LastLaunch::default();
+        let now = Instant::now();
+        r.transition(LaunchState::Starting, now);
+        assert_eq!(
+            r.transition(LaunchState::ApprovalRequired, now),
+            Some(Badge::Detail)
+        );
+        assert!(r.transition(LaunchState::Waiting, now).is_none());
+        Ok(())
+    }
+    #[test]
+    fn pending_dedup_and_worker_vocabulary() {
+        let mut l = LastLaunch {
+            file: r"C:\A.exe".into(),
+            pid: 32,
+            ..Default::default()
+        };
+        assert!(l.snapshot().is_null());
+        for s in [
+            "starting",
+            "preparing",
+            "focused",
+            "failed",
+            "approvalRequired",
+            "skipped",
+            "hypWaiting",
+            "hypAdmin",
+            "hypWindow",
+            "hypUnknown",
+            "waiting",
+            "slow",
+            "timeout",
+            "visible",
+            "background",
+            "handoff",
+            "minimized",
+            "offscreen",
+            "hung",
+            "unresponsive",
+            "exited",
+            "unknown",
+        ] {
+            l.state = match s {
+                "starting" => LaunchState::Starting,
+                "preparing" => LaunchState::Preparing,
+                "failed" => LaunchState::Failed,
+                "focused" => LaunchState::Focused,
+                "approvalRequired" => LaunchState::ApprovalRequired,
+                "skipped" => LaunchState::Skipped,
+                _ => LaunchState::worker(s).unwrap(),
+            };
+            assert_eq!(l.snapshot()["status"], s);
+            assert!(!l.label().is_empty());
+            assert_eq!(l.state.displayed(), displayed(s));
+            assert_eq!(
+                l.pending(r"c:\a.EXE"),
+                matches!(s, "waiting" | "slow" | "hung" | "hypWaiting")
+            );
+            assert!(!l.pending(r"C:\other.exe"));
+            assert_eq!(
+                l.snapshot()["pid"].is_null(),
+                s.starts_with("hyp") || s == "handoff" || s == "approvalRequired"
+            );
+            assert_eq!(
+                displayed(s),
+                matches!(
+                    s,
+                    "visible" | "background" | "focused" | "hypWindow" | "handoff"
+                )
+            );
+            assert_eq!(
+                LaunchState::worker(s).is_some(),
+                !matches!(
+                    s,
+                    "starting"
+                        | "preparing"
+                        | "focused"
+                        | "failed"
+                        | "approvalRequired"
+                        | "skipped"
+                )
+            );
+        }
+    }
+    #[test]
     fn completion_allows_retry_and_snapshot_omits_local_paths() {
         let mut item = LastLaunch {
             file: r"C:\Private\app.exe".into(),
             detail: "sensitive text".into(),
-            state: "hung".into(),
+            state: LaunchState::Hung,
             ..Default::default()
         };
         assert!(item.pending(r"c:\private\APP.EXE"));
-        item.state = feedback("hung", ms(30000)).0.into();
+        item.state = LaunchState::worker(feedback("hung", ms(30000)).0).unwrap();
         assert!(!item.pending(&item.file));
         let state = item.snapshot().to_string();
         assert!(!state.contains("Private") && !state.contains("sensitive"));
         assert!(!state.contains("点此查看"));
         item.pid = 42;
-        item.state = "handoff".into();
+        item.state = LaunchState::Handoff;
         assert!(item.snapshot()["pid"].is_null());
     }
 }

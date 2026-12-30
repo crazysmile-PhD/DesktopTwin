@@ -112,7 +112,7 @@ fn run(id: u32, created: u64) -> Result<()> {
             let mut shown = false;
             watch.receive(&active, |state, _| {
                 log(format!("HoYoPlay · {state}"));
-                shown |= state == "hypWindow";
+                shown |= state == LaunchState::HypWindow;
             })?;
             ensure!(
                 shown,

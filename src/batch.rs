@@ -151,7 +151,7 @@ impl Batch {
                         thread::spawn(move || {
                             let reused = watch.reused;
                             watch.track(&active, |state, done| {
-                                post(Progress::window(state, done, reused))
+                                post(Progress::window(state.as_str().into(), done, reused))
                             });
                         });
                     }

@@ -379,6 +379,8 @@ pub fn numreg(key: &str, name: &str) -> Option<u32> {
         .get_value(name)
         .ok()
 }
+mod launch;
+pub use launch::LaunchState;
 pub const APP_EVENT: u32 = WM_APP + 22;
 // Toggling relative mode can create several input workers in one RDP epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -427,7 +429,7 @@ pub enum Event {
     ),
     Exit(ExitIntent),
     Launched(LaunchId, u32, u64, bool),
-    LaunchUpdate(LaunchId, u32, String),
+    LaunchUpdate(LaunchId, u32, LaunchState),
     ListProgress(u64, u64, usize, ListProgress),
     ListDispatched(u64, u64),
     Rate(u64, std::result::Result<(f64, f64), String>),
