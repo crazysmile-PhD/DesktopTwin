@@ -445,7 +445,7 @@ pub enum Delivery {
 pub struct Diagnostics {
     serial: u64,
     request: Request,
-    repairs: BTreeSet<u64>,
+    repair: Option<u64>,
     history: History,
 }
 #[derive(Default)]
@@ -514,12 +514,21 @@ impl History {
     }
 }
 impl Diagnostics {
-    fn begin(&mut self, job: Job) -> u64 {
+    pub fn ensure_no_repair(&self) -> Result<()> {
+        ensure!(self.repair.is_none(), "{}", tr("Diag.Repair.Busy"));
+        Ok(())
+    }
+    fn begin(&mut self, job: Job) -> Result<u64> {
+        // A read-only check can supersede the dialog, never the running
+        // mutation. Reject a competing repair before assigning a new serial.
+        if matches!(job, Job::Repair(_)) {
+            self.ensure_no_repair()?;
+        }
         self.serial = self.serial.wrapping_add(1);
         let cmd = match job {
             Job::Check(cmd) => cmd,
             Job::Repair(_) => {
-                self.repairs.insert(self.serial);
+                self.repair = Some(self.serial);
                 DIAG
             }
         };
@@ -527,10 +536,10 @@ impl Diagnostics {
             serial: self.serial,
             cmd,
         };
-        self.serial
+        Ok(self.serial)
     }
-    pub fn request(&mut self, mail: Mail, job: Job) {
-        let serial = self.begin(job);
+    pub fn request(&mut self, mail: Mail, job: Job) -> Result<()> {
+        let serial = self.begin(job)?;
         thread::spawn(move || {
             let repair = match job {
                 Job::Check(_) => None,
@@ -542,9 +551,13 @@ impl Diagnostics {
             let report = collect(matches!(job, Job::Check(RECHECK)), serial, repair);
             mail.post(Event::Report(report))
         });
+        Ok(())
     }
     pub fn receive(&mut self, report: Diagnostic) -> Delivery {
-        let was_repair = self.repairs.remove(&report.serial);
+        let was_repair = self.repair == Some(report.serial);
+        if was_repair {
+            self.repair = None;
+        }
         let stale = || {
             if was_repair {
                 report
@@ -670,9 +683,9 @@ mod tests {
     #[test]
     fn stale_and_duplicate_reports_never_advance_history_or_reopen_a_dialog() {
         let mut d = Diagnostics::default();
-        let old = d.begin(Job::Check(DIAG));
+        let old = d.begin(Job::Check(DIAG)).unwrap();
         let queued = report_for(old, "Wrapper");
-        let new = d.begin(Job::Check(COPY));
+        let new = d.begin(Job::Check(COPY)).unwrap();
         assert_eq!(d.receive(queued), Delivery::Ignore);
         assert!(d.history.previous.is_empty());
         assert_eq!(
@@ -687,10 +700,40 @@ mod tests {
         assert_eq!(d.history.previous, BTreeSet::from(["RdpOff"]));
     }
     #[test]
+    fn a_new_check_cannot_unlock_an_in_flight_repair_or_allow_a_second_writer() -> Result<()> {
+        let mut d = Diagnostics::default();
+        let first = d.begin(Job::Repair("TermStopped"))?;
+        let check = d.begin(Job::Check(COPY))?;
+        assert!(d.ensure_no_repair().is_err());
+        assert!(d.begin(Job::Repair("ServiceKey")).is_err());
+        assert!(matches!(
+            d.receive(report_for(check, "Termsrv")),
+            Delivery::Present { cmd: COPY, .. }
+        ));
+        assert!(d.ensure_no_repair().is_err());
+        let done = |serial| Diagnostic {
+            repair: Some("finished".into()),
+            ..report_for(serial, "Wrapper")
+        };
+        assert_eq!(
+            d.receive(done(first)),
+            Delivery::RepairNotice("finished".into())
+        );
+        d.ensure_no_repair()?;
+        let second = d.begin(Job::Repair("ServiceKey"))?;
+        assert_eq!(d.receive(done(first)), Delivery::Ignore);
+        assert!(d.ensure_no_repair().is_err());
+        assert!(matches!(
+            d.receive(done(second)),
+            Delivery::Present { cmd: DIAG, .. }
+        ));
+        d.ensure_no_repair()
+    }
+    #[test]
     fn superseded_repairs_still_deliver_the_outcome_once_without_committing_old_findings() {
         let mut d = Diagnostics::default();
-        let repair = d.begin(Job::Repair("TermStopped"));
-        let check = d.begin(Job::Check(DIAG));
+        let repair = d.begin(Job::Repair("TermStopped")).unwrap();
+        let check = d.begin(Job::Check(DIAG)).unwrap();
         let event = || Diagnostic {
             repair: Some("done".into()),
             ..report_for(repair, "Wrapper")

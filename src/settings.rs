@@ -578,15 +578,28 @@ mod tests {
     fn i18n() {
         let mut m = HashMap::new();
         parse(&mut m, TEMPLATE);
-        assert_eq!(m.len(), 412);
+        assert_eq!(m.len(), 413);
         for key in [
             "main.quickopen",
             "menu.quickopenadmin",
             "menu.lastissue",
             "diag.persistence.pending",
             "diag.persistence.incomplete",
+            "diag.repair.busy",
         ] {
             assert!(m.get(key).is_some_and(|text| !text.is_empty()));
+        }
+        let mut en = HashMap::new();
+        parse(
+            &mut en,
+            include_str!("../Localization/DesktopTwin-0.2.9-EN.lng"),
+        );
+        for key in [
+            "diag.persistence.pending",
+            "diag.persistence.incomplete",
+            "diag.repair.busy",
+        ] {
+            assert!(en.get(key).is_some_and(|text| !text.is_empty()), "{key}");
         }
         parse(&mut m, "main.TITLE= Test\\n1\nMAIN.Title=");
         assert_eq!(m["main.title"], " Test\n1");

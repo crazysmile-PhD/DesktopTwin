@@ -729,6 +729,7 @@ impl App {
         Ok(())
     }
     fn shutdown(&mut self, kind: CloseKind, confirmed: Option<Option<u32>>) -> Result<()> {
+        self.diagnostics.ensure_no_repair()?;
         let disable = kind == CloseKind::Disable;
         ensure!(
             !self.control.attached(),
@@ -1182,7 +1183,7 @@ impl App {
             DIAG | RECHECK | COPY | FEED => {
                 self.release();
                 self.diagnostics
-                    .request(self.mail.clone(), crate::diag::Job::Check(id));
+                    .request(self.mail.clone(), crate::diag::Job::Check(id))?;
                 self.announce(tr("Diag.Checking"));
             }
             _ => {}
@@ -1748,7 +1749,7 @@ impl App {
                         if let Some(job) =
                             self.dialog(|app| crate::diag::show(app.h, cmd, &text))?
                         {
-                            self.diagnostics.request(self.mail.clone(), job);
+                            self.diagnostics.request(self.mail.clone(), job)?;
                         }
                     }
                 }
