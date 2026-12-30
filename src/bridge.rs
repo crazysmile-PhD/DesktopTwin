@@ -1,11 +1,61 @@
-use crate::{com::*, common::*};
-use std::sync::mpsc;
+use crate::{com::*, common::*, launch_watch::Watch};
+use std::sync::{Condvar, mpsc};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::{
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
     System::{IO::*, Pipes::*},
 };
+
+// The connection owner publishes its live control mode to attached clients.
+// A client never sets the event or keeps it open between requests.
+pub struct InputPermit(Handle);
+impl InputPermit {
+    fn name(id: u32) -> Vec<u16> {
+        w(format!(r"Local\DesktopTwin.InputEnabled.{id}"))
+    }
+    pub fn publish(id: u32) -> Result<Self> {
+        unsafe {
+            let event = Handle::wrap(CreateEventW(null(), 1, 0, Self::name(id).as_ptr()))?;
+            yes(SetEvent(event.0))?;
+            Ok(Self(event))
+        }
+    }
+    pub fn allowed(id: u32) -> bool {
+        unsafe {
+            Handle::wrap(OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                0,
+                Self::name(id).as_ptr(),
+            ))
+            .is_ok_and(|event| WaitForSingleObject(event.0, 0) == WAIT_OBJECT_0)
+        }
+    }
+}
+impl Drop for InputPermit {
+    fn drop(&mut self) {
+        unsafe {
+            ResetEvent(self.0.0);
+        }
+    }
+}
+
+pub fn session_active(id: u32) -> bool {
+    let mut data = null_mut();
+    let mut bytes = 0;
+    unsafe {
+        if WTSQuerySessionInformationW(null_mut(), id, WTSConnectState, &mut data, &mut bytes) == 0
+            || data.is_null()
+        {
+            return false;
+        }
+        let active = bytes as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
+            && data.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() == WTSActive;
+        WTSFreeMemory(data.cast());
+        active
+    }
+}
+
 pub struct Pipe {
     file: Handle,
     ready: Handle,
@@ -202,10 +252,9 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
             if p.send(&msg, deadline).is_ok()
                 && p.read(&mut ack, Some(deadline)).is_ok()
                 && ack == [1]
+                && let Some((tok, s)) = exit
             {
-                if let Some((tok, s)) = exit {
-                    mail.post(Event::Exit(tok, s));
-                }
+                mail.post(Event::Exit(tok, s));
             }
             unsafe {
                 DisconnectNamedPipe(p.file.0);
@@ -247,6 +296,7 @@ pub struct Peer {
     pub process: Handle,
 }
 pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<Peer> {
+    let start = Instant::now();
     let _in_flight = InFlight::start();
     let _apt = Apartment::new()?;
     let check = || -> Result<()> {
@@ -273,6 +323,10 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     ] {
         st.set(k, b)?
     }
+    // Task Scheduler defaults to priority 7 (below normal). That also
+    // demotes the app launched by this worker during a busy desktop logon.
+    // 5 is the interactive, normal class. It does not change the run level.
+    st.set("Priority", 5i32)?;
     st.set("ExecutionTimeLimit", "PT0S")?;
     let user = sid()?;
     let expiry = d.obj("Triggers")?.call("Create", &mut [1.into()])?.obj()?;
@@ -308,6 +362,7 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     )?;
     let taskname = format!("DesktopTwin-SessionLaunch-{}", nonce());
     check()?;
+    let registering = Instant::now();
     let reg = root
         .call(
             "RegisterTaskDefinition",
@@ -322,19 +377,23 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
             ],
         )?
         .obj()?;
+    let registered = Instant::now();
     let mut task = Task {
         folder: root,
         name: taskname,
     };
     check()?;
+    let running = Instant::now();
     let run = reg
         .call(
             "RunEx",
             &mut [Var::default(), 4.into(), (id as i32).into(), Var::default()],
         )?
         .obj()?;
-    let t = Instant::now() + ms(15000);
+    let dispatched = Instant::now();
+    let t = dispatched + ms(15000);
     let who = pipe.accept(Some(t))?;
+    let arrived = Instant::now();
     let h = verify_peer(who, id)?;
     ensure!(sid_of(h.token()?.0)? == sid()?, "Worker account mismatch");
     let engine = run.get("EnginePID")?.int() as u32;
@@ -348,6 +407,10 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
         admin || hello["admin"] == false,
         "Windows 未能以普通权限启动，已取消"
     );
+    ensure!(
+        !admin || mode != "launch" || hello["admin"] == true,
+        "Windows 未授予本次启动所需的管理员权限"
+    );
     let registered_name = task.name.clone();
     task.remove()?;
     ensure!(
@@ -358,6 +421,15 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     );
     check()?;
     pipe.write(&[1], t)?;
+    log(format!(
+        "助手 {mode} · 准备 {} ms · 注册任务 {} ms · RunEx {} ms · 等待接入 {} ms · 验证与清理 {} ms · 总计 {} ms",
+        (registering - start).as_millis(),
+        (registered - registering).as_millis(),
+        (dispatched - running).as_millis(),
+        (arrived - dispatched).as_millis(),
+        arrived.elapsed().as_millis(),
+        start.elapsed().as_millis(),
+    ));
     Ok(Peer {
         pipe,
         session: id,
@@ -366,16 +438,63 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
 }
 // A GUI session owns at most one ready, ordinary-token worker. Dropping the
 // last handle closes its command pipe. Elevated launches stay one-shot.
-pub type Ready = Arc<Mutex<Option<Peer>>>;
+#[derive(Clone)]
+pub struct Ready(Arc<WorkerSlot<Peer>>);
+enum WorkerState<T> {
+    Pending, // Starting up or handling another request.
+    Available(T),
+    Failed,
+}
+struct WorkerSlot<T> {
+    state: Mutex<WorkerState<T>>,
+    changed: Condvar,
+}
+impl<T> WorkerSlot<T> {
+    fn starting() -> Self {
+        Self {
+            state: Mutex::new(WorkerState::Pending),
+            changed: Condvar::new(),
+        }
+    }
+    fn publish(&self, worker: Option<T>) {
+        *self.state.lock().unwrap() = worker.map_or(WorkerState::Failed, WorkerState::Available);
+        self.changed.notify_all();
+    }
+    // Only a confirmed failure allows a one-shot fallback. A timeout does not
+    // prove the scheduler stopped, and must not create a competing worker.
+    fn take(&self, active: &AtomicBool, timeout: Duration) -> Result<Option<T>> {
+        let end = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            ensure!(active.load(Ordering::Acquire), "分身已改变");
+            if matches!(*state, WorkerState::Failed) {
+                return Ok(None);
+            }
+            if let WorkerState::Available(worker) =
+                std::mem::replace(&mut *state, WorkerState::Pending)
+            {
+                return Ok(Some(worker));
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            ensure!(
+                !left.is_zero(),
+                "启动助手尚未就绪，本次未发送启动请求，请稍后重试。"
+            );
+            // Cancellation only sets the atomic, so periodically check it while waiting.
+            state = self
+                .changed
+                .wait_timeout(state, left.min(ms(200)))
+                .unwrap()
+                .0;
+        }
+    }
+}
 pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Ready {
-    let slot = Arc::new(Mutex::new(None));
+    // Publish the pending slot before the first launch can race the worker.
+    let slot = Ready(Arc::new(WorkerSlot::starting()));
     let shared = slot.clone();
     thread::spawn(move || {
-        let result = (|| -> Result<()> {
-            let mut lock = shared.lock().unwrap();
-            if lock.is_some() {
-                return Ok(());
-            }
+        let result = (|| -> Result<(Peer, Pipe)> {
             let mut peer = launch(id, "ready", false, &active)?;
             let name = format!("DesktopTwin.Notify.{}", nonce());
             let mut notifications = Pipe::server(&name)?;
@@ -384,33 +503,64 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
             let sender = notifications.accept(Some(end))?;
             ensure!(unsafe { GetProcessId(peer.process.0) } == sender && peer.process.alive());
             ensure!(child()? == Some(id) && active.load(Ordering::Acquire));
-            *lock = Some(peer);
-            drop(lock);
-            // This thread must not keep the worker alive after the UI disconnects.
-            drop(shared);
-            while let Ok(hint) = notifications.recv(16384, None) {
-                if !active.load(Ordering::Acquire) || child()? != Some(id) {
-                    break;
-                }
-                let file = hint["file"]
-                    .as_str()
-                    .filter(|p| crate::quick_open::executable_name(p))
-                    .map(str::to_owned);
-                mail.post(Event::LaunchHint(epoch, id, file));
-            }
-            Ok(())
+            Ok((peer, notifications))
         })();
-        if let Err(e) = result {
-            if active.load(Ordering::Acquire) {
-                log(format!("普通启动助手未就绪，保留单次启动入口 {e:#}"));
+        let (peer, mut notifications) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                shared.0.publish(None);
+                if active.load(Ordering::Acquire) {
+                    log(format!("普通启动助手未就绪，保留单次启动入口 {e:#}"));
+                }
+                return;
             }
+        };
+        shared.0.publish(Some(peer));
+        // This thread must not keep the worker alive after the UI disconnects.
+        drop(shared);
+        while let Ok(hint) = notifications.recv(65536, None) {
+            if !active.load(Ordering::Acquire) || child().ok() != Some(Some(id)) {
+                break;
+            }
+            if hint["desktopOpen"] == true {
+                if let Some(target) = crate::shell_click::validated(&hint) {
+                    mail.post(Event::DesktopOpen(
+                        epoch,
+                        id,
+                        target.file,
+                        target.args,
+                        target.cwd,
+                    ));
+                }
+                continue;
+            }
+            let file = hint["file"]
+                .as_str()
+                .filter(|p| crate::quick_open::executable_name(p))
+                .map(str::to_owned);
+            mail.post(Event::LaunchHint(
+                epoch,
+                id,
+                file,
+                hint["elevation"] == true,
+            ));
         }
     });
     slot
 }
 pub enum Started {
-    Process(u32),
+    Process(u32, Option<Watch>),
+    Focused(u32),
     Elevation(u32),
+    Rejected(String),
+}
+#[derive(Clone, Copy, Default)]
+pub struct LaunchOptions<'a> {
+    pub watch: bool,
+    pub reuse: bool,
+    pub interactive: bool,
+    pub cwd: Option<&'a str>,
+    pub attached: bool,
 }
 pub fn dispatch(
     id: u32,
@@ -419,6 +569,7 @@ pub fn dispatch(
     admin: bool,
     active: &AtomicBool,
     ready: Option<&Ready>,
+    options: LaunchOptions<'_>,
 ) -> Result<Started> {
     crate::quick_open::check(file)?;
     ensure!(
@@ -430,40 +581,88 @@ pub fn dispatch(
         "分身已改变"
     );
     crate::game_status::check_existing(id, file, admin)?;
-    if !admin {
-        if let Some(slot) = ready {
-            let mut lock = slot.lock().unwrap();
-            if let Some(p) = lock
-                .as_mut()
-                .filter(|p| p.session == id && p.process.alive())
-            {
-                let r = submit(p, id, file, args, active);
-                if r.is_err() {
-                    *lock = None
-                }
-                return r; // never replay an ambiguous request
-            }
+    if !admin
+        && let Some(slot) = ready
+        && let Some(mut peer) = slot.0.take(active, ms(8000))?
+    {
+        if peer.session == id && peer.process.alive() {
+            let result = submit(&mut peer, id, file, args, active, options);
+            // A complete negative reply keeps the channel usable. Never replay
+            // a request after a transport failure, even on a different worker.
+            slot.0.publish(result.is_ok().then_some(peer));
+            return result;
         }
+        slot.0.publish(None);
     }
     let mut p = launch(id, "launch", admin, active)?;
-    submit(&mut p, id, file, args, active)
+    submit(&mut p, id, file, args, active, options)
 }
-fn submit(p: &mut Peer, id: u32, file: &str, args: &str, active: &AtomicBool) -> Result<Started> {
+// A window only identifies the executable, not a shortcut's workspace.
+fn reusable(file: &str, args: &str, cwd: Option<&str>) -> bool {
+    args.is_empty()
+        && cwd.is_none_or(|dir| {
+            Path::new(file)
+                .parent()
+                .and_then(Path::to_str)
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(dir))
+        })
+}
+
+fn submit(
+    p: &mut Peer,
+    id: u32,
+    file: &str,
+    args: &str,
+    active: &AtomicBool,
+    options: LaunchOptions<'_>,
+) -> Result<Started> {
     ensure!(
         active.load(Ordering::Acquire) && child()? == Some(id),
         "分身已改变"
     );
     let end = Instant::now() + ms(14000);
-    p.pipe.send(&json!({"file":file,"args":args}), end)?;
+    let mut watch = options
+        .watch
+        .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
+        .transpose()?;
+    ensure!(
+        !options.attached || (session_active(id) && InputPermit::allowed(id)),
+        "分身已断开或切换至观看模式"
+    );
+    let reuse = options.reuse && reusable(file, args, options.cwd);
+    p.pipe.send(
+        &json!({"file":file,"args":args,"cwd":options.cwd,"reuse":reuse,
+        "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive}),
+        end,
+    )?;
     let msg = p.pipe.recv(16384, Some(end))?;
     if msg["ok"] != true {
         let code = number(&msg, "code", 0);
-        if matches!(code, 740 | 50) {
+        if code == 740 {
             return Ok(Started::Elevation(code as u32));
         }
-        bail!("{}", fstr(&msg, "error"))
+        // The command channel is still healthy after a negative reply.
+        return Ok(Started::Rejected(if code == 50 {
+            "Windows 不支持此启动请求（50）。请检查程序兼容性和启动方式。".to_owned()
+        } else {
+            fstr(&msg, "error")
+        }));
     }
     let target = number(&msg, "pid", 0) as u32;
+    if let Some(w) = &mut watch {
+        w.reused = reuse && msg["reused"] == true;
+    }
+    if msg["focused"] == true {
+        ensure!(
+            reuse
+                && target != 0
+                && session(target)? == id
+                && active.load(Ordering::Acquire)
+                && child()? == Some(id),
+            "分身已改变"
+        );
+        return Ok(Started::Focused(target));
+    }
     let proc = Handle::process(target)
         .context("程序已创建，无法确认进程信息。请先查看分身，避免重复启动。")?;
     ensure!(
@@ -474,22 +673,57 @@ fn submit(p: &mut Peer, id: u32, file: &str, args: &str, active: &AtomicBool) ->
         "程序已创建，分身或进程已改变。"
     );
     p.pipe.write(&[1], end)?;
-    Ok(Started::Process(target))
+    Ok(Started::Process(target, watch))
 }
 #[cfg(feature = "bench")]
 pub fn target(id: u32, file: &str, args: &str, admin: bool, active: &AtomicBool) -> Result<String> {
-    match dispatch(id, file, args, admin, active, None)? {
-        Started::Process(pid) => Ok(format!("{file}   PID {pid}")),
+    match dispatch(
+        id,
+        file,
+        args,
+        admin,
+        active,
+        None,
+        LaunchOptions::default(),
+    )? {
+        Started::Process(pid, _) | Started::Focused(pid) => Ok(format!("{file}   PID {pid}")),
         Started::Elevation(code) => bail!("Workload launch failed {code}"),
+        Started::Rejected(reason) => bail!("{reason}"),
     }
 }
-fn run_request(p: &mut Pipe, q: Json) -> Result<()> {
-    let result = (|| -> Result<(std::process::Child, u64)> {
-        let file = fstr(&q, "file");
+fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
+    let mut file = fstr(&q, "file");
+    let interactive = q["interactive"] == true;
+    let ticket = crate::launch_watch::begin(interactive);
+    let result = (|| -> Result<(Option<std::process::Child>, u32, u64, bool)> {
         crate::quick_open::check(&file)?;
-        let mut cmd = Command::new(&file);
-        cmd.current_dir(Path::new(&file).parent().context("invalid folder")?);
         let args = fstr(&q, "args");
+        if q["reuse"] == true && args.is_empty() && (interactive || !elevated()) {
+            let core = crate::hoyoplay::core_for(&file);
+            if let Some((id, created, focused)) =
+                crate::launch_window::existing(core.as_deref().unwrap_or(&file))?
+            {
+                // If activation was refused, watch the existing window's executable.
+                // A fresh launch must still start the original bootstrapper.
+                if let Some(core) = core {
+                    file = core;
+                }
+                return Ok((None, id, created, focused));
+            }
+        }
+        let mut cmd = Command::new(&file);
+        // Use the same priority as an ordinary interactive launch, even
+        // when policy has lowered the scheduler worker's priority.
+        cmd.creation_flags(NORMAL_PRIORITY_CLASS);
+        let cwd = q["cwd"]
+            .as_str()
+            .map(Path::new)
+            .unwrap_or(Path::new(&file).parent().context("invalid folder")?);
+        ensure!(
+            cwd.is_absolute() && cwd.is_dir(),
+            "快捷方式的工作目录不可用"
+        );
+        cmd.current_dir(cwd);
         ensure!(!args.contains('\0'));
         if !args.is_empty() {
             cmd.raw_arg(args);
@@ -502,16 +736,35 @@ fn run_request(p: &mut Pipe, q: Json) -> Result<()> {
         let created = handle
             .creation()
             .context("程序已创建，无法确认启动时间。")?;
-        Ok((proc, created))
+        let id = proc.id();
+        Ok((Some(proc), id, created, false))
     })();
     let t = Instant::now() + ms(3000);
     match result {
-        Ok((proc, created)) => {
-            p.send(&json!({"ok":true,"pid":proc.id(),"created":created}), t)?;
+        Ok((proc, target, created, focused)) => {
+            p.send(
+                &json!({"ok":true,"pid":target,"created":created,"focused":focused,
+                       "reused":proc.is_none()}),
+                t,
+            )?;
+            if focused {
+                return Ok(());
+            }
             let mut ack = [0];
             p.read(&mut ack, Some(t))?;
             ensure!(ack == [1]);
             drop(proc);
+            if let Some(name) = q["watch"].as_str().map(str::to_owned) {
+                let observe = move || {
+                    let _ =
+                        crate::launch_watch::observe(&name, parent, &file, target, created, ticket);
+                };
+                if shared {
+                    thread::spawn(observe);
+                } else {
+                    observe();
+                }
+            }
         }
         Err(e) => {
             let code = if e.chain().count() == 1 {
@@ -547,7 +800,7 @@ pub fn worker(args: &[String]) -> Result<()> {
     match mode.as_str() {
         "launch" => {
             let q = p.recv(131072, Some(t))?;
-            run_request(&mut p, q)
+            run_request(&mut p, q, parent, false)
         }
         "ready" => {
             ensure!(!elevated());
@@ -561,7 +814,7 @@ pub fn worker(args: &[String]) -> Result<()> {
                 }
             });
             while let Ok(q) = p.recv(131072, None) {
-                run_request(&mut p, q)?;
+                run_request(&mut p, q, parent, true)?;
             }
             Ok(())
         }
@@ -607,6 +860,71 @@ pub fn await_task_cleanup() {
 mod tests {
     use super::*;
     #[test]
+    fn attached_input_stops_when_the_owner_returns_to_watch_mode() -> Result<()> {
+        let test_id = 0x8000_0000 | pid();
+        assert!(!InputPermit::allowed(test_id));
+        let permit = InputPermit::publish(test_id)?;
+        assert!(InputPermit::allowed(test_id));
+        assert!(InputPermit::allowed(test_id));
+        let reader = Handle::wrap(unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                0,
+                InputPermit::name(test_id).as_ptr(),
+            )
+        })?;
+        drop(permit);
+        assert!(!InputPermit::allowed(test_id));
+        assert_eq!(unsafe { WaitForSingleObject(reader.0, 0) }, WAIT_TIMEOUT);
+        Ok(())
+    }
+    #[test]
+    fn first_launch_waits_for_the_preparing_worker() -> Result<()> {
+        let active = AtomicBool::new(true);
+        let slot = Arc::new(WorkerSlot::starting());
+        let preparing = slot.clone();
+        let worker = thread::spawn(move || {
+            pause(25);
+            preparing.publish(Some(42));
+        });
+        assert_eq!(slot.take(&active, ms(2000))?, Some(42));
+        worker.join().unwrap();
+        // A concurrent request cannot borrow the same worker or start a second one.
+        assert!(slot.take(&active, Duration::ZERO).is_err());
+        slot.publish(Some(42));
+        assert_eq!(slot.take(&active, Duration::ZERO)?, Some(42));
+        Ok(())
+    }
+    #[test]
+    fn only_confirmed_worker_failure_allows_fallback() -> Result<()> {
+        let active = AtomicBool::new(true);
+        let slot = WorkerSlot::<u32>::starting();
+        slot.publish(None);
+        assert_eq!(slot.take(&active, Duration::ZERO)?, None);
+        active.store(false, Ordering::Release);
+        assert!(slot.take(&active, Duration::ZERO).is_err());
+        Ok(())
+    }
+    #[test]
+    fn timeout_does_not_cancel_or_duplicate_slow_worker() -> Result<()> {
+        let active = AtomicBool::new(true);
+        let slot = WorkerSlot::starting();
+        assert!(slot.take(&active, ms(20)).is_err());
+        slot.publish(Some(7));
+        assert_eq!(slot.take(&active, Duration::ZERO)?, Some(7));
+        Ok(())
+    }
+    #[test]
+    fn reuse_respects_shortcut_working_directory_and_arguments() {
+        let exe = r"C:\Tools\app.exe";
+        assert!(reusable(exe, "", None));
+        assert!(reusable(exe, "", Some(r"c:\TOOLS")));
+        assert!(!reusable(exe, "--open", None));
+        for dir in [r"C:\Workspace A", r"C:\Workspace B", ""] {
+            assert!(!reusable(exe, "", Some(dir)));
+        }
+    }
+    #[test]
     fn names() {
         assert!(valid(
             &format!("DesktopTwin.Control.{}", nonce()),
@@ -650,9 +968,33 @@ mod tests {
             let mut client = Pipe::open(&name, pid())?;
             for _ in 0..3 {
                 let q = client.recv(32768, Some(end))?;
-                run_request(&mut client, q)?;
+                run_request(&mut client, q, pid(), true)?;
             }
-            Ok(())
+            let q = client.recv(32768, Some(end))?;
+            // An ordinary same-session window can be reused even if Windows
+            // declines to bring it to the front on the isolated desktop.
+            let h = unsafe {
+                CreateWindowExW(
+                    0,
+                    w("STATIC").as_ptr(),
+                    null(),
+                    WS_POPUP | WS_VISIBLE,
+                    0,
+                    0,
+                    60,
+                    40,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
+            ensure!(!h.is_null());
+            let result = run_request(&mut client, q, pid(), true);
+            unsafe {
+                DestroyWindow(h);
+            }
+            result
         });
         assert_eq!(server.accept(Some(end))?, pid());
         let file = exe()
@@ -668,9 +1010,11 @@ mod tests {
             )?;
             let msg = server.recv(4096, Some(end))?;
             assert_eq!(msg["ok"], true, "{msg}");
+            assert_eq!(msg["reused"], false);
             let target = msg["pid"].as_u64().unwrap() as u32;
             let h = Handle::process(target)?;
             assert_eq!(h.creation()?, msg["created"].as_u64().unwrap());
+            assert_eq!(unsafe { GetPriorityClass(h.0) }, NORMAL_PRIORITY_CLASS);
             assert!(h.alive());
             server.write(&[1], end)?;
             println!(
@@ -678,6 +1022,19 @@ mod tests {
                 started.elapsed().as_secs_f64() * 1000.
             );
             children.push(h);
+        }
+        // An invalid working directory makes a failed reuse attempt safe:
+        // the test runner must never start another copy without arguments.
+        server.send(
+            &json!({"file":file,"args":"","cwd":"","reuse":true,"interactive":true}),
+            end,
+        )?;
+        let msg = server.recv(4096, Some(end))?;
+        assert_eq!(msg["ok"], true, "{msg}");
+        assert_eq!(msg["reused"], true);
+        assert_eq!(msg["pid"], pid());
+        if msg["focused"] != true {
+            server.write(&[1], end)?;
         }
         j.join().unwrap()?;
         for h in children {

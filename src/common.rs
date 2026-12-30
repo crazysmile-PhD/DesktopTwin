@@ -1,6 +1,7 @@
 pub use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use base64::{Engine, engine::general_purpose::STANDARD as B64};
 pub use serde_json::{Value as Json, json};
+use std::os::windows::fs::MetadataExt;
 use std::sync::mpsc;
 pub use std::{
     env, fs,
@@ -18,6 +19,7 @@ pub use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Security::*;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 pub use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -101,6 +103,23 @@ pub fn nonce() -> String {
 }
 pub fn exe() -> PathBuf {
     env::current_exe().unwrap()
+}
+// Check each ancestor before accessing its descendants, so a junction cannot redirect us.
+pub fn check_path(path: &Path, directory: bool) -> Result<()> {
+    ensure!(path.is_absolute(), "需要绝对路径");
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(part)?;
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "不支持重解析点"
+        );
+        let dir = directory || part != path;
+        ensure!(
+            if dir { meta.is_dir() } else { meta.is_file() },
+            "安装路径无效"
+        );
+    }
+    Ok(())
 }
 pub fn data() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -200,11 +219,7 @@ impl Handle {
         unsafe { WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT }
     }
     pub fn token(&self) -> Result<Handle> {
-        unsafe {
-            let mut h = null_mut();
-            yes(OpenProcessToken(self.0, TOKEN_QUERY, &mut h))?;
-            Self::wrap(h)
-        }
+        process_token(self.0)
     }
 }
 impl Drop for Handle {
@@ -214,23 +229,46 @@ impl Drop for Handle {
         }
     }
 }
+fn process_token(process: HANDLE) -> Result<Handle> {
+    let mut token = null_mut();
+    unsafe { yes(OpenProcessToken(process, TOKEN_QUERY, &mut token))? };
+    Handle::wrap(token)
+}
 pub fn elevated() -> bool {
+    process_token(unsafe { GetCurrentProcess() })
+        .and_then(|token| token_elevated(&token))
+        .unwrap_or(false)
+}
+pub fn token_elevated(token: &Handle) -> Result<bool> {
     unsafe {
-        let mut t = null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
-            return false;
-        }
-        let token = Handle(t);
-        let mut e = 0u32;
+        let mut elevation = TOKEN_ELEVATION::default();
         let mut n = 0;
-        GetTokenInformation(
+        yes(GetTokenInformation(
             token.0,
             TokenElevation,
-            (&mut e as *mut u32).cast(),
-            4,
+            std::ptr::from_mut(&mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
             &mut n,
-        ) != 0
-            && e != 0
+        ))?;
+        Ok(elevation.TokenIsElevated != 0)
+    }
+}
+pub fn token_integrity(token: &Handle) -> Result<u32> {
+    unsafe {
+        let mut label = [0u64; 96];
+        let mut n = 0;
+        yes(GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            label.as_mut_ptr().cast(),
+            size_of::<[u64; 96]>() as u32,
+            &mut n,
+        ))?;
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        ensure!(!sid.is_null() && IsValidSid(sid) != 0);
+        let count = *GetSidSubAuthorityCount(sid);
+        ensure!(count != 0);
+        Ok(*GetSidSubAuthority(sid, u32::from(count - 1)))
     }
 }
 pub fn sid_of(h: HANDLE) -> Result<String> {
@@ -335,6 +373,12 @@ pub fn numreg(key: &str, name: &str) -> Option<u32> {
         .ok()
 }
 pub const APP_EVENT: u32 = WM_APP + 22;
+pub struct ListProgress {
+    pub state: String,
+    pub detail: String,
+    pub reused: bool,
+    pub pending: bool,
+}
 pub enum Event {
     Reply(
         Json,
@@ -342,10 +386,14 @@ pub enum Event {
         Instant,
     ),
     Exit(String, Option<u32>),
-    Done(u64, String),
+    Launched(u64, u32, u64, bool),
+    LaunchUpdate(u64, u64, u32, String),
+    ListProgress(u64, u64, usize, ListProgress),
+    ListDispatched(u64, u64),
     Rate(u64, std::result::Result<(f64, f64), String>),
     LaunchFailed(u64, String),
-    LaunchHint(u64, u32, Option<String>),
+    LaunchHint(u64, u32, Option<String>, bool),
+    DesktopOpen(u64, u32, String, String, String),
     NeedsApproval(u64, String, String, u32),
     Rdp(u64, i32, i32, i32),
     Error(u64, String),

@@ -314,8 +314,8 @@ impl Input {
         let alive = Arc::new(AtomicBool::new(true));
         let flag = alive.clone();
         thread::spawn(move || {
-            let r =
-                bridge::launch(id, "input", true, &flag).and_then(|peer| pump(&s, peer.pipe, id));
+            let r = bridge::launch(id, "input", elevated(), &flag)
+                .and_then(|peer| pump(&s, peer.pipe, id));
             let mut q = s.q.lock().unwrap();
             q.ready = false;
             if let Err(e) = r {

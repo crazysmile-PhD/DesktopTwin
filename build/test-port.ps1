@@ -72,4 +72,11 @@ function Invoke-RecorderTest([string]$Path, [int]$Code, [string[]]$Arguments) {
 Write-Host "FrameRecorder passed $($invalidCases.Count) original CLI rejection and report cases"
 $liveReply = @(& ./dist/DesktopTwin.LiveFPS.exe)
 if ($LASTEXITCODE -ne 1 -or ($liveReply | ConvertFrom-Json).error -notlike '*No active child*') { throw 'Expected an unavailable live meter on an empty runner' }
+$live = Join-Path $scratch 'desktoptwin.livefps.exe'
+Copy-Item -LiteralPath ./dist/DesktopTwin.LiveFPS.exe -Destination $live
+$null = Invoke-RecorderTest $live 1 @()
+$null = Invoke-RecorderTest $live 2 @('--seconds','1')
+if (@(Get-ChildItem -LiteralPath (Join-Path $scratch 'FPS') -Filter '*.json').Count -ne $logs.Count) {
+    throw 'LiveFPS must never write recording reports.'
+}
 $global:LASTEXITCODE=0

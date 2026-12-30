@@ -3,8 +3,9 @@ use crate::{
     common::*,
     fps, guard,
     input::{Input, Packet},
+    launch_watch::{LastLaunch, displayed},
     rdp::Rdp,
-    settings::{Position, Settings, tr},
+    settings::{Position, Session, Settings, tr},
     ui::{self, *},
 };
 use std::sync::mpsc;
@@ -27,6 +28,9 @@ struct App {
     used: bool,
     cfg: Settings,
     agent: bool,
+    attached: bool,
+    connection_lock: Option<Handle>,
+    input_permit: Option<bridge::InputPermit>,
     phase: Phase,
     deadline: Instant,
     attempt: u32,
@@ -50,6 +54,8 @@ struct App {
     quit: bool,
     disable: bool,
     launching: bool,
+    last_launch: LastLaunch,
+    batch: Option<crate::batch::Batch>,
     ready: Option<bridge::Ready>,
     meter: fps::History,
     last_issue: Option<String>,
@@ -71,7 +77,9 @@ impl App {
         }
     }
     fn mark(&mut self) {
-        if !self.agent {
+        // Protected settings are read-only for this entire run. Retrying on
+        // every window move or again on exit would only repeat the warning.
+        if !self.agent && !self.cfg.protected {
             self.dirty = true;
             self.timer(2, 800)
         }
@@ -153,6 +161,43 @@ impl App {
         self.status = s;
         self.refresh()
     }
+    fn launch_status(&mut self, status: &str) {
+        if self.last_launch.state == status {
+            return;
+        }
+        self.last_launch.state = status.to_owned();
+        self.last_launch.elapsed_ms = self
+            .last_launch
+            .requested
+            .map(|t| t.elapsed().as_millis() as u64);
+        log(format!(
+            "启动状态 {status} · PID {} · 请求后 {} ms",
+            self.last_launch.pid,
+            self.last_launch.elapsed_ms.unwrap_or_default()
+        ));
+        if self.agent {
+            return;
+        }
+        if self.last_launch.remember && (displayed(status) || status == "minimized") {
+            self.last_launch.remember = false;
+            if self.cfg.launch.remember_quick(&self.last_launch.file) {
+                self.mark();
+                self.refresh();
+            }
+        }
+        ui::update_launch(self.bar, self.last_launch.label());
+        self.last_over = Instant::now();
+        self.toolbar();
+        self.timer(
+            9,
+            match status {
+                "starting" => 1500,
+                "preparing" | "waiting" | "slow" | "hung" | "hypWaiting" => 0,
+                "visible" | "focused" | "hypWindow" => 4000,
+                _ => 14000,
+            },
+        );
+    }
     fn focus(&self) -> bool {
         unsafe {
             GetForegroundWindow() == self.h && IsIconic(self.h) == 0 && IsWindowVisible(self.h) != 0
@@ -174,17 +219,31 @@ impl App {
             self.timer(4, delay)
         }
     }
+    // Suspend relative input for modal UI, including cancellation and errors.
+    fn dialog<T>(&mut self, show: impl FnOnce(&Self) -> T) -> T {
+        self.release();
+        let result = show(self);
+        self.poll();
+        result
+    }
+    fn ask(&mut self, message: &str) -> bool {
+        self.dialog(|app| confirm(app.h, message))
+    }
     fn mouse(&mut self) {
         self.release();
         self.input = None;
-        if self.phase == Phase::Live && self.cfg.session.relative_mouse_mode && !self.agent {
-            if let Some(s) = self.session {
-                self.input = Some(Input::start(s, self.epoch, self.mail.clone()));
-                self.poll()
-            }
+        if self.phase == Phase::Live
+            && self.cfg.session.relative_mouse_mode
+            && !self.agent
+            && let Some(id) = self.session
+        {
+            self.input = Some(Input::start(id, self.epoch, self.mail.clone()));
+            self.poll()
         }
     }
     fn invalidate(&mut self) {
+        self.batch = None;
+        self.input_permit = None;
         self.active.store(false, Ordering::Release);
         self.meter.reset();
         self.release();
@@ -193,6 +252,11 @@ impl App {
         self.agent_peer = Arc::new(Mutex::new(None));
         self.epoch += 1;
         self.launching = false;
+        self.last_launch = LastLaunch::default();
+        self.timer(9, 0);
+        if !self.agent {
+            ui::update_launch(self.bar, String::new());
+        }
         self.guard.take();
         self.token.clear();
         self.timer(1, 0)
@@ -203,12 +267,17 @@ impl App {
         self.error = Some(s.clone());
         self.remember(&s);
         self.rdp.disconnect();
+        self.connection_lock = None;
         unsafe {
             ShowWindow(self.rdp.h, SW_HIDE);
         }
         self.announce(s)
     }
     fn connect(&mut self, settings: bool, allow: bool) -> Result<()> {
+        ensure!(
+            !self.attached,
+            "Attached agents do not own the RDP connection"
+        );
         ensure!(self.phase != Phase::Closing, "正在注销");
         if !settings && !matches!(self.phase, Phase::Idle | Phase::Failure) {
             return Ok(());
@@ -222,14 +291,34 @@ impl App {
             if self.agent {
                 bail!("请明确提供 -EnableChildSessions")
             }
-            if !confirm(self.h, &tr("Startup.FirstRun.Message")) {
+            let message = if elevated() {
+                tr("Startup.FirstRun.Message")
+            } else {
+                "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
+            };
+            if !confirm(self.h, &message) {
                 return Ok(());
             }
             self.cfg.child_session_notice_accepted = true;
             self.mark();
         }
         if !enabled()? {
+            ensure!(
+                elevated(),
+                "请以管理员身份运行 DesktopTwin.exe，先启用 Windows 子会话。"
+            );
             unsafe { yes(WTSEnableChildSessions(1))? }
+        }
+        if self.connection_lock.is_none() {
+            let lock = Handle::wrap(unsafe {
+                CreateMutexW(null(), 0, w(r"Global\DesktopTwin.Connection").as_ptr())
+            })?;
+            ensure!(
+                unsafe { GetLastError() } != ERROR_ALREADY_EXISTS,
+                "已有连接，请用 attach 接入当前分身。"
+            );
+            ensure!(child()? == existing, "分身已改变，请重新确认");
+            self.connection_lock = Some(lock);
         }
         self.auto = existing.is_none() && !settings && !self.agent;
         self.session = existing;
@@ -340,7 +429,11 @@ impl App {
                     "EnableLUA",
                 ) == Some(1))
         {
-            if let Err(e) = self.launch(false) {
+            if self.cfg.launch.run_as_administrator && !elevated() {
+                self.last_launch.file = self.cfg.launch.target_path.clone().unwrap_or_default();
+                self.last_launch.detail = "目标设为管理员启动。可在控制中心取消管理员选项，或保存工作后以管理员身份重新运行 DesktopTwin.exe。".into();
+                self.launch_status("skipped");
+            } else if let Err(e) = self.launch(false) {
                 self.announce(e.to_string())
             }
         }
@@ -350,28 +443,47 @@ impl App {
     fn require(&self, input: bool) -> Result<u32> {
         let id = self.session.context("No session")?;
         ensure!(
-            self.phase == Phase::Live && self.rdp.state() == 1 && child()? == Some(id),
+            self.phase == Phase::Live
+                && (if self.attached {
+                    bridge::session_active(id)
+                } else {
+                    self.rdp.state() == 1
+                })
+                && child()? == Some(id),
             "Active session required"
         );
-        ensure!(!input || !self.cfg.session.watch_mode, "Watch mode");
+        ensure!(!input || !self.watch_mode(), "Watch mode");
         Ok(id)
+    }
+    fn watch_mode(&self) -> bool {
+        if self.attached {
+            !self.session.is_some_and(bridge::InputPermit::allowed)
+        } else {
+            self.cfg.session.watch_mode
+        }
     }
     fn warm(&mut self) {
         self.ready = None;
-        if !self.agent && self.phase == Phase::Live && !self.cfg.session.watch_mode {
-            if let Some(id) = self.session {
-                self.ready = Some(bridge::prepare(
-                    id,
-                    self.epoch,
-                    self.active.clone(),
-                    self.mail.clone(),
-                ));
-            }
+        self.input_permit = None;
+        if !self.attached
+            && self.phase == Phase::Live
+            && !self.cfg.session.watch_mode
+            && let Some(id) = self.session
+        {
+            self.input_permit = bridge::InputPermit::publish(id)
+                .map_err(|e| log(format!("附加控制端仅可查看 {e:#}")))
+                .ok();
+            self.ready = Some(bridge::prepare(
+                id,
+                self.epoch,
+                self.active.clone(),
+                self.mail.clone(),
+            ));
         }
     }
     fn launch(&mut self, control: bool) -> Result<()> {
-        let l = self.cfg.launch.clone();
-        let file = l.target_path.context("请先选择目标程序")?;
+        let l = &self.cfg.launch;
+        let file = l.target_path.clone().context("请先选择目标程序")?;
         ensure!(
             !control
                 || (!l.run_as_administrator
@@ -381,70 +493,194 @@ impl App {
                     ) == Some(1)),
             "管理员目标需要手动启动"
         );
-        self.open_once(file, l.target_arguments, l.run_as_administrator, !control)
+        self.open_in(
+            file,
+            l.target_arguments.clone(),
+            l.run_as_administrator,
+            !control,
+            false,
+            None,
+        )
+    }
+    fn show_launch_list(&mut self) -> Result<()> {
+        use crate::launch_list::{self, Choice};
+        ensure!(!self.agent && elevated(), "请在桌面分身窗口操作。");
+        let session = self.require(true).ok();
+        let can_run = session.is_some()
+            && !self.launching
+            && !self.batch.as_ref().is_some_and(|b| b.pending());
+        let result =
+            self.dialog(|app| launch_list::show(app.h, app.cfg.launch.items(), can_run))?;
+        let (items, run) = match result {
+            Choice::Cancel => return Ok(()),
+            Choice::Save(list) => (list, false),
+            Choice::Run(list) => (list, true),
+        };
+        if self.cfg.launch.launch_list.as_ref() != Some(&items) {
+            let mut next = self.cfg.clone();
+            next.launch.launch_list = Some(items.clone());
+            next.save()?;
+            self.cfg = next;
+            self.dirty = false;
+            self.refresh();
+        }
+        if !run {
+            return Ok(());
+        }
+        let id = self.require(true)?;
+        ensure!(
+            can_run && session == Some(id),
+            "分身或启动状态已改变，请重新确认。"
+        );
+        let serial = self.last_launch.serial.wrapping_add(1);
+        let batch = crate::batch::Batch::start(&items, id, self.epoch, serial, self.mail.clone())?;
+        self.last_launch = LastLaunch {
+            serial,
+            ..Default::default()
+        };
+        self.batch = Some(batch);
+        self.launching = true;
+        self.show_batch_progress();
+        Ok(())
+    }
+    fn show_batch_progress(&mut self) {
+        if let Some(batch) = &self.batch {
+            ui::update_launch(self.bar, batch.label());
+            self.timer(9, if batch.pending() { 0 } else { 18000 });
+            self.last_over = Instant::now();
+            self.toolbar();
+        }
     }
     fn select_once(&mut self, admin: bool) -> Result<()> {
         self.require(true)?;
-        self.release();
-        let chosen = choose(self.h);
-        self.poll();
-        if let Some(path) = chosen {
+        if let Some(path) = self.dialog(|app| choose(app.h)) {
             let file = path.to_str().context("无法读取路径")?.to_owned();
             if admin {
-                self.approve(file, String::new(), "你已选择以管理员身份打开一次。")?
+                self.approve(file, String::new(), None, "你已选择以管理员身份打开一次。")?
             } else {
-                self.open_once(file, String::new(), false, true)?
+                self.open_quick(file)?
             }
         }
         Ok(())
     }
-    fn approve(&mut self, file: String, args: String, why: &str) -> Result<()> {
-        self.require(true)?;
+    fn approve(
+        &mut self,
+        file: String,
+        args: String,
+        cwd: Option<String>,
+        why: &str,
+    ) -> Result<()> {
+        let id = self.require(true)?;
+        ensure!(
+            !self.agent && elevated(),
+            "无法从当前控制通道请求管理员授权。"
+        );
         crate::quick_open::check(&file)?;
-        self.release();
-        let details = if args.is_empty() {
+        if self.last_launch.pending(&file) {
+            ui::update_launch(self.bar, self.last_launch.label());
+            return Ok(());
+        }
+        let mut details = if args.is_empty() {
             String::new()
         } else {
             format!("\n参数  {args}")
         };
-        let accepted = confirm(
-            self.h,
-            &format!(
-                "{why}\n\n{file}{details}\n\n仅在信任此程序时继续。是否在分身内以管理员权限启动这一次？"
-            ),
+        if let Some(dir) = &cwd {
+            details.push_str(&format!("\n工作目录  {dir}"));
+        }
+        let name = Path::new(&file)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let prompt = format!(
+            "要在当前分身中以管理员权限打开 {name} 吗？\n\n{file}{details}\n\n{why}\n仅授权这一次。"
         );
-        self.poll();
+        let accepted = self.dialog(|app| unsafe {
+            MessageBoxW(
+                app.h,
+                w(prompt).as_ptr(),
+                w("DesktopTwin · 打开程序").as_ptr(),
+                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) == IDOK
+        });
         if accepted {
-            self.open_once(file, args, true, true)
+            ensure!(self.require(true)? == id, "分身已改变，未启动。");
+            self.open_in(file, args, true, true, true, cwd)
         } else {
             self.announce("已取消本次启动".into());
             Ok(())
         }
     }
-    fn open_once(
+    fn open_quick(&mut self, file: String) -> Result<()> {
+        self.open_in(file, String::new(), false, true, true, None)
+    }
+    fn open_in(
         &mut self,
         file: String,
         args: String,
         admin: bool,
         interactive: bool,
+        reuse: bool,
+        cwd: Option<String>,
     ) -> Result<()> {
         let id = self.require(true)?;
-        ensure!(!self.launching, "正在处理上一次启动请求，请勿重复打开");
+        ensure!(
+            !admin || elevated(),
+            "当前为普通权限，请取消目标的管理员选项或以管理员身份重新运行 DesktopTwin.exe。"
+        );
+        if interactive && self.launching && self.last_launch.file.eq_ignore_ascii_case(&file) {
+            return Ok(());
+        }
+        ensure!(!self.launching, "正在处理上一次启动请求，请稍后再试");
+        if self.last_launch.pending(&file) {
+            if interactive {
+                ui::update_launch(self.bar, self.last_launch.label());
+                return Ok(());
+            }
+            bail!("该程序正在等待窗口出现，未重复启动")
+        }
+        self.batch = None;
+        let serial = self.last_launch.serial.wrapping_add(1);
+        self.last_launch = LastLaunch {
+            serial,
+            requested: Some(Instant::now()),
+            file: file.clone(),
+            remember: interactive && !admin && args.is_empty(),
+            ..Default::default()
+        };
         let active = self.active.clone();
         let epoch = self.epoch;
         let m = self.mail.clone();
         let ready = self.ready.clone();
+        let attached = self.attached;
+        let background = self.agent;
         self.launching = true;
-        self.announce("正在分身中启动程序…".into());
+        self.launch_status("starting");
         thread::spawn(move || {
             let start = Instant::now();
-            let r = bridge::dispatch(id, &file, &args, admin, &active, ready.as_ref());
-            let elapsed = start.elapsed().as_millis();
+            let options = bridge::LaunchOptions {
+                watch: true,
+                reuse,
+                interactive,
+                cwd: cwd.as_deref(),
+                attached,
+            };
+            let r = bridge::dispatch(id, &file, &args, admin, &active, ready.as_ref(), options);
+            drop(ready);
+            let elapsed = start.elapsed().as_millis() as u64;
             m.post(match r {
-                Ok(bridge::Started::Process(pid)) => {
-                    Event::Done(epoch, format!("进程已创建 · PID {pid} · {elapsed} ms"))
+                Ok(bridge::Started::Focused(pid)) => Event::Launched(epoch, pid, elapsed, true),
+                Ok(bridge::Started::Rejected(reason)) => Event::LaunchFailed(epoch, reason),
+                Ok(bridge::Started::Process(pid, watch)) => {
+                    m.post(Event::Launched(epoch, pid, elapsed, false));
+                    if let Some(watch) = watch {
+                        watch.track(&active, |state, _| {
+                            m.post(Event::LaunchUpdate(epoch, serial, pid, state))
+                        });
+                    }
+                    return;
                 }
-                Ok(bridge::Started::Elevation(code)) if interactive && !admin => {
+                Ok(bridge::Started::Elevation(code)) if (interactive || background) && !admin => {
                     Event::NeedsApproval(epoch, file, args, code)
                 }
                 Ok(bridge::Started::Elevation(code)) => Event::LaunchFailed(
@@ -463,6 +699,8 @@ impl App {
         Ok(())
     }
     fn shutdown(&mut self, disable: bool, confirmed: Option<Option<u32>>) -> Result<()> {
+        ensure!(!self.attached, "Attached agents cannot log off a desktop");
+        ensure!(!disable || elevated(), "更改系统子会话设置需要管理员权限。");
         ensure!(self.phase != Phase::Closing);
         let id = child()?;
         if let Some(expected) = confirmed {
@@ -484,10 +722,10 @@ impl App {
         }
         ensure!(child()? == id, "会话已改变，请重新确认");
         self.position();
-        if let Err(e) = self.save() {
-            if self.agent || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")) {
-                return Err(e);
-            }
+        if let Err(e) = self.save()
+            && (self.agent || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")))
+        {
+            return Err(e);
         }
         self.invalidate();
         self.disable = disable;
@@ -628,7 +866,8 @@ impl App {
         if self.phase == Phase::Closing {
             return Ok(());
         }
-        if self.agent && id != CLOSE {
+        // Hidden clients exit only through a session-bound pipe acknowledgement.
+        if self.agent {
             return Ok(());
         }
         let mut reconnect = false;
@@ -636,16 +875,16 @@ impl App {
             0 => return Ok(()),
             CLOSE | DISABLE => return self.shutdown(id == DISABLE, None),
             MENU => {
-                self.release();
-                let result = menu(
-                    self.h,
-                    self.bar,
-                    &self.cfg,
-                    tray,
-                    self.phase == Phase::Live,
-                    self.full,
-                );
-                self.poll();
+                let result = self.dialog(|app| {
+                    menu(
+                        app.h,
+                        app.bar,
+                        &app.cfg,
+                        tray,
+                        app.phase == Phase::Live,
+                        app.full,
+                    )
+                });
                 return self
                     .action(result, false)
                     .with_context(|| crate::issue::action(result));
@@ -699,6 +938,11 @@ impl App {
             }
             WATCH => {
                 self.cfg.session.watch_mode ^= true;
+                if self.cfg.session.watch_mode && self.batch.take().is_some() {
+                    self.launching = false;
+                    self.timer(9, 0);
+                    ui::update_launch(self.bar, String::new());
+                }
                 unsafe {
                     EnableWindow(self.rdp.h, (!self.cfg.session.watch_mode) as _);
                 }
@@ -733,28 +977,28 @@ impl App {
             RES | 210..=213 => {
                 let (x, y) = if id == RES {
                     let (a, b) = self.cfg.session.size();
-                    let (ans, val) = prompt(
-                        self.h,
-                        &tr("Resolution.Title"),
-                        "640 × 480 – 7680 × 4320",
-                        &format!("{a} x {b}"),
-                        false,
-                        &[&tr("Common.Apply")],
-                    );
-                    if ans != 1 {
-                        return Ok(());
+                    let mut value = format!("{a} x {b}");
+                    let mut hint = Session::range_text("Resolution.Range");
+                    loop {
+                        let (ans, input) = prompt(
+                            self.h,
+                            &tr("Resolution.Title"),
+                            &hint,
+                            &value,
+                            false,
+                            &[&tr("Common.Apply")],
+                        );
+                        if ans != 1 {
+                            return Ok(());
+                        }
+                        match Session::parse_size(&input) {
+                            Ok(size) => break size,
+                            Err(message) => {
+                                hint = message;
+                                value = input;
+                            }
+                        }
                     }
-                    let v = val
-                        .split(['×', 'X', 'x', ' ', ','])
-                        .filter(|s| !s.is_empty())
-                        .map(str::parse::<i32>)
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    ensure!(
-                        v.len() == 2 && crate::settings::Session::valid((v[0], v[1])),
-                        "{}",
-                        tr("Svc.Error.ResolutionRange")
-                    );
-                    (v[0], v[1])
                 } else {
                     RESOLUTIONS[id as usize - 210]
                 };
@@ -809,7 +1053,10 @@ impl App {
             AUTO => {
                 let l = &mut self.cfg.launch;
                 if !l.auto_launch_on_connect && l.run_as_administrator {
-                    ensure!(l.target_path.is_some());
+                    if l.target_path.is_none() {
+                        info(self.h, &tr("Startup.NeedTarget.Message"));
+                        return Ok(());
+                    }
                     if !confirm(
                         self.h,
                         &format!(
@@ -828,16 +1075,54 @@ impl App {
                 self.mark();
                 self.save()?
             }
+            LAUNCH_LIST => self.show_launch_list()?,
             QUICK | QUICK_ADMIN => self.select_once(id == QUICK_ADMIN)?,
+            RECENTS => {
+                self.require(true)?;
+                let result = self.dialog(|app| ui::recent_menu(app.h, app.bar, &app.cfg));
+                return self.action(result, false);
+            }
+            CLEAR_RECENTS => {
+                self.cfg.launch.quick_targets.clear();
+                self.last_launch.remember = false;
+                self.mark();
+            }
+            QUICK_FIRST..=QUICK_LAST => {
+                if let Some(path) = self
+                    .cfg
+                    .launch
+                    .quick_targets
+                    .get((id - QUICK_FIRST) as usize)
+                    .cloned()
+                {
+                    self.open_quick(path)?;
+                }
+            }
+            SHOW_LAUNCH => {
+                if let Some(batch) = &self.batch {
+                    let (label, details) = (batch.label(), batch.details());
+                    self.dialog(|app| {
+                        prompt(app.h, "启动清单 · 结果", &label, &details, true, &[])
+                    });
+                } else if self.last_launch.state == "hypAdmin" && !self.cfg.session.watch_mode {
+                    let id = self.require(true)?;
+                    if self.ask(&format!(
+                        "{}\n\n要请求 Windows 授权，在当前分身启动一次 HoYoPlay 吗？不传递额外参数。",
+                        self.last_launch.details()
+                    )) && let Some(file) = self.dialog(|_| crate::hoyoplay::confirm_launch(id))? {
+                        ensure!(self.require(true)? == id, "分身已改变，未启动。");
+                        self.open_in(file, String::new(), true, true, false, None)?;
+                    }
+                } else {
+                    self.dialog(|app| info(app.h, &app.last_launch.details()));
+                }
+            }
             DROP_EXE => {
                 if let Some(file) = ui::take_drop() {
                     self.require(true)?;
                     crate::quick_open::check(&file)?;
-                    self.release();
-                    let ok = confirm(self.h, &format!("在分身中打开此程序？\n\n{file}"));
-                    self.poll();
-                    if ok {
-                        self.open_once(file, String::new(), false, true)?
+                    if self.ask(&format!("在分身中打开此程序？\n\n{file}")) {
+                        self.open_quick(file)?
                     }
                 }
             }
@@ -849,30 +1134,25 @@ impl App {
                 }
                 self.mark();
             }
-            SHOW_FPS => {
-                self.release();
-                info(self.h, &self.meter.detail());
-                self.poll();
-            }
+            SHOW_FPS => self.dialog(|app| info(app.h, &app.meter.detail())),
             GAME_STATUS => {
                 let id = self.require(false)?;
-                self.release();
-                let summary =
-                    crate::game_status::inspect(id).context("检查分身内游戏和辅助程序的权限")?;
-                info(self.h, &fstr(&summary, "summary"));
-                self.poll();
+                self.dialog(|app| -> Result<()> {
+                    let summary = crate::game_status::inspect(id)
+                        .context("检查分身内游戏和辅助程序的权限")?;
+                    info(app.h, &fstr(&summary, "summary"));
+                    Ok(())
+                })?;
             }
             LAST_ISSUE => {
-                self.release();
                 let report = self
                     .last_issue
                     .clone()
                     .or_else(crate::issue::previous)
                     .unwrap_or_else(|| "暂无错误记录。".to_owned());
-                if confirm(self.h, &format!("{report}\n\n要复制这份错误信息吗？")) {
+                if self.ask(&format!("{report}\n\n要复制这份错误信息吗？")) {
                     clipboard(self.h, &report)?
                 }
-                self.poll();
             }
             LAUNCH => self.launch(false)?,
             FILES | LOGS => {
@@ -896,10 +1176,9 @@ impl App {
             if matches!(
                 self.phase,
                 Phase::Live | Phase::Connecting | Phase::Wait | Phase::Drain
-            ) {
-                if let Err(e) = self.connect(true, false) {
-                    self.fail(format!("{e:#}"))
-                }
+            ) && let Err(e) = self.connect(true, false)
+            {
+                self.fail(format!("{e:#}"))
             }
         }
         self.refresh();
@@ -912,7 +1191,18 @@ impl App {
             self.reported = id;
             self.token = nonce()
         }
-        let connected = self.rdp.state();
+        let connected = if self.attached {
+            let live = self.session == id && id.is_some_and(bridge::session_active);
+            if !live && self.phase == Phase::Live {
+                self.active.store(false, Ordering::Release);
+                self.agent_peer = Arc::new(Mutex::new(None));
+                self.phase = Phase::Failure;
+                self.error = Some("分身已断开，请重新接入。".into());
+            }
+            (live && self.phase == Phase::Live) as i32
+        } else {
+            self.rdp.state()
+        };
         let logged =
             self.phase == Phase::Live && id.is_some() && id == self.session && connected == 1;
         let status = match self.phase {
@@ -928,18 +1218,40 @@ impl App {
             .try_lock()
             .ok()
             .is_some_and(|p| p.as_ref().is_some_and(|p| p.process.alive()));
-        // Agent clients only need the compact response used by the original protocol.
+        let mut state = json!({
+            "processId":pid(), "status":status, "error":self.error, "sessionId":id,
+            "connected":connected, "loggedIn":logged, "watchMode":self.watch_mode(),
+            "settingsProtected":self.cfg.protected, "receiverReady":ready,
+            "launch":self.last_launch.snapshot()
+        });
         if self.agent {
-            return Ok(
-                json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":self.token,"connected":connected,"loggedIn":logged && connected==1,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready}),
-            );
+            state["attached"] = json!(self.attached);
+            state["canLogoff"] = json!(self.can_logoff(id));
+            state["exitToken"] = json!(self.token);
+            return Ok(state);
         }
         let f = unsafe { GetFocus() };
         let v = self.rdp.h;
         let (x, y) = self.rdp.reported.unwrap_or(self.cfg.session.size());
-        Ok(
-            json!({"processId":pid(),"status":status,"error":self.error,"sessionId":id,"exitToken":if self.agent{&self.token}else{""},"connected":connected,"loggedIn":logged,"watchMode":self.cfg.session.watch_mode,"settingsProtected":self.cfg.protected,"receiverReady":ready,"foreground":self.focus(),"window":agent::bounds(rect(self.h)),"surface":agent::bounds(rect(v)),"desktop":{"width":x,"height":y},"relativeRequested":self.cfg.session.relative_mouse_mode,"nativeAbsoluteResetAccepted":self.rdp.abs,"sessionInput":self.input.as_ref().map(Input::status).unwrap_or(json!({"ready":false,"captured":false,"capturePolling":false,"rawMoves":0,"nativeClicks":0,"nativeKeys":0,"failure":null,"status":null})),"inputFocused":f==v||unsafe{IsChild(v,f)!=0},"cursor":agent::cursor_state()}),
-        )
+        state["exitToken"] = json!("");
+        state["foreground"] = json!(self.focus());
+        state["window"] = agent::bounds(rect(self.h));
+        state["surface"] = agent::bounds(rect(v));
+        state["desktop"] = json!({"width":x,"height":y});
+        state["relativeRequested"] = json!(self.cfg.session.relative_mouse_mode);
+        state["nativeAbsoluteResetAccepted"] = json!(self.rdp.abs);
+        state["sessionInput"] = self.input.as_ref().map(Input::status).unwrap_or_else(|| {
+            json!({
+                "ready":false, "captured":false, "capturePolling":false, "rawMoves":0,
+                "nativeClicks":0, "nativeKeys":0, "failure":null, "status":null
+            })
+        });
+        state["inputFocused"] = json!(f == v || unsafe { IsChild(v, f) != 0 });
+        state["cursor"] = agent::cursor_state();
+        Ok(state)
+    }
+    fn can_logoff(&self, id: Option<u32>) -> bool {
+        !self.attached && self.connection_lock.is_some() && id.is_some() && self.session == id
     }
     fn request(
         &mut self,
@@ -970,8 +1282,61 @@ impl App {
                 });
                 return Ok(None);
             }
+            "attach" if self.agent => {
+                ensure!(
+                    self.phase == Phase::Idle && !self.attached && !elevated(),
+                    "Open a new standard agent to attach"
+                );
+                let id = child()?.context("No active child desktop")?;
+                ensure!(bridge::session_active(id), "Child desktop is disconnected");
+                ensure!(
+                    id != session(pid())? && Some(id) == self.reported,
+                    "Read state before attaching"
+                );
+                self.session = Some(id);
+                self.attached = true;
+                self.phase = Phase::Live;
+                self.active = Arc::new(AtomicBool::new(true));
+                self.token.clear();
+                return self.state().map(Some);
+            }
+            "inspect_item" | "open_item" if self.agent => {
+                let launch = cmd == "open_item";
+                let id = self.require(launch)?;
+                ensure!(
+                    !elevated() && session(pid())? != id,
+                    "Use a standard background agent"
+                );
+                let item = q["item"].as_str().context("Missing item")?;
+                ensure!(crate::protocol::valid_item(item));
+                let path = if Path::new(item).is_absolute() {
+                    item.to_owned()
+                } else {
+                    crate::shell_selection::desktop_path(item)
+                        .context("Desktop item not found or ambiguous")?
+                };
+                let t = crate::shell_target::resolve(&path)
+                    .context("Unsupported or invalid local application")?;
+                let name = Path::new(&t.file)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let accepted = launch && !t.needs_admin;
+                if accepted {
+                    ensure!(
+                        Instant::now() < until && self.require(true)? == id,
+                        "Request expired or desktop changed"
+                    );
+                    self.open_in(t.file, t.args, false, false, true, Some(t.cwd))?;
+                }
+                return Ok(Some(
+                    json!({"accepted":accepted,"requiresApproval":t.needs_admin,"program":name,"sessionId":id}),
+                ));
+            }
             "connect" => {
                 if self.agent {
+                    ensure!(!self.attached, "Already attached");
                     if let Err(e) = self.connect(false, q["enablechildsessions"] == true) {
                         self.fail(format!("{e:#}"));
                         return Err(e);
@@ -988,7 +1353,7 @@ impl App {
                     !self.token.is_empty()
                         && q["exittoken"] == self.token
                         && self.reported == id
-                        && (id.is_none() || q["logoff"] == true),
+                        && self.can_logoff(id) == (q["logoff"] == true),
                     "Read state and confirm the current session before exit."
                 );
                 return Ok(Some(
@@ -1017,7 +1382,9 @@ impl App {
                     ),
                     "unknown command"
                 );
-                let id = self.require(!matches!(cmd.as_str(), "screenshot" | "windows"))?;
+                let input = !matches!(cmd.as_str(), "screenshot" | "windows");
+                let id = self.require(input)?;
+                let attached = self.attached;
                 let cell = self.agent_peer.clone();
                 let active = self.active.clone();
                 thread::spawn(move || {
@@ -1032,8 +1399,11 @@ impl App {
                         ensure!(
                             active.load(Ordering::Acquire)
                                 && child()? == Some(id)
+                                && (!attached
+                                    || (bridge::session_active(id)
+                                        && (!input || bridge::InputPermit::allowed(id))))
                                 && Instant::now() < until,
-                            "session changed"
+                            "session or control mode changed"
                         );
                         let p = &mut connection.as_mut().unwrap().pipe;
                         let response = p
@@ -1264,6 +1634,13 @@ impl App {
         );
         Ok(())
     }
+    fn accepts_desktop_event(&self, epoch: u64, id: u32) -> bool {
+        epoch == self.epoch
+            && self.session == Some(id)
+            && self.phase == Phase::Live
+            && !self.cfg.session.watch_mode
+            && !self.attached
+    }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
             Event::Reply(q, tx, t) => {
@@ -1274,8 +1651,25 @@ impl App {
             }
             Event::Exit(tok, id) => {
                 if !tok.is_empty() && self.token == tok && self.reported == id {
-                    self.shutdown(false, Some(id))?
+                    if !self.can_logoff(id) {
+                        self.quit = true
+                    } else {
+                        self.shutdown(false, Some(id))?
+                    }
                 }
+            }
+            Event::ListProgress(epoch, serial, i, progress) if epoch == self.epoch => {
+                if let Some(batch) = self.batch.as_mut().filter(|b| b.serial == serial) {
+                    batch.update(i, progress);
+                    self.show_batch_progress();
+                }
+            }
+            Event::ListDispatched(epoch, serial)
+                if epoch == self.epoch
+                    && self.batch.as_ref().is_some_and(|b| b.serial == serial) =>
+            {
+                self.launching = false;
+                self.show_batch_progress();
             }
             Event::Rate(serial, sample)
                 if self.phase == Phase::Live
@@ -1285,56 +1679,83 @@ impl App {
             {
                 ui::update_rate(self.bar, self.meter.accept(sample));
             }
-            Event::LaunchHint(n, id, file)
-                if n == self.epoch
-                    && self.session == Some(id)
-                    && self.phase == Phase::Live
+            Event::DesktopOpen(n, id, file, args, cwd) if self.accepts_desktop_event(n, id) => {
+                if self.agent {
+                    // Background clients may report a pending approval, never grant it.
+                    if !self.launching {
+                        self.last_launch = LastLaunch {
+                            file,
+                            serial: self.last_launch.serial.wrapping_add(1),
+                            ..Default::default()
+                        };
+                        self.launch_status("approvalRequired");
+                    }
+                } else if self.launching {
+                    self.announce("正在处理上一次启动请求，本次双击未启动。".into());
+                } else {
+                    log("桌面双击 · 等待用户确认");
+                    self.approve(file, args, Some(cwd), "此程序或快捷方式要求管理员权限。")?;
+                }
+            }
+            Event::LaunchHint(n, id, file, elevation)
+                if self.accepts_desktop_event(n, id)
                     && !self.agent
-                    && self.focus()
-                    && !self.cfg.session.watch_mode
-                    && !self.launching =>
+                    && !self.launching
+                    && self.focus() =>
             {
                 self.require(true)?;
                 self.remember("分身资源管理器拒绝了打开程序的请求。未自动重试。");
-                if let Some(file) = file.filter(|p| crate::quick_open::check(p).is_ok()) {
-                    self.approve(file,String::new(),"分身中的资源管理器无法打开以下文件。请核对完整路径。此次不带快捷方式参数。")?;
-                } else {
-                    self.release();
-                    let choose = confirm(
-                        self.h,
-                        "分身中的 Windows 不支持此次启动请求，无法确定目标程序。是否选择一个 .exe 在分身中打开？",
-                    );
-                    self.poll();
-                    if choose {
-                        self.select_once(false)?
+                let Some(file) = file.filter(|p| crate::quick_open::check(p).is_ok()) else {
+                    if self.ask("分身中的 Windows 不支持此次启动请求，无法确定目标程序。是否选择一个 .exe 在分身中打开？") {
+                        self.select_once(false)?;
                     }
+                    return Ok(());
+                };
+                if elevation || crate::shell_target::resolve(&file).is_some_and(|t| t.needs_admin) {
+                    self.approve(file, String::new(), None,
+                        "程序要求提升权限。请核对完整路径。此次不带快捷方式参数。")?;
+                } else if self.ask(&format!(
+                    "资源管理器不支持此次请求。改用普通权限在分身中打开？\n\n{file}\n\n此次不带快捷方式参数。"
+                )) {
+                    self.open_quick(file)?;
                 }
             }
             Event::NeedsApproval(n, file, args, code) if n == self.epoch => {
                 self.launching = false;
+                self.last_launch.detail = format!("Windows 要求提升权限（{code}）。");
+                self.launch_status("approvalRequired");
                 if self.phase == Phase::Live && !self.cfg.session.watch_mode && !self.agent {
-                    let why = if code == 740 {
-                        "Windows 要求提升权限（740）。"
-                    } else {
-                        "Windows 不支持此启动请求（50）。以管理员权限启动也可能失败。"
-                    };
-                    self.remember(why);
-                    self.approve(file, args, why)?;
+                    self.approve(file, args, None, "Windows 要求提升权限（740）。")?;
                 }
             }
             Event::LaunchFailed(n, s) if n == self.epoch => {
                 self.launching = false;
                 self.remember(&s);
                 if s.contains("BetterGI 已以普通权限运行") {
-                    self.release();
-                    info(self.h, &s);
-                    self.poll()
+                    self.dialog(|app| info(app.h, &s))
                 }
-                self.announce("启动失败 · 请查看诊断 → 最近一次错误".into());
+                self.last_launch.detail = s;
+                self.launch_status("failed");
             }
-            Event::Done(n, s) if n == self.epoch => {
+            Event::Launched(n, pid, elapsed, focused) if n == self.epoch => {
                 self.launching = false;
-                self.announce(s)
+                self.last_launch.pid = pid;
+                self.last_launch.detail = format!(
+                    "{}耗时 {elapsed} ms",
+                    if focused {
+                        "切换窗口"
+                    } else {
+                        "助手响应"
+                    }
+                );
+                self.launch_status(if focused { "focused" } else { "waiting" })
+            }
+            Event::LaunchUpdate(n, serial, pid, state)
+                if n == self.epoch
+                    && serial == self.last_launch.serial
+                    && pid == self.last_launch.pid =>
+            {
+                self.launch_status(&state);
             }
             Event::Error(n, s) if n == self.epoch => {
                 self.input = None;
@@ -1355,6 +1776,7 @@ impl App {
                 self.timer(7, 0);
                 match result {
                     Ok(()) if self.disable => {
+                        self.connection_lock = None;
                         self.phase = Phase::Idle;
                         self.session = None;
                         self.closing_id = None;
@@ -1440,6 +1862,10 @@ impl App {
             5 => self.toolbar(),
             7 if self.phase == Phase::Closing => self.fail("注销超时，请检查分身会话状态。".into()),
             8 => self.position(),
+            9 if self.launching && self.last_launch.state == "starting" => {
+                self.launch_status("preparing")
+            }
+            9 => ui::update_launch(self.bar, String::new()),
             _ => {}
         }
         Ok(())
@@ -1449,6 +1875,9 @@ impl App {
             if m.hwnd == self.h {
                 match m.message {
                     ACTION => {
+                        if !ui::action_current(m.wParam as u32, m.lParam) {
+                            return Ok(());
+                        }
                         self.action(m.wParam as _, m.lParam != 0)
                             .with_context(|| crate::issue::action(m.wParam as u32))?;
                         return Ok(());
@@ -1485,17 +1914,16 @@ impl App {
                 }
             }
             if self.phase == Phase::Live
-                && self.input.is_some()
                 && (m.message == WM_INPUT
                     || (0x100..=0x109).contains(&m.message)
                     || (0x200..=0x20e).contains(&m.message))
                 && self.focus()
+                && self
+                    .input
+                    .as_mut()
+                    .is_some_and(|input| input.filter(m, self.rdp.h))
             {
-                if let Some(i) = &mut self.input {
-                    if i.filter(m, self.rdp.h) {
-                        return Ok(());
-                    }
-                }
+                return Ok(());
             }
             TranslateMessage(m);
             DispatchMessageW(m);
@@ -1540,23 +1968,31 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             null(),
             0,
             0,
-            w(r"Global\DesktopTwin.Activate").as_ptr(),
+            w(if agent {
+                r"Global\DesktopTwin.Agent.Activate"
+            } else {
+                r"Global\DesktopTwin.Activate"
+            })
+            .as_ptr(),
         ))?;
         let _lock = Handle::wrap(CreateMutexW(
             null(),
             0,
-            w(r"Global\DesktopTwin.SingleInstance").as_ptr(),
+            w(if agent {
+                r"Global\DesktopTwin.Agent.SingleInstance"
+            } else {
+                r"Global\DesktopTwin.SingleInstance"
+            })
+            .as_ptr(),
         ))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if !agent {
-                SetEvent(ev.0);
-            }
+        // A GUI is unique. Independent local clients may inspect a running
+        // session, but the RDP connection mutex still has a single owner.
+        if GetLastError() == ERROR_ALREADY_EXISTS && !agent {
+            SetEvent(ev.0);
             return Ok(3);
         }
-        if !agent {
-            if let Err(e) = guard::recover() {
-                log(e.to_string())
-            }
+        if !agent && let Err(e) = guard::recover() {
+            log(e.to_string())
         }
         let cfg = Settings::load();
         let (h, bar) = create()?;
@@ -1574,6 +2010,9 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             used: false,
             cfg,
             agent,
+            attached: false,
+            connection_lock: None,
+            input_permit: None,
             phase: Phase::Idle,
             deadline: Instant::now(),
             attempt: 0,
@@ -1597,6 +2036,8 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             quit: false,
             disable: false,
             launching: false,
+            last_launch: LastLaunch::default(),
+            batch: None,
             ready: None,
             meter: fps::History::default(),
             last_issue: None,
@@ -1615,7 +2056,11 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
             if a.cfg.protected {
-                info(h, "无法读取设置，本次不会覆盖旧文件。")
+                let path = data().join("settings.json");
+                info(
+                    h,
+                    &tr("App.SettingsProtected").replace("{0}", &path.to_string_lossy()),
+                )
             }
         }
         let mut m: MSG = zeroed();

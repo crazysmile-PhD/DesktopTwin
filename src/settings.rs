@@ -29,11 +29,36 @@ impl Default for Session {
     }
 }
 impl Session {
+    const MIN_SIZE: (i32, i32) = (640, 480);
+    const MAX_SIZE: (i32, i32) = (7680, 4320);
+
     pub fn size(&self) -> (i32, i32) {
         (self.desktop_width, self.desktop_height)
     }
     pub fn valid((x, y): (i32, i32)) -> bool {
-        (640..=7680).contains(&x) && (480..=4320).contains(&y)
+        (Self::MIN_SIZE.0..=Self::MAX_SIZE.0).contains(&x)
+            && (Self::MIN_SIZE.1..=Self::MAX_SIZE.1).contains(&y)
+    }
+    pub fn range_text(key: &str) -> String {
+        let (min_w, min_h) = Self::MIN_SIZE;
+        let (max_w, max_h) = Self::MAX_SIZE;
+        tr(key)
+            .replace("{0}", &min_w.to_string())
+            .replace("{1}", &min_h.to_string())
+            .replace("{2}", &max_w.to_string())
+            .replace("{3}", &max_h.to_string())
+    }
+    pub fn parse_size(text: &str) -> std::result::Result<(i32, i32), String> {
+        let text = text.trim();
+        let (width, height) = text
+            .split_once(['×', 'X', 'x', ',', '，'])
+            .or_else(|| text.split_once(char::is_whitespace))
+            .ok_or_else(|| tr("Resolution.Error.NotInteger"))?;
+        match (width.trim().parse(), height.trim().parse()) {
+            (Ok(x), Ok(y)) if Self::valid((x, y)) => Ok((x, y)),
+            (Ok(_), Ok(_)) => Err(Self::range_text("Resolution.Error.OutOfRange")),
+            _ => Err(tr("Resolution.Error.NotInteger")),
+        }
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,6 +76,44 @@ pub struct Window {
     pub fullscreen_bar_pinned: bool,
     pub hide_live_fps: bool,
 }
+
+pub const LIST_LIMIT: usize = 64;
+pub const HISTORY_LIMIT: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct LaunchItem {
+    pub source: String,
+    pub checked: bool,
+}
+
+impl LaunchItem {
+    pub fn valid_source(source: &str) -> bool {
+        // valid_item rejects control and bidi characters but also accepts bare desktop names.
+        Path::new(source).is_absolute() && crate::protocol::valid_item(source)
+    }
+
+    fn decode_list(value: Json) -> Option<Vec<Self>> {
+        let entries = match value {
+            Json::Null => return None,
+            Json::Array(entries) => entries,
+            // A damaged list must not silently select the legacy target again.
+            _ => return Some(Vec::new()),
+        };
+        let mut seen = std::collections::HashSet::new();
+        let items = entries
+            .into_iter()
+            .filter(Json::is_object)
+            .filter_map(|entry| serde_json::from_value::<Self>(entry).ok())
+            .filter(|item| {
+                Self::valid_source(&item.source) && seen.insert(item.source.to_lowercase())
+            })
+            .take(LIST_LIMIT)
+            .collect();
+        Some(items)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Launch {
@@ -60,6 +123,9 @@ pub struct Launch {
     pub run_as_administrator: bool,
     pub elevated_auto_launch_consent: Option<String>,
     pub recent_targets: Vec<String>,
+    pub quick_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch_list: Option<Vec<LaunchItem>>,
 }
 impl Default for Launch {
     fn default() -> Self {
@@ -70,10 +136,44 @@ impl Default for Launch {
             run_as_administrator: false,
             elevated_auto_launch_consent: None,
             recent_targets: vec![],
+            quick_targets: vec![],
+            launch_list: None,
         }
     }
 }
 impl Launch {
+    // Manual selections never inherit arguments or automatic launch authorization.
+    pub fn items(&self) -> Vec<LaunchItem> {
+        if let Some(items) = &self.launch_list {
+            return items.clone();
+        }
+        if self.run_as_administrator
+            && let Some(source) = &self.target_path
+            && LaunchItem::valid_source(source)
+        {
+            return vec![LaunchItem {
+                source: source.clone(),
+                checked: true,
+            }];
+        }
+        Vec::new()
+    }
+
+    // One-click entries never inherit arguments or an elevation preference.
+    pub fn remember_quick(&mut self, path: &str) -> bool {
+        if !crate::quick_open::executable_name(path)
+            || self
+                .quick_targets
+                .first()
+                .is_some_and(|p| p.eq_ignore_ascii_case(path))
+        {
+            return false;
+        }
+        self.quick_targets.retain(|p| !p.eq_ignore_ascii_case(path));
+        self.quick_targets.insert(0, path.to_owned());
+        self.quick_targets.truncate(HISTORY_LIMIT);
+        true
+    }
     pub fn select(&mut self, p: String, args: String) {
         if self.target_path.as_ref() != Some(&p) || self.target_arguments != args {
             self.elevated_auto_launch_consent = None;
@@ -84,7 +184,7 @@ impl Launch {
         self.recent_targets
             .retain(|a| a.to_lowercase() != p.to_lowercase());
         self.recent_targets.insert(0, p.clone());
-        self.recent_targets.truncate(8);
+        self.recent_targets.truncate(HISTORY_LIMIT);
         self.target_path = Some(p);
         self.target_arguments = args
     }
@@ -169,15 +269,20 @@ impl Settings {
             if v[k].is_null() {
                 v[k] = json!({})
             }
+            ensure!(v[k].is_object(), "{k} 应为对象");
         }
         let smart = v["Session"]["AutomaticDesktopSize"] == true;
-        if v["Launch"]["RecentTargets"].is_null() {
-            v["Launch"]["RecentTargets"] = json!([])
+        for key in ["RecentTargets", "QuickTargets"] {
+            if v["Launch"][key].is_null() {
+                v["Launch"][key] = json!([])
+            }
+            if let Some(a) = v["Launch"][key].as_array_mut() {
+                a.retain(Json::is_string)
+            }
         }
-        if let Some(a) = v["Launch"]["RecentTargets"].as_array_mut() {
-            a.retain(Json::is_string)
-        }
+        let list = v["Launch"]["LaunchList"].take();
         let mut c: Self = serde_json::from_value(v)?;
+        c.launch.launch_list = LaunchItem::decode_list(list);
         if c.settings_version < 2 || smart {
             c.session.smart_sizing = true
         }
@@ -190,11 +295,16 @@ impl Settings {
             c.session.desktop_width = 1920;
             c.session.desktop_height = 1080
         }
-        let mut seen = std::collections::HashSet::new();
-        c.launch
-            .recent_targets
-            .retain(|x| !x.trim().is_empty() && seen.insert(x.to_lowercase()));
-        c.launch.recent_targets.truncate(8);
+        let clean = |paths: &mut Vec<String>, valid: fn(&str) -> bool| {
+            let mut seen = std::collections::HashSet::new();
+            paths.retain(|p| valid(p) && seen.insert(p.to_lowercase()));
+            paths.truncate(HISTORY_LIMIT);
+        };
+        clean(&mut c.launch.recent_targets, |p| !p.trim().is_empty());
+        clean(
+            &mut c.launch.quick_targets,
+            crate::quick_open::executable_name,
+        );
         if !c.launch.permitted() {
             c.launch.auto_launch_on_connect = false;
         }
@@ -285,6 +395,7 @@ mod tests {
         assert!(v.session.smart_sizing && !v.window.small_window_mode);
         assert_eq!(v.session.size(), (1920, 1080));
         assert_eq!(v.launch.recent_targets.len(), 2);
+        assert!(v.launch.launch_list.is_none() && v.launch.items().is_empty());
         assert_eq!(
             serde_json::to_value(v).unwrap()["Automation"]["Secret"],
             "unchanged"
@@ -319,6 +430,157 @@ mod tests {
 #[cfg(test)]
 mod compatibility_tests {
     use super::*;
+
+    fn item(source: &str, checked: bool) -> LaunchItem {
+        LaunchItem {
+            source: source.to_owned(),
+            checked,
+        }
+    }
+
+    #[test]
+    fn unconfigured_list_seeds_only_a_valid_administrator_target() -> Result<()> {
+        let mut launch = Settings::decode(
+            r#"{"Launch":{"RunAsAdministrator":true,
+            "TargetPath":"C:\\Game.exe","TargetArguments":"--old","AutoLaunchOnConnect":false,
+            "RecentTargets":["C:\\Other.exe"],"QuickTargets":["C:\\Quick.exe"]}}"#,
+        )?
+        .launch;
+        assert_eq!(launch.items(), [item(r"C:\Game.exe", true)]);
+        assert!(launch.launch_list.is_none() && !launch.auto_launch_on_connect);
+        launch.run_as_administrator = false;
+        assert!(launch.items().is_empty());
+        launch.run_as_administrator = true;
+        for invalid in [
+            "Game.exe",
+            r"C:\folder\..\Game.lnk",
+            r"\\server\app.exe",
+            "C:\\a\u{202e}b.exe",
+        ] {
+            launch.target_path = Some(invalid.into());
+            assert!(launch.items().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_empty_and_unchecked_lists_never_repopulate() -> Result<()> {
+        let mut cfg = Settings::decode(
+            r#"{"Launch":{"RunAsAdministrator":true,
+            "TargetPath":"C:\\Game.exe","LaunchList":[]}}"#,
+        )?;
+        assert!(cfg.launch.items().is_empty());
+        for rows in [vec![], vec![item(r"D:\工具.LnK", false)]] {
+            cfg.launch.launch_list = Some(rows.clone());
+            let restored = Settings::decode(&serde_json::to_string(&cfg)?)?.launch;
+            assert!(restored.launch_list.is_some());
+            assert_eq!(restored.items(), rows);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn list_round_trip_preserves_paths_checks_order_and_unrelated_settings() -> Result<()> {
+        let mut cfg = Settings::decode(
+            r#"{"SettingsVersion":2,"Launch":{"TargetPath":"C:\\Other.exe",
+            "TargetArguments":"--start","AutoLaunchOnConnect":true,"RecentTargets":["C:\\Other.exe"],
+            "QuickTargets":["D:\\Quick.exe"]}}"#,
+        )?;
+        let before = serde_json::to_value(&cfg.launch)?;
+        let rows = vec![
+            item(r"D:\遊戲 1.lnk", false),
+            item(r"C:\Tools\App.EXE", true),
+        ];
+        cfg.launch.launch_list = Some(rows.clone());
+        let mut restored = Settings::decode(&serde_json::to_string(&cfg)?)?.launch;
+        assert_eq!(restored.items(), rows);
+        restored.launch_list = None;
+        assert_eq!(serde_json::to_value(restored)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn list_skips_malformed_rows_and_caps_after_deduplication() -> Result<()> {
+        let mut entries = vec![
+            Json::Null,
+            json!(["C:\\Array.exe", true]),
+            json!({"Source":"C:\\NoCheck.exe"}),
+            json!({"Source":"C:\\Wrong.exe","Checked":"true"}),
+            json!({"Source":"C:\\Extra.exe","Checked":true,"Args":"--invalid"}),
+            json!(item("Relative.exe", true)),
+            json!(item(r"C:\First.LnK", false)),
+            json!(item(r"c:\FIRST.lnk", true)),
+        ];
+        for n in 1..=LIST_LIMIT {
+            entries.push(json!(item(&format!(r"D:\App{n}.exe"), true)));
+        }
+        let mut doc = json!({"Session":{"AudioMuted":true},"Launch":{
+            "TargetPath":"C:\\Game.exe","RunAsAdministrator":true,"LaunchList":entries}});
+        let cfg = Settings::decode(&doc.to_string())?;
+        assert!(!cfg.protected && cfg.session.audio_muted);
+        let rows = cfg.launch.items();
+        assert_eq!(rows.len(), LIST_LIMIT);
+        assert_eq!(rows[0], item(r"C:\First.LnK", false));
+        assert_eq!(
+            rows.last().unwrap().source,
+            format!(r"D:\App{}.exe", LIST_LIMIT - 1)
+        );
+        doc["Launch"]["LaunchList"] = json!({});
+        assert!(
+            Settings::decode(&doc.to_string())?
+                .launch
+                .items()
+                .is_empty()
+        );
+        doc["Launch"]["LaunchList"] = Json::Null;
+        assert_eq!(
+            Settings::decode(&doc.to_string())?.launch.items(),
+            [item(r"C:\Game.exe", true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quick_history_never_reconfigures_auto_launch() {
+        let mut cfg = Settings::default();
+        cfg.launch
+            .select(r"C:\My Game.exe".into(), "--start".into());
+        cfg.launch.run_as_administrator = true;
+        for n in 0..10 {
+            assert!(cfg.launch.remember_quick(&format!(r"C:\App{n}.exe")));
+        }
+        assert!(cfg.launch.remember_quick(r"C:\app5.exe"));
+        assert!(!cfg.launch.remember_quick(r"C:\APP5.exe"));
+        assert!(!cfg.launch.remember_quick(r"\\server\game.exe"));
+        let l = Settings::decode(&serde_json::to_string(&cfg).unwrap())
+            .unwrap()
+            .launch;
+        assert_eq!(l.quick_targets.len(), 8);
+        assert_eq!(l.quick_targets[0], r"C:\app5.exe");
+        assert_eq!(l.target_path.as_deref(), Some(r"C:\My Game.exe"));
+        assert_eq!(l.target_arguments, "--start");
+        assert!(l.run_as_administrator);
+    }
+    #[test]
+    fn rejects_malformed_sections_without_panicking() {
+        for key in ["Launch", "Session", "Window"] {
+            for invalid in [json!(false), json!(42), json!(""), json!([])] {
+                let doc = json!({ (key): invalid });
+                assert!(Settings::decode(&doc.to_string()).is_err(), "{doc}");
+            }
+        }
+    }
+    #[test]
+    fn accepts_null_sections_and_recent_targets() {
+        for doc in [
+            r#"{"Launch":null,"Session":null,"Window":null}"#,
+            r#"{"Launch":{"RecentTargets":null}}"#,
+        ] {
+            let settings = Settings::decode(doc).unwrap();
+            assert!(!settings.protected && settings.launch.recent_targets.is_empty());
+            assert_eq!(settings.session.size(), Session::default().size());
+        }
+    }
     #[test]
     fn rejects_incompatible_documents_without_writing() {
         for s in ["null", "[]", "42", "{", r#"{"SettingsVersion":"9"}"#] {
@@ -341,6 +603,39 @@ mod compatibility_tests {
     fn administrator_auto_launch_needs_valid_authorization() {
         let cfg=Settings::decode(r#"{"SettingsVersion":2,"Launch":{"TargetPath":"C:\\App.exe","RunAsAdministrator":true,"AutoLaunchOnConnect":true,"ElevatedAutoLaunchConsent":"not a token"}}"#).unwrap();
         assert!(!cfg.launch.permitted() && !cfg.launch.auto_launch_on_connect);
+    }
+    #[test]
+    fn custom_resolution_input_and_messages() {
+        for text in [
+            "1920x1080",
+            "1920 X 1080",
+            "1920 × 1080",
+            "1920，1080",
+            "1920 1080",
+        ] {
+            assert_eq!(Session::parse_size(text), Ok((1920, 1080)));
+        }
+        for text in [
+            "",
+            "x",
+            "1920",
+            "1920xabc",
+            "1920 1080 60",
+            "1920xx1080",
+            "640,480,",
+        ] {
+            assert_eq!(
+                Session::parse_size(text).unwrap_err(),
+                tr("Resolution.Error.NotInteger")
+            );
+        }
+        for text in ["639 x 480", "7680x4321"] {
+            let message = Session::parse_size(text).unwrap_err();
+            assert!(!message.contains('{'));
+            for bound in ["640", "480", "7680", "4320"] {
+                assert!(message.contains(bound));
+            }
+        }
     }
     #[test]
     fn resolution_boundaries() {

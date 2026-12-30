@@ -51,37 +51,57 @@ fn probe() -> Result<Json> {
     )
 }
 mod app;
+mod batch;
 mod diag;
 mod game_status;
+mod hoyoplay;
+mod hyp_install;
 mod issue;
+mod launch_list;
+mod launch_watch;
+mod launch_window;
 mod maintenance;
 #[cfg(feature = "bench")]
 mod pattern;
+mod pin_choice;
 mod quick_open;
+mod shell_click;
+mod shell_selection;
+mod shell_target;
 
 mod fps;
 mod ui;
 
+fn request_elevation(args: &str) -> bool {
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            null_mut(),
+            w("runas").as_ptr(),
+            w(exe().to_string_lossy()).as_ptr(),
+            w(args).as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as usize > 32
+}
+
 fn start(a: &[String]) -> Result<i32> {
-    if exe()
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .ends_with("-AI")
-        && a.is_empty()
-    {
+    let path = exe();
+    let stem = path.file_stem().unwrap().to_string_lossy();
+    if stem.ends_with("-AI") && a.is_empty() {
         return Ok(2);
     }
     let first = a.first().map(String::as_str).unwrap_or("");
-    if exe()
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .ends_with("FrameRecorder")
-    {
+    if stem.ends_with("FrameRecorder") {
         return Ok(fps::run(a));
     }
     match first {
+        "" if a.is_empty() && hoyoplay::is_shortcut() => {
+            let id = child()?.context("请先打开 DesktopTwin 并连接分身，再启动 HoYoPlay。")?;
+            hoyoplay::request(id)?;
+        }
+        "--hoyoplay-once" => hoyoplay::approved(a)?,
         #[cfg(feature = "bench")]
         "--bench-child-sessions" if a.len() == 2 => {
             ensure!(
@@ -117,19 +137,13 @@ fn start(a: &[String]) -> Result<i32> {
             if let Some(p) = a.get(1) {
                 ensure!(bridge::valid(p, "DesktopTwin.Control."))
             }
+            // Acquire the host token at interactive startup. Standard workers,
+            // diagnostics and the agent never enter this arm.
             if !elevated() {
-                let args = a.join(" ");
-                let result = unsafe {
-                    windows_sys::Win32::UI::Shell::ShellExecuteW(
-                        null_mut(),
-                        w("runas").as_ptr(),
-                        w(exe().to_string_lossy()).as_ptr(),
-                        w(args).as_ptr(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    )
-                };
-                ensure!(result as usize > 32, "管理员权限请求已取消");
+                ensure!(
+                    request_elevation(&a.join(" ")),
+                    "未获得管理员权限，未打开桌面分身。"
+                );
                 return Ok(0);
             }
             return app::run(a.get(1).map(String::as_str), false);
@@ -146,7 +160,7 @@ fn main() {
             let s = format!("{e:#}");
             eprintln!("{s}");
             log(&s);
-            if args.is_empty() {
+            if args.is_empty() || args.first().is_some_and(|s| s == "--hoyoplay-once") {
                 info(null_mut(), &s)
             }
             1
