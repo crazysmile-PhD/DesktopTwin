@@ -1,3 +1,7 @@
+use crate::lifecycle::{
+    Advance, Attempts, AutoStart, Close, CloseKind, Consent, Due, Entry, Feature, Logoff, Phase,
+    Process, RdpSlot, Retry, Role,
+};
 use crate::{
     agent, bridge,
     common::*,
@@ -12,31 +16,19 @@ use crate::{
 };
 use std::sync::mpsc;
 use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE};
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-    Idle,
-    Drain,
-    Wait,
-    Connecting,
-    Live,
-    Closing,
-    Failure,
-}
 struct App {
     h: HWND,
     bar: HWND,
     mail: Mail,
     rdp: Rdp,
-    used: bool,
+    slot: RdpSlot,
     cfg: Settings,
-    agent: bool,
+    role: Role,
     control: Control,
     connection_lock: Option<Handle>,
     phase: Phase,
-    deadline: Instant,
-    attempt: u32,
-    reconfigure: bool,
-    auto: bool,
+    attempts: Attempts,
+    auto: AutoStart,
     epoch: u64,
     guard: Option<guard::Guard>,
     session: Option<u32>,
@@ -52,14 +44,12 @@ struct App {
     shown: bool,
     last_over: Instant,
     dirty: bool,
-    quit: bool,
-    disable: bool,
+    process: Process,
     dispatch: Dispatch,
     last_launch: LastLaunch,
     batch: Option<crate::batch::Batch>,
     meter: fps::History,
     last_issue: Option<String>,
-    closing_id: Option<u32>,
 }
 struct AltRelease;
 impl Drop for AltRelease {
@@ -74,7 +64,7 @@ impl App {
     fn mark(&mut self) {
         // Protected settings are read-only for this entire run. Retrying on
         // every window move or again on exit would only repeat the warning.
-        if !self.agent && !self.cfg.protected {
+        if !self.role.agent() && !self.cfg.protected {
             self.dirty = true;
             self.timer(Timer::Save, 800)
         }
@@ -88,7 +78,7 @@ impl App {
     }
     fn position(&mut self) {
         if self.full
-            || self.agent
+            || self.role.agent()
             || unsafe {
                 IsIconic(self.h) != 0 || IsZoomed(self.h) != 0 || IsWindowVisible(self.h) == 0
             }
@@ -125,7 +115,7 @@ impl App {
         )
     }
     fn refresh(&self) {
-        if self.agent {
+        if self.role.agent() {
             return;
         }
         let live = self.phase == Phase::Live;
@@ -146,7 +136,7 @@ impl App {
             self.bar,
             &self.cfg,
             live,
-            matches!(self.phase, Phase::Idle | Phase::Failure),
+            self.phase.can_start(),
             self.full,
             label,
         )
@@ -170,7 +160,7 @@ impl App {
             self.last_launch.pid,
             self.last_launch.elapsed_ms.unwrap_or_default()
         ));
-        if self.agent {
+        if self.role.agent() {
             return;
         }
         if self.last_launch.remember && (displayed(status) || status == "minimized") {
@@ -229,7 +219,7 @@ impl App {
         self.input = RelativeInput::Disabled;
         if self.phase == Phase::Live
             && self.cfg.session.relative_mouse_mode
-            && !self.agent
+            && !self.role.agent()
             && let Some(id) = self.session
         {
             self.input = Input::start(id, self.epoch, self.mail.clone());
@@ -248,7 +238,7 @@ impl App {
         self.dispatch = Dispatch::Idle;
         self.last_launch = LastLaunch::default();
         self.timer(Timer::Launch, 0);
-        if !self.agent {
+        if !self.role.agent() {
             ui::update_launch(self.bar, String::new());
         }
         self.guard.take();
@@ -257,7 +247,7 @@ impl App {
     }
     fn fail(&mut self, s: String) {
         self.invalidate();
-        self.phase = Phase::Failure;
+        self.phase = self.phase.fail();
         self.error = Some(s.clone());
         self.remember(&s);
         self.rdp.disconnect();
@@ -272,36 +262,40 @@ impl App {
             !self.control.attached(),
             "Attached agents do not own the RDP connection"
         );
-        ensure!(self.phase != Phase::Closing, "正在注销");
-        if !settings && !matches!(self.phase, Phase::Idle | Phase::Failure) {
+        ensure!(!self.phase.closing(), "正在注销");
+        if !settings && !self.phase.can_start() {
             return Ok(());
         }
         let existing = child()?;
-        if let Some(old) = self.closing_id {
-            ensure!(existing != Some(old), "正在等待旧分身完成注销");
-            self.closing_id = None;
-        }
-        if !self.cfg.child_session_notice_accepted && !allow {
-            if self.agent {
-                bail!("请明确提供 -EnableChildSessions")
+        ensure!(
+            self.phase.check_previous(existing),
+            "正在等待旧分身完成注销"
+        );
+        match self
+            .role
+            .consent(self.cfg.child_session_notice_accepted, allow)
+        {
+            Consent::Remembered | Consent::ThisRequest => {}
+            Consent::NeedsOptIn => bail!("请明确提供 -EnableChildSessions"),
+            Consent::Confirm => {
+                let message = if elevated() {
+                    tr("Startup.FirstRun.Message")
+                } else {
+                    "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
+                };
+                if !confirm(self.h, &message) {
+                    return Ok(());
+                }
+                self.cfg.child_session_notice_accepted = true;
+                self.mark();
             }
-            let message = if elevated() {
-                tr("Startup.FirstRun.Message")
-            } else {
-                "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
-            };
-            if !confirm(self.h, &message) {
-                return Ok(());
-            }
-            self.cfg.child_session_notice_accepted = true;
-            self.mark();
         }
-        if !enabled()? {
-            ensure!(
-                elevated(),
-                "请以管理员身份运行 DesktopTwin.exe，先启用 Windows 子会话。"
-            );
-            unsafe { yes(WTSEnableChildSessions(1))? }
+        match Feature::check(enabled()?, elevated) {
+            Feature::Enabled => {}
+            Feature::NeedsAdmin => {
+                bail!("请以管理员身份运行 DesktopTwin.exe，先启用 Windows 子会话。")
+            }
+            Feature::Enable => unsafe { yes(WTSEnableChildSessions(1))? },
         }
         if self.connection_lock.is_none() {
             let lock = Handle::wrap(unsafe {
@@ -314,58 +308,61 @@ impl App {
             ensure!(child()? == existing, "分身已改变，请重新确认");
             self.connection_lock = Some(lock);
         }
-        self.auto = existing.is_none() && !settings && !self.agent;
+        self.auto = AutoStart::new(self.role, settings, existing);
         self.session = existing;
-        self.reconfigure = settings;
-        self.attempt = 0;
+        self.attempts = Attempts::new(settings);
         self.error = None;
         self.begin()
     }
     fn begin(&mut self) -> Result<()> {
         self.invalidate();
-        self.phase = Phase::Drain;
-        self.deadline = Instant::now() + ms(10000);
+        self.phase = Phase::Drain(Instant::now() + ms(10000));
         self.rdp.disconnect();
         self.announce(tr("Main.Status.Connecting"));
         self.advance()
     }
     fn advance(&mut self) -> Result<()> {
-        if self.rdp.state() != 0 {
-            ensure!(Instant::now() < self.deadline, "RDP 释放超时");
-            self.timer(Timer::Connection, 200);
+        let Phase::Drain(deadline) = self.phase else {
             return Ok(());
+        };
+        match self
+            .slot
+            .advance(self.rdp.state(), deadline, Instant::now())
+        {
+            Advance::Expired => bail!("RDP 释放超时"),
+            Advance::Wait => {
+                self.timer(Timer::Connection, 200);
+                return Ok(());
+            }
+            Advance::UseInitial => {}
+            Advance::Replace => {
+                self.rdp =
+                    Rdp::new(self.h, self.mail.clone(), self.epoch).context("重新创建 RDP 控件")?;
+            }
         }
-        if self.used {
-            let next =
-                Rdp::new(self.h, self.mail.clone(), self.epoch).context("重新创建 RDP 控件")?;
-            self.rdp = next;
-        }
-        self.used = true;
+        self.slot = RdpSlot::Used;
         self.layout();
         let before = child()?;
         if let Some(id) = self.session {
             ensure!(before == Some(id), "会话已改变，已取消重连")
         }
-        if before.is_some() {
-            self.auto = false
-        }
+        self.auto.observe(before);
         self.active = Arc::new(AtomicBool::new(true));
         let (fb, hw) = self
             .rdp
-            .setup(&self.cfg.session, self.agent)
+            .setup(&self.cfg.session, self.role.agent())
             .context("设置 RDP 会话")?;
-        self.guard = if !self.agent && before.is_none() {
+        self.guard = if !self.role.agent() && before.is_none() {
             guard::start()
         } else {
             None
         };
         log(format!(
             "连接尝试 {} · 共享缓冲区请求={fb} 硬件解码请求={hw} 临时间隔={} ",
-            self.attempt + 1,
+            self.attempts.number(),
             self.guard.is_some()
         ));
-        self.phase = Phase::Connecting;
-        self.deadline = Instant::now() + ms(60000);
+        self.phase = Phase::Connecting(Instant::now() + ms(60000));
         self.timer(Timer::Connection, 60000);
         unsafe {
             ShowWindow(self.rdp.h, SW_SHOWNA);
@@ -373,22 +370,20 @@ impl App {
         self.rdp.connect().context("连接 RDP 分身")
     }
     fn retry(&mut self, why: String) {
-        if self.phase != Phase::Connecting {
-            return;
-        }
+        let wait = match self.attempts.retry(&mut self.phase, Instant::now()) {
+            Retry::Ignore => return,
+            Retry::Exhausted => {
+                self.fail(why);
+                return;
+            }
+            Retry::Backoff(delay) => delay,
+        };
         self.guard.take();
-        if self.attempt >= if self.reconfigure { 3 } else { 1 } {
-            self.fail(why);
-            return;
-        }
-        self.attempt += 1;
-        let wait = retry_wait(self.reconfigure, self.attempt);
-        self.phase = Phase::Wait;
         self.timer(Timer::Connection, wait);
         self.announce(format!("{}  ·  {} s 后重试", why, wait / 1000))
     }
     fn login(&mut self) -> Result<()> {
-        if self.phase != Phase::Connecting {
+        if !self.phase.connecting() {
             return Ok(());
         }
         self.guard.take();
@@ -406,11 +401,11 @@ impl App {
             self.rdp.focus();
         }
         self.mouse();
-        if !self.agent && !self.cfg.window.hide_live_fps {
+        if !self.role.agent() && !self.cfg.window.hide_live_fps {
             self.meter.start(id, self.mail.clone());
         }
         self.announce(format!("Session {id}"));
-        if self.auto
+        if self.auto.consume()
             && self.cfg.launch.auto_launch_on_connect
             && self.cfg.launch.target_path.is_some()
             && self.cfg.launch.permitted()
@@ -428,7 +423,6 @@ impl App {
                 self.announce(e.to_string())
             }
         }
-        self.auto = false;
         Ok(())
     }
     fn require(&self, input: bool) -> Result<u32> {
@@ -490,7 +484,7 @@ impl App {
     }
     fn show_launch_list(&mut self) -> Result<()> {
         use crate::launch_list::{self, Choice};
-        ensure!(!self.agent && elevated(), "请在桌面分身窗口操作。");
+        ensure!(!self.role.agent() && elevated(), "请在桌面分身窗口操作。");
         let session = self.require(true).ok();
         let can_run = session.is_some()
             && !self.dispatch.busy()
@@ -561,7 +555,7 @@ impl App {
     ) -> Result<()> {
         let id = self.require(true)?;
         ensure!(
-            !self.agent && elevated(),
+            !self.role.agent() && elevated(),
             "无法从当前控制通道请求管理员授权。"
         );
         crate::quick_open::check(&file)?;
@@ -646,7 +640,7 @@ impl App {
         let m = self.mail.clone();
         let ready = self.control.ready();
         let attached = self.control.attached();
-        let background = self.agent;
+        let background = self.role.agent();
         self.dispatch = Dispatch::Single(key);
         self.launch_status("starting");
         thread::spawn(move || {
@@ -691,17 +685,18 @@ impl App {
         });
         Ok(())
     }
-    fn shutdown(&mut self, disable: bool, confirmed: Option<Option<u32>>) -> Result<()> {
+    fn shutdown(&mut self, kind: CloseKind, confirmed: Option<Option<u32>>) -> Result<()> {
+        let disable = kind == CloseKind::Disable;
         ensure!(
             !self.control.attached(),
             "Attached agents cannot log off a desktop"
         );
         ensure!(!disable || elevated(), "更改系统子会话设置需要管理员权限。");
-        ensure!(self.phase != Phase::Closing);
+        ensure!(!self.phase.closing());
         let id = child()?;
         if let Some(expected) = confirmed {
             ensure!(expected == id, "Session changed")
-        } else if (id.is_some() || disable || self.phase == Phase::Connecting)
+        } else if (id.is_some() || disable || self.phase.connecting())
             && !confirm(
                 self.h,
                 &if disable {
@@ -719,14 +714,12 @@ impl App {
         ensure!(child()? == id, "会话已改变，请重新确认");
         self.position();
         if let Err(e) = self.save()
-            && (self.agent || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")))
+            && (self.role.agent() || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")))
         {
             return Err(e);
         }
         self.invalidate();
-        self.disable = disable;
-        self.phase = Phase::Closing;
-        self.closing_id = id;
+        self.phase = Phase::Closing(Close { kind, session: id });
         self.rdp.disconnect();
         self.announce(id.map_or_else(
             || tr("Main.Status.Closing"),
@@ -859,17 +852,26 @@ impl App {
         }
     }
     fn action(&mut self, id: u32, tray: bool) -> Result<()> {
-        if self.phase == Phase::Closing {
+        if self.phase.closing() {
             return Ok(());
         }
         // Hidden clients exit only through a session-bound pipe acknowledgement.
-        if self.agent {
+        if self.role.agent() {
             return Ok(());
         }
         let mut reconnect = false;
         match id {
             0 => return Ok(()),
-            CLOSE | DISABLE => return self.shutdown(id == DISABLE, None),
+            CLOSE | DISABLE => {
+                return self.shutdown(
+                    if id == DISABLE {
+                        CloseKind::Disable
+                    } else {
+                        CloseKind::Exit
+                    },
+                    None,
+                );
+            }
             MENU => {
                 let result = self.dialog(|app| {
                     menu(
@@ -1170,7 +1172,7 @@ impl App {
             self.mark();
             if matches!(
                 self.phase,
-                Phase::Live | Phase::Connecting | Phase::Wait | Phase::Drain
+                Phase::Live | Phase::Connecting(_) | Phase::Wait(_) | Phase::Drain(_)
             ) && let Err(e) = self.connect(true, false)
             {
                 self.fail(format!("{e:#}"))
@@ -1191,7 +1193,7 @@ impl App {
             if !live && self.phase == Phase::Live {
                 self.active.store(false, Ordering::Release);
                 self.agent_peer = Arc::new(Mutex::new(None));
-                self.phase = Phase::Failure;
+                self.phase = self.phase.fail();
                 self.error = Some("分身已断开，请重新接入。".into());
             }
             (live && self.phase == Phase::Live) as i32
@@ -1200,14 +1202,7 @@ impl App {
         };
         let logged =
             self.phase == Phase::Live && id.is_some() && id == self.session && connected == 1;
-        let status = match self.phase {
-            Phase::Closing => "closing",
-            Phase::Failure => "error",
-            Phase::Idle => "idle",
-            Phase::Live if logged => "ready",
-            Phase::Live => "error",
-            _ => "connecting",
-        };
+        let status = self.phase.public(logged);
         let ready = self
             .agent_peer
             .try_lock()
@@ -1219,7 +1214,7 @@ impl App {
             "settingsProtected":self.cfg.protected, "receiverReady":ready,
             "launch":self.last_launch.snapshot()
         });
-        if self.agent {
+        if self.role.agent() {
             state["attached"] = json!(self.control.attached());
             state["canLogoff"] = json!(self.can_logoff(id));
             state["exitToken"] = json!(self.token);
@@ -1259,7 +1254,7 @@ impl App {
             return self.state().map(Some);
         }
         ensure!(
-            unsafe { IsWindowEnabled(self.h) != 0 } && self.phase != Phase::Closing,
+            unsafe { IsWindowEnabled(self.h) != 0 } && !self.phase.closing(),
             "busy"
         );
         match cmd.as_str() {
@@ -1276,7 +1271,7 @@ impl App {
                 });
                 return Ok(None);
             }
-            "attach" if self.agent => {
+            "attach" if self.role.agent() => {
                 ensure!(
                     self.phase == Phase::Idle && !self.control.attached() && !elevated(),
                     "Open a new standard agent to attach"
@@ -1294,7 +1289,7 @@ impl App {
                 self.token.clear();
                 return self.state().map(Some);
             }
-            "inspect_item" | "open_item" if self.agent => {
+            "inspect_item" | "open_item" if self.role.agent() => {
                 let launch = cmd == "open_item";
                 let id = self.require(launch)?;
                 ensure!(
@@ -1329,7 +1324,7 @@ impl App {
                 ));
             }
             "connect" => {
-                if self.agent {
+                if self.role.agent() {
                     ensure!(!self.control.attached(), "Already attached");
                     if let Err(e) = self.connect(false, q["enablechildsessions"] == true) {
                         self.fail(format!("{e:#}"));
@@ -1341,7 +1336,7 @@ impl App {
                     }
                 }
             }
-            "exit" if self.agent => {
+            "exit" if self.role.agent() => {
                 let id = child()?;
                 ensure!(
                     !self.token.is_empty()
@@ -1355,12 +1350,12 @@ impl App {
                 ));
             }
             "launch_target" => {
-                if !self.agent {
+                if !self.role.agent() {
                     self.require_focus()?
                 }
                 self.launch(true)?
             }
-            _ if self.agent => {
+            _ if self.role.agent() => {
                 ensure!(
                     matches!(
                         cmd.as_str(),
@@ -1653,9 +1648,9 @@ impl App {
             Event::Exit(tok, id) => {
                 if !tok.is_empty() && self.token == tok && self.reported == id {
                     if !self.can_logoff(id) {
-                        self.quit = true
+                        self.process = Process::ExitRequested
                     } else {
-                        self.shutdown(false, Some(id))?
+                        self.shutdown(CloseKind::Exit, Some(id))?
                     }
                 }
             }
@@ -1677,13 +1672,13 @@ impl App {
             Event::Rate(serial, sample)
                 if self.phase == Phase::Live
                     && serial == self.meter.serial
-                    && !self.agent
+                    && !self.role.agent()
                     && !self.cfg.window.hide_live_fps =>
             {
                 ui::update_rate(self.bar, self.meter.accept(sample));
             }
             Event::DesktopOpen(source, file, args, cwd) if self.accepts_desktop_event(source) => {
-                if self.agent {
+                if self.role.agent() {
                     // Background clients may report a pending approval, never grant it.
                     if !self.dispatch.busy() {
                         self.last_launch = LastLaunch {
@@ -1702,7 +1697,7 @@ impl App {
             }
             Event::LaunchHint(source, file, elevation)
                 if self.accepts_desktop_event(source)
-                    && !self.agent
+                    && !self.role.agent()
                     && !self.dispatch.busy()
                     && self.focus() =>
             {
@@ -1726,7 +1721,7 @@ impl App {
             Event::NeedsApproval(key, file, args, code) if self.finish_single(key) => {
                 self.last_launch.detail = format!("Windows 要求提升权限（{code}）。");
                 self.launch_status("approvalRequired");
-                if self.phase == Phase::Live && !self.watch_mode() && !self.agent {
+                if self.phase == Phase::Live && !self.watch_mode() && !self.role.agent() {
                     self.approve(file, args, None, "Windows 要求提升权限（740）。")?;
                 }
             }
@@ -1763,7 +1758,7 @@ impl App {
                 self.announce(s)
             }
             Event::Report(s) => {
-                self.announce(if self.phase == Phase::Failure {
+                self.announce(if self.phase.failed() {
                     self.error.clone().unwrap_or_default()
                 } else {
                     String::new()
@@ -1773,65 +1768,63 @@ impl App {
             }
 
             Event::Logoff(n, result) if n == self.epoch => {
-                self.timer(Timer::Logoff, 0);
-                match result {
-                    Ok(()) if self.disable => {
+                let action = self.phase.logoff(result);
+                if action != Logoff::Stale {
+                    self.timer(Timer::Logoff, 0);
+                }
+                match action {
+                    Logoff::Disabled => {
                         self.connection_lock = None;
-                        self.phase = Phase::Idle;
                         self.session = None;
-                        self.closing_id = None;
                         self.announce(tr("Svc.Status.ChildSessionsDisabled"))
                     }
-                    Ok(()) => self.quit = true,
-                    Err(s) => {
-                        self.closing_id = None;
-                        self.fail(s)
-                    }
+                    Logoff::Exit => self.process = Process::ExitRequested,
+                    Logoff::Failed(s) => self.fail(s),
+                    Logoff::Stale => {}
                 }
             }
-            Event::Rdp(n, kind, a, b) if n == self.rdp.epoch && self.phase != Phase::Closing => {
-                match kind {
-                    3 | 33 => {
-                        if let Err(e) = self.login() {
-                            self.fail(format!("{e:#}"))
-                        }
+            Event::Rdp(n, kind, a, b) if n == self.rdp.epoch && !self.phase.closing() => match kind
+            {
+                3 | 33 => {
+                    if let Err(e) = self.login() {
+                        self.fail(format!("{e:#}"))
                     }
-                    4 | 10 => {
-                        let detail = self
+                }
+                4 | 10 => {
+                    let detail = self
+                        .rdp
+                        .c
+                        .get("ExtendedDisconnectReason")
+                        .map(|v| v.int())
+                        .unwrap_or(0);
+                    let text = if a == 2055 {
+                        format!(
+                            "RDP 登录失败（2055，扩展原因 {detail}），请检查 Windows 登录环境。"
+                        )
+                    } else {
+                        let reason = self
                             .rdp
                             .c
-                            .get("ExtendedDisconnectReason")
-                            .map(|v| v.int())
-                            .unwrap_or(0);
-                        let text = if a == 2055 {
-                            format!(
-                                "RDP 登录失败（2055，扩展原因 {detail}），请检查 Windows 登录环境。"
-                            )
-                        } else {
-                            let reason = self
-                                .rdp
-                                .c
-                                .call("GetErrorDescription", &mut [a.into(), detail.into()])
-                                .map(|v| v.text())
-                                .unwrap_or_default();
-                            format!("RDP 连接失败（{a}，扩展原因 {detail}）{reason}")
-                        };
-                        if self.phase == Phase::Live {
-                            self.fail(text)
-                        } else if self.phase == Phase::Drain {
-                            self.timer(Timer::Connection, 20)
-                        } else {
-                            self.retry(text)
-                        }
+                            .call("GetErrorDescription", &mut [a.into(), detail.into()])
+                            .map(|v| v.text())
+                            .unwrap_or_default();
+                        format!("RDP 连接失败（{a}，扩展原因 {detail}）{reason}")
+                    };
+                    if self.phase == Phase::Live {
+                        self.fail(text)
+                    } else if matches!(self.phase, Phase::Drain(_)) {
+                        self.timer(Timer::Connection, 20)
+                    } else {
+                        self.retry(text)
                     }
-                    12 if (1..=8192).contains(&a) && (1..=8192).contains(&b) => {
-                        self.rdp.reported = Some((a, b));
-                        self.layout()
-                    }
-                    22 if ![-5, -4, -3, -2, 3].contains(&a) => self.retry(format!("登录错误 {a}")),
-                    _ => {}
                 }
-            }
+                12 if (1..=8192).contains(&a) && (1..=8192).contains(&b) => {
+                    self.rdp.reported = Some((a, b));
+                    self.layout()
+                }
+                22 if ![-5, -4, -3, -2, 3].contains(&a) => self.retry(format!("登录错误 {a}")),
+                _ => {}
+            },
             _ => {}
         }
         Ok(())
@@ -1839,22 +1832,18 @@ impl App {
     fn tick(&mut self, id: Timer) -> Result<()> {
         match id {
             Timer::Connection => {
-                let r = match self.phase {
-                    Phase::Connecting => {
-                        let now = Instant::now();
-                        if now >= self.deadline {
-                            self.fail("RDP 连接超时".into())
-                        } else {
-                            self.timer(
-                                Timer::Connection,
-                                (self.deadline - now).as_millis() as u32 + 1,
-                            )
-                        }
+                let r = match self.phase.due(Instant::now()) {
+                    Due::Advance => self.advance(),
+                    Due::Retry => self.begin(),
+                    Due::Timeout => {
+                        self.fail("RDP 连接超时".into());
                         Ok(())
                     }
-                    Phase::Drain => self.advance(),
-                    Phase::Wait => self.begin(),
-                    _ => Ok(()),
+                    Due::Rearm(delay) => {
+                        self.timer(Timer::Connection, delay);
+                        Ok(())
+                    }
+                    Due::Ignore => Ok(()),
                 };
                 if let Err(e) = r {
                     self.fail(format!("{e:#}"))
@@ -1863,7 +1852,7 @@ impl App {
             Timer::Save => self.save()?,
             Timer::Input => self.poll(),
             Timer::Toolbar => self.toolbar(),
-            Timer::Logoff if self.phase == Phase::Closing => {
+            Timer::Logoff if self.phase.closing() => {
                 self.fail("注销超时，请检查分身会话状态。".into())
             }
             Timer::Position => self.position(),
@@ -1953,9 +1942,9 @@ impl App {
         let msg = format!("{e:#}");
         self.remember(&msg);
         self.announce(msg.clone());
-        if self.agent {
+        if self.role.agent() {
             self.error = Some(msg);
-            self.phase = Phase::Failure
+            self.phase = self.phase.fail()
         } else {
             self.release();
             info(self.h, self.last_issue.as_deref().unwrap_or(&msg));
@@ -1963,7 +1952,8 @@ impl App {
         }
     }
 }
-pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
+pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
+    let agent = role.agent();
     unsafe {
         let _apt = crate::com::Apartment::new()?;
         let ev = Handle::wrap(CreateEventW(
@@ -1989,7 +1979,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
         ))?;
         // A GUI is unique. Independent local clients may inspect a running
         // session, but the RDP connection mutex still has a single owner.
-        if GetLastError() == ERROR_ALREADY_EXISTS && !agent {
+        if role.entry(true, GetLastError() == ERROR_ALREADY_EXISTS) == Entry::ActivateExisting {
             SetEvent(ev.0);
             return Ok(3);
         }
@@ -2010,16 +2000,14 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             bar,
             mail: mail.clone(),
             rdp,
-            used: false,
+            slot: RdpSlot::Fresh,
             cfg,
-            agent,
+            role,
             control: Control::default(),
             connection_lock: None,
             phase: Phase::Idle,
-            deadline: Instant::now(),
-            attempt: 0,
-            reconfigure: false,
-            auto: false,
+            attempts: Attempts::new(false),
+            auto: AutoStart::Off,
             epoch: 0,
             guard: None,
             session: None,
@@ -2035,14 +2023,12 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             shown: true,
             last_over: Instant::now(),
             dirty: false,
-            quit: false,
-            disable: false,
+            process: Process::Running,
             dispatch: Dispatch::Idle,
             last_launch: LastLaunch::default(),
             batch: None,
             meter: fps::History::default(),
             last_issue: None,
-            closing_id: None,
         };
         reset(h, &a.cfg);
         a.pin_top();
@@ -2065,7 +2051,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             }
         }
         let mut m: MSG = zeroed();
-        while !a.quit {
+        while a.process == Process::Running {
             let res =
                 MsgWaitForMultipleObjectsEx(1, &ev.0, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if res == WAIT_FAILED {
@@ -2076,7 +2062,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             }
             while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if m.message == WM_QUIT {
-                    a.quit = true;
+                    a.process = Process::ExitRequested;
                     break;
                 }
                 if let Err(e) = a.msg(&m) {
@@ -2087,7 +2073,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
                         a.report(e)
                     }
                 }
-                if a.quit {
+                if a.process == Process::ExitRequested {
                     break;
                 }
             }
@@ -2105,15 +2091,19 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
     }
 }
 
-fn retry_wait(settings: bool, n: u32) -> u32 {
-    if settings { 1000 << n } else { 4000 }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn delay() {
-        assert_eq!([1, 2, 3].map(|i| retry_wait(true, i)), [2000, 4000, 8000]);
-        assert_eq!(retry_wait(false, 1), 4000)
+        for (reconfigure, delays) in [(true, vec![2000, 4000, 8000]), (false, vec![4000])] {
+            let mut attempts = Attempts::new(reconfigure);
+            let now = Instant::now();
+            for delay in delays {
+                let mut phase = Phase::Connecting(now + ms(60000));
+                assert_eq!(attempts.retry(&mut phase, now), Retry::Backoff(delay));
+                assert_eq!(phase, Phase::Wait(now + ms(delay as u64)));
+            }
+        }
     }
 }
