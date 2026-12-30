@@ -425,6 +425,12 @@ impl ExitIntent {
         }
     }
 }
+pub struct Diagnostic {
+    pub serial: u64,
+    pub issues: std::collections::BTreeSet<&'static str>,
+    pub text: String,
+    pub repair: Option<String>,
+}
 pub enum Event {
     Timer(usize),
     Reply(
@@ -445,7 +451,7 @@ pub enum Event {
     Rdp(u64, i32, i32, i32),
     InputFailed(InputId, String),
     Logoff(u64, std::result::Result<(), String>),
-    Report(String),
+    Report(Diagnostic),
 }
 #[derive(Clone)]
 pub struct Mail {

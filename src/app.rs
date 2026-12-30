@@ -45,6 +45,7 @@ struct App {
     batch: Option<crate::batch::Batch>,
     meter: fps::History,
     last_issue: crate::issue::History,
+    diagnostics: crate::diag::Diagnostics,
 }
 struct AltRelease;
 impl Drop for AltRelease {
@@ -1122,7 +1123,8 @@ impl App {
             }
             DIAG | RECHECK | COPY | FEED => {
                 self.release();
-                crate::diag::request(self.mail.clone(), id);
+                self.diagnostics
+                    .request(self.mail.clone(), crate::diag::Job::Check(id));
                 self.announce(tr("Diag.Checking"));
             }
             _ => {}
@@ -1681,13 +1683,24 @@ impl App {
                 self.remember(&s);
                 self.announce(s)
             }
-            Event::Report(s) => {
-                self.announce(if self.phase.failed() {
-                    self.error.clone().unwrap_or_default()
-                } else {
-                    String::new()
-                });
-                self.dialog(|app| crate::diag::show(app.h, &s, app.mail.clone()))?
+            Event::Report(report) => {
+                use crate::diag::Delivery;
+                match self.diagnostics.receive(report) {
+                    Delivery::Ignore => {}
+                    Delivery::RepairNotice(message) => self.dialog(|app| info(app.h, &message)),
+                    Delivery::Present { cmd, text } => {
+                        self.announce(if self.phase.failed() {
+                            self.error.clone().unwrap_or_default()
+                        } else {
+                            String::new()
+                        });
+                        if let Some(job) =
+                            self.dialog(|app| crate::diag::show(app.h, cmd, &text))?
+                        {
+                            self.diagnostics.request(self.mail.clone(), job);
+                        }
+                    }
+                }
             }
 
             Event::Logoff(n, result) if n == self.work.epoch() => {
@@ -1941,6 +1954,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             batch: None,
             meter: fps::History::default(),
             last_issue: crate::issue::History::default(),
+            diagnostics: crate::diag::Diagnostics::default(),
         };
         reset(h, &a.cfg);
         a.pin_top();

@@ -211,7 +211,9 @@ fn verify() -> Result<String> {
     Ok(out.trim().to_string())
 }
 pub fn report(deep: bool) -> String {
-    static OLD: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    collect(deep).1
+}
+fn collect(deep: bool) -> (BTreeSet<&'static str>, String) {
     let mut issues = findings();
     let hits = scan(deep);
     if !hits.is_empty() {
@@ -221,13 +223,6 @@ pub fn report(deep: bool) -> String {
     if !file.is_file() {
         issues.insert("Termsrv");
     }
-    let mut old = OLD.lock().unwrap();
-    let resolved: Vec<_> = old
-        .difference(&issues)
-        .map(|k| tr(&format!("Check.{k}.Title")))
-        .collect();
-    *old = issues.clone();
-    drop(old);
     let mut out = format!(
         "DesktopTwin Rust  ·  {}  ·  Windows {}\r\n",
         stamp(false),
@@ -271,7 +266,7 @@ pub fn report(deep: bool) -> String {
     if issues.is_empty() {
         out += &tr("Check.NoIssues")
     }
-    for key in issues {
+    for key in &issues {
         out += &format!(
             "\r\n\r\n• {}\r\n{}",
             tr(&format!("Check.{key}.Title")),
@@ -281,14 +276,7 @@ pub fn report(deep: bool) -> String {
     if !hits.is_empty() {
         out += &format!("\r\n{}\r\n只作提示，需人工核对。", hits.join("\r\n"))
     }
-    if !resolved.is_empty() {
-        out += &format!(
-            "\r\n{} · {}",
-            tr("Diag.Section.Resolved"),
-            resolved.join("，")
-        )
-    }
-    out
+    (issues, out)
 }
 fn no_remote() -> Result<()> {
     unsafe {
@@ -406,22 +394,132 @@ fn fix(key: &str) -> Result<()> {
     }
     Ok(())
 }
-static LAST: AtomicU64 = AtomicU64::new(0);
-pub fn request(m: Mail, cmd: u32) {
-    let n = LAST.fetch_add(1, Ordering::SeqCst) + 1;
-    thread::spawn(move || {
-        let text = report(cmd == RECHECK);
-        if LAST.load(Ordering::SeqCst) == n {
-            m.post(Event::Report(format!("{cmd}\n{text}")))
-        }
-    });
+/// Only the UI thread commits a report and advances the comparison set.
+/// Background completion order and queued notifications cannot reorder it.
+#[derive(Clone, Copy)]
+pub enum Job {
+    Check(u32),
+    Repair(&'static str),
 }
-pub fn show(h: HWND, s: &str, m: Mail) -> Result<()> {
-    let (cmd, text) = s.split_once('\n').context("Report failed")?;
-    match cmd.parse::<u32>()? {
+#[derive(Default)]
+enum Request {
+    #[default]
+    Idle,
+    Pending {
+        serial: u64,
+        cmd: u32,
+    },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Ignore,
+    RepairNotice(String),
+    Present { cmd: u32, text: String },
+}
+#[derive(Default)]
+pub struct Diagnostics {
+    serial: u64,
+    request: Request,
+    repairs: BTreeSet<u64>,
+    history: History,
+}
+#[derive(Default)]
+struct History {
+    previous: BTreeSet<&'static str>,
+    deep_hit: bool,
+}
+impl History {
+    fn commit(&mut self, mut issues: BTreeSet<&'static str>, deep: bool) -> Vec<&'static str> {
+        // A shorter scan cannot establish that a deep-only finding went away.
+        if deep {
+            self.deep_hit = issues.contains("Persistence");
+        } else if self.deep_hit {
+            issues.insert("Persistence");
+        }
+        let resolved = self.previous.difference(&issues).copied().collect();
+        self.previous = issues;
+        resolved
+    }
+}
+impl Diagnostics {
+    fn begin(&mut self, job: Job) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        let cmd = match job {
+            Job::Check(cmd) => cmd,
+            Job::Repair(_) => {
+                self.repairs.insert(self.serial);
+                DIAG
+            }
+        };
+        self.request = Request::Pending {
+            serial: self.serial,
+            cmd,
+        };
+        self.serial
+    }
+    pub fn request(&mut self, mail: Mail, job: Job) {
+        let serial = self.begin(job);
+        thread::spawn(move || {
+            let repair = match job {
+                Job::Check(_) => None,
+                Job::Repair(key) => Some(match fix(key) {
+                    Ok(()) => "操作完成，请核对检测结果。".to_owned(),
+                    Err(e) => format!("修复失败 {e:#}"),
+                }),
+            };
+            let (issues, text) = collect(matches!(job, Job::Check(RECHECK)));
+            mail.post(Event::Report(Diagnostic {
+                serial,
+                issues,
+                text,
+                repair,
+            }))
+        });
+    }
+    pub fn receive(&mut self, report: Diagnostic) -> Delivery {
+        let was_repair = self.repairs.remove(&report.serial);
+        let stale = || {
+            if was_repair {
+                report
+                    .repair
+                    .clone()
+                    .map_or(Delivery::Ignore, Delivery::RepairNotice)
+            } else {
+                Delivery::Ignore
+            }
+        };
+        let Request::Pending { serial, cmd } = self.request else {
+            return stale();
+        };
+        if serial != report.serial {
+            return stale();
+        }
+        self.request = Request::Idle;
+        let resolved = self.history.commit(report.issues, cmd == RECHECK);
+        let mut text = report.text;
+        if let Some(message) = report.repair {
+            text = format!("{message}\r\n{text}")
+        }
+        if !resolved.is_empty() {
+            let titles: Vec<_> = resolved
+                .iter()
+                .map(|k| tr(&format!("Check.{k}.Title")))
+                .collect();
+            text += &format!(
+                "\r\n{} · {}",
+                tr("Diag.Section.Resolved"),
+                titles.join("，")
+            );
+        }
+        Delivery::Present { cmd, text }
+    }
+}
+
+pub fn show(h: HWND, cmd: u32, text: &str) -> Result<Option<Job>> {
+    match cmd {
         COPY | FEED => {
             clipboard(h, text)?;
-            if cmd == FEED.to_string() {
+            if cmd == FEED {
                 open(
                     h,
                     "https://github.com/crazysmile-PhD/DesktopTwin/issues/new?template=bug_report.yml",
@@ -440,7 +538,7 @@ pub fn show(h: HWND, s: &str, m: Mail) -> Result<()> {
                 &[&tr("Diag.Button.Recheck"), "选择修复…", "复制", "重启…"],
             );
             match result {
-                1 => request(m, RECHECK),
+                1 => return Ok(Some(Job::Check(RECHECK))),
                 3 if !elevated() => info(
                     h,
                     "系统修复需要管理员权限。请先保存分身内的工作，再以管理员身份重新运行 DesktopTwin.exe。",
@@ -452,7 +550,7 @@ pub fn show(h: HWND, s: &str, m: Mail) -> Result<()> {
                         .collect();
                     if list.is_empty() {
                         info(h, &tr("Check.NoIssues"));
-                        return Ok(());
+                        return Ok(None);
                     }
                     let idx = unsafe {
                         let popup = CreatePopupMenu();
@@ -488,16 +586,7 @@ pub fn show(h: HWND, s: &str, m: Mail) -> Result<()> {
                             h,
                             &format!("{}\n{}\n继续？", tr(&format!("Check.{k}.Title")), details),
                         ) {
-                            thread::spawn(move || {
-                                let message = match fix(k) {
-                                    Ok(()) => "操作完成，请核对检测结果。".to_owned(),
-                                    Err(e) => format!("修复失败 {e:#}"),
-                                };
-                                m.post(Event::Report(format!(
-                                    "{DIAG}\n{message}\r\n{}",
-                                    report(false)
-                                )))
-                            });
+                            return Ok(Some(Job::Repair(k)));
                         }
                     }
                 }
@@ -511,5 +600,67 @@ pub fn show(h: HWND, s: &str, m: Mail) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn report_for(serial: u64, issue: &'static str) -> Diagnostic {
+        Diagnostic {
+            serial,
+            issues: [issue].into(),
+            text: issue.into(),
+            repair: None,
+        }
+    }
+    #[test]
+    fn stale_and_duplicate_reports_never_advance_history_or_reopen_a_dialog() {
+        let mut d = Diagnostics::default();
+        let old = d.begin(Job::Check(DIAG));
+        let queued = report_for(old, "Wrapper");
+        let new = d.begin(Job::Check(COPY));
+        assert_eq!(d.receive(queued), Delivery::Ignore);
+        assert!(d.history.previous.is_empty());
+        assert_eq!(
+            d.receive(report_for(new, "RdpOff")),
+            Delivery::Present {
+                cmd: COPY,
+                text: "RdpOff".into()
+            }
+        );
+        assert_eq!(d.receive(report_for(old, "Wrapper")), Delivery::Ignore);
+        assert_eq!(d.receive(report_for(new, "Termsrv")), Delivery::Ignore);
+        assert_eq!(d.history.previous, BTreeSet::from(["RdpOff"]));
+    }
+    #[test]
+    fn superseded_repairs_still_deliver_the_outcome_once_without_committing_old_findings() {
+        let mut d = Diagnostics::default();
+        let repair = d.begin(Job::Repair("TermStopped"));
+        let check = d.begin(Job::Check(DIAG));
+        let event = || Diagnostic {
+            repair: Some("done".into()),
+            ..report_for(repair, "Wrapper")
+        };
+        assert_eq!(d.receive(event()), Delivery::RepairNotice("done".into()));
+        assert_eq!(d.receive(event()), Delivery::Ignore);
+        assert!(d.history.previous.is_empty());
+        assert!(matches!(
+            d.receive(report_for(check, "Termsrv")),
+            Delivery::Present { cmd: DIAG, .. }
+        ));
+    }
+    #[test]
+    fn a_quick_scan_cannot_clear_a_deep_only_finding() {
+        let mut history = History::default();
+        assert!(
+            history
+                .commit(["Persistence", "Termsrv"].into(), true)
+                .is_empty()
+        );
+        assert_eq!(history.commit(BTreeSet::new(), false), ["Termsrv"]);
+        assert!(history.commit(BTreeSet::new(), false).is_empty());
+        assert_eq!(history.commit(BTreeSet::new(), true), ["Persistence"]);
+        assert!(history.commit(BTreeSet::new(), true).is_empty());
+    }
 }
