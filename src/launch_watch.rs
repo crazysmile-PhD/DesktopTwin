@@ -303,7 +303,7 @@ pub fn observe(
         let focus = ticket
             .previous
             .filter(|_| latest && visible_since.is_none() && start.elapsed() < ms(3000));
-        let mut state = launch_window::inspect_with_focus(target, created, focus);
+        let mut state = launch_window::inspect_with_focus(target, created, focus).as_str();
         let mut delay = 250;
         let (status, done) = if let Some(core) = &hyp {
             // The bootstrapper can display an error dialog and then exit.

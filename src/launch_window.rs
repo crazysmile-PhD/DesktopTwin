@@ -83,9 +83,9 @@ fn request_front(h: HWND) {
     }
 }
 
-pub fn inspect_with_focus(id: u32, created: u64, previous: Option<usize>) -> &'static str {
+pub fn inspect_with_focus(id: u32, created: u64, previous: Option<usize>) -> LaunchState {
     if id == 0 || created == 0 {
-        return "unknown";
+        return LaunchState::Unknown;
     }
     let p = match Handle::process(id) {
         Ok(p) => p,
@@ -94,25 +94,25 @@ pub fn inspect_with_focus(id: u32, created: u64, previous: Option<usize>) -> &'s
                 .downcast_ref::<io::Error>()
                 .and_then(io::Error::raw_os_error)
             {
-                Some(code) if code as u32 == ERROR_INVALID_PARAMETER => "exited",
-                _ => "unknown",
+                Some(code) if code as u32 == ERROR_INVALID_PARAMETER => LaunchState::Exited,
+                _ => LaunchState::Unknown,
             };
         }
     };
     let Ok(start) = p.creation() else {
-        return "unknown";
+        return LaunchState::Unknown;
     };
     if start != created || !p.alive() {
-        return "exited";
+        return LaunchState::Exited;
     }
     let (Ok(session_id), Ok(user)) = (session(pid()), sid()) else {
-        return "unknown";
+        return LaunchState::Unknown;
     };
     if !same_user_session(&p, id, session_id, &user) {
-        return "unknown";
+        return LaunchState::Unknown;
     }
     let Ok(list) = windows() else {
-        return "unknown";
+        return LaunchState::Unknown;
     };
     let best = list
         .into_iter()
@@ -123,28 +123,28 @@ pub fn inspect_with_focus(id: u32, created: u64, previous: Option<usize>) -> &'s
         })
         .reduce(|first, next| if next.0 > first.0 { next } else { first });
     if !p.alive() {
-        return "exited";
+        return LaunchState::Exited;
     }
     let (status, window) = best.unwrap_or((State::Waiting, null_mut()));
     match status {
-        State::Waiting => "waiting",
-        State::Unknown => "unknown",
-        State::Hung => "hung",
-        State::Offscreen => "offscreen",
-        State::Minimized => "minimized",
+        State::Waiting => LaunchState::Waiting,
+        State::Unknown => LaunchState::Unknown,
+        State::Hung => LaunchState::Hung,
+        State::Offscreen => LaunchState::Offscreen,
+        State::Minimized => LaunchState::Minimized,
         State::Visible => {
             let foreground = unsafe { GetForegroundWindow() };
             if owner(foreground) == id {
-                return "visible";
+                return LaunchState::Visible;
             }
             if previous == Some(foreground as usize) && owner(window) == id && p.alive() {
                 request_front(window);
                 pause(50);
                 if owner(unsafe { GetForegroundWindow() }) == id {
-                    return "visible";
+                    return LaunchState::Visible;
                 }
             }
-            "background"
+            LaunchState::Background
         }
     }
 }
@@ -231,6 +231,39 @@ fn bring_onscreen(h: HWND) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryAction {
+    Restore,
+    Move,
+    Activate,
+    Focused,
+    Unresponsive,
+    Wait,
+}
+#[derive(Default)]
+struct Recovery {
+    // Minimize and move can complete in either order on the foreign thread.
+    requested: Vec<RecoveryAction>,
+}
+impl Recovery {
+    fn step(&mut self, state: State, foreground: bool) -> RecoveryAction {
+        use RecoveryAction::*;
+        let action = match state {
+            State::Minimized => Restore,
+            State::Offscreen => Move,
+            State::Visible if foreground => return Focused,
+            State::Visible => Activate,
+            State::Hung => return Unresponsive,
+            _ => return Wait,
+        };
+        if self.requested.contains(&action) {
+            return Wait;
+        }
+        self.requested.push(action);
+        action
+    }
+}
+
 pub fn existing(file: &str) -> Result<Option<(u32, u64, bool)>> {
     let Some(app) = find(file)? else {
         return Ok(None);
@@ -239,30 +272,19 @@ pub fn existing(file: &str) -> Result<Option<(u32, u64, bool)>> {
     // Restoration and foreground changes may complete on another UI thread.
     // Request each only once and verify the result before reporting success.
     let end = Instant::now() + ms(500);
-    let (mut restored, mut moved, mut activated) = (false, false, false);
+    let mut recovery = Recovery::default();
     loop {
         let status = state(h);
         ensure!(app.current(), "原窗口已关闭，请重试。");
-        match status {
-            State::Hung => bail!("程序已运行，但窗口未响应。请在分身中查看。"),
-            State::Offscreen if !moved => {
-                bring_onscreen(h)?;
-                moved = true;
-            }
-            State::Minimized if !restored => {
-                unsafe {
-                    ShowWindowAsync(h, SW_RESTORE);
-                }
-                restored = true;
-            }
-            State::Visible if unsafe { GetForegroundWindow() } == h => {
-                return Ok(Some((app.id, app.process.creation()?, true)));
-            }
-            State::Visible if !activated => {
-                request_front(h);
-                activated = true;
-            }
-            _ => {}
+        match recovery.step(status, unsafe { GetForegroundWindow() } == h) {
+            RecoveryAction::Unresponsive => bail!("程序已运行，但窗口未响应。请在分身中查看。"),
+            RecoveryAction::Move => bring_onscreen(h)?,
+            RecoveryAction::Restore => unsafe {
+                ShowWindowAsync(h, SW_RESTORE);
+            },
+            RecoveryAction::Focused => return Ok(Some((app.id, app.process.creation()?, true))),
+            RecoveryAction::Activate => request_front(h),
+            RecoveryAction::Wait => {}
         }
         if Instant::now() >= end {
             return Ok(Some((app.id, app.process.creation()?, false)));
@@ -361,7 +383,21 @@ impl SwitchButton {
 mod tests {
     use super::*;
     fn inspect(id: u32, created: u64) -> &'static str {
-        inspect_with_focus(id, created, None)
+        inspect_with_focus(id, created, None).as_str()
+    }
+    #[test]
+    fn restoration_requests_are_once_only_even_if_the_window_oscillates() {
+        use RecoveryAction::*;
+        let mut r = Recovery::default();
+        assert_eq!(r.step(State::Waiting, false), Wait);
+        assert_eq!(r.step(State::Minimized, false), Restore);
+        assert_eq!(r.step(State::Offscreen, false), Move);
+        assert_eq!(r.step(State::Visible, false), Activate);
+        for state in [State::Offscreen, State::Minimized, State::Visible] {
+            assert_eq!(r.step(state, false), Wait);
+        }
+        assert_eq!(r.step(State::Visible, true), Focused);
+        assert_eq!(r.step(State::Hung, true), Unresponsive);
     }
     #[test]
     fn does_not_follow_a_reused_pid() -> Result<()> {
