@@ -121,6 +121,13 @@ pub fn check_path(path: &Path, directory: bool) -> Result<()> {
     }
     Ok(())
 }
+// Regression tests can exercise failure logging without touching the user's
+// configuration, diagnostic history or normal log directory.
+#[cfg(test)]
+pub fn data() -> PathBuf {
+    exe().with_extension("test-data")
+}
+#[cfg(not(test))]
 pub fn data() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -372,33 +379,92 @@ pub fn numreg(key: &str, name: &str) -> Option<u32> {
         .get_value(name)
         .ok()
 }
+mod launch;
+pub use launch::LaunchState;
 pub const APP_EVENT: u32 = WM_APP + 22;
-pub struct ListProgress {
-    pub state: String,
-    pub detail: String,
-    pub reused: bool,
-    pub pending: bool,
+// Toggling relative mode can create several input workers in one RDP epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputId {
+    pub epoch: u64,
+    pub serial: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LaunchId {
+    pub epoch: u64,
+    pub serial: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesktopSource {
+    pub epoch: u64,
+    pub session: u32,
+    pub revision: u64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListProgress {
+    Queued,
+    Starting,
+    Cancelled,
+    Duplicate,
+    Failed(String),
+    Waiting,
+    Observing { state: LaunchState, reused: bool },
+    Finished { state: LaunchState, reused: bool },
+}
+#[derive(Debug, Eq, PartialEq)]
+pub struct ExitIntent {
+    pub token: String,
+    pub session: Option<u32>,
+    pub logoff: bool,
+}
+impl ExitIntent {
+    pub fn from_request(q: &Json, session: Option<u32>) -> Self {
+        Self {
+            token: fstr(q, "exittoken"),
+            session,
+            logoff: q["logoff"] == true,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanCoverage {
+    Quick,
+    Deep,
+    Incomplete,
+}
+pub struct Diagnostic {
+    pub serial: u64,
+    pub coverage: ScanCoverage,
+    pub issues: std::collections::BTreeSet<&'static str>,
+    pub text: String,
+    pub repair: Option<String>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogoffError {
+    Failed(String),
+    // WTS accepted the request but has not confirmed that the session left.
+    Unconfirmed(String),
 }
 pub enum Event {
+    Timer(usize),
     Reply(
         Json,
         mpsc::SyncSender<std::result::Result<Json, String>>,
         Instant,
     ),
-    Exit(String, Option<u32>),
-    Launched(u64, u32, u64, bool),
-    LaunchUpdate(u64, u64, u32, String),
-    ListProgress(u64, u64, usize, ListProgress),
-    ListDispatched(u64, u64),
+    Exit(ExitIntent),
+    Launched(LaunchId, u32, u64, bool),
+    LaunchUpdate(LaunchId, u32, LaunchState),
+    ListProgress(LaunchId, usize, ListProgress),
+    ListDispatched(LaunchId),
     Rate(u64, std::result::Result<(f64, f64), String>),
-    LaunchFailed(u64, String),
-    LaunchHint(u64, u32, Option<String>, bool),
-    DesktopOpen(u64, u32, String, String, String),
-    NeedsApproval(u64, String, String, u32),
+    LaunchFailed(LaunchId, String),
+    LaunchHint(DesktopSource, Option<String>, bool),
+    DesktopOpen(DesktopSource, String, String, String),
+    NeedsApproval(LaunchId, String, String, u32),
     Rdp(u64, i32, i32, i32),
-    Error(u64, String),
-    Logoff(u64, std::result::Result<(), String>),
-    Report(String),
+    InputFailed(InputId, String),
+    Logoff(u64, std::result::Result<(), LogoffError>),
+    Report(Diagnostic),
 }
 #[derive(Clone)]
 pub struct Mail {

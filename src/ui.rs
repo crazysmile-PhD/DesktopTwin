@@ -13,7 +13,6 @@ use windows_sys::Win32::{
 pub const ACTION: u32 = WM_APP + 4;
 pub const TRAY: u32 = WM_APP + 5;
 pub const LAYOUT: u32 = WM_APP + 6;
-pub const TIMER: u32 = WM_APP + 7;
 pub const NOTICE: u32 = WM_APP + 8;
 pub const CLOSE: u32 = 100;
 pub const MAX: u32 = 101;
@@ -68,22 +67,90 @@ struct Layout {
     h: HWND,
     bar: HWND,
     view: HWND,
-    full: bool,
-    show: bool,
+    placement: Placement,
     size: (i32, i32),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Docked,
+    Overlay,
+    Hidden,
+}
+impl Placement {
+    fn new(full: bool, show: bool) -> Self {
+        match (full, show) {
+            (false, _) => Self::Docked,
+            (true, true) => Self::Overlay,
+            (true, false) => Self::Hidden,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum LayoutState {
+    Detached,
+    Bound(Layout),
+}
+impl LayoutState {
+    fn current(self, h: HWND) -> Option<Layout> {
+        match self {
+            Self::Bound(layout) if layout.h == h => Some(layout),
+            _ => None,
+        }
+    }
+    fn detach(self, h: HWND) -> Self {
+        if self.current(h).is_some() {
+            Self::Detached
+        } else {
+            self
+        }
+    }
 }
 thread_local! {
     static PAINT:RefCell<Visual>=RefCell::new(Visual::default());
     // DefWindowProc runs its own loop while moving a maximized window. It can
     // dispatch posted messages before the outer application loop regains control.
-    static LAYOUT_STATE:std::cell::Cell<Option<Layout>>=const {std::cell::Cell::new(None)};
-    static DROPPED:RefCell<Option<String>>=const {RefCell::new(None)};
+    static LAYOUT_STATE:std::cell::Cell<LayoutState>=const {std::cell::Cell::new(LayoutState::Detached)};
+    static DROPPED:RefCell<Drops>=RefCell::new(Drops::default());
 }
-pub fn take_drop() -> Option<String> {
-    DROPPED.with_borrow_mut(Option::take)
+#[derive(Default)]
+enum DropSlot {
+    #[default]
+    Empty,
+    Pending {
+        owner: HWND,
+        path: String,
+    },
+}
+#[derive(Default)]
+struct Drops {
+    revision: isize,
+    slot: DropSlot,
+}
+impl Drops {
+    fn offer(&mut self, owner: HWND, path: String, post: impl FnOnce(isize) -> bool) {
+        let revision = self.revision.wrapping_add(1);
+        if post(revision) {
+            self.revision = revision;
+            self.slot = DropSlot::Pending { owner, path };
+        }
+    }
+    fn current(&self, revision: isize) -> bool {
+        matches!(self.slot, DropSlot::Pending { .. }) && self.revision == revision
+    }
+    fn take(&mut self, h: HWND) -> Option<String> {
+        if matches!(self.slot,DropSlot::Pending{owner,..} if owner==h)
+            && let DropSlot::Pending { path, .. } = std::mem::take(&mut self.slot)
+        {
+            return Some(path);
+        }
+        None
+    }
+}
+pub fn take_drop(h: HWND) -> Option<String> {
+    DROPPED.with_borrow_mut(|s| s.take(h))
 }
 fn resize_now(h: HWND) {
-    if let Some(p) = LAYOUT_STATE.get().filter(|p| p.h == h) {
+    if let Some(p) = LAYOUT_STATE.get().current(h) {
         position_children(p);
     }
 }
@@ -94,6 +161,20 @@ struct ButtonHit {
     bounds: [i32; 4],
 }
 #[derive(Default)]
+enum Press {
+    #[default]
+    Up,
+    Down(ButtonHit),
+}
+impl Press {
+    fn begin(&mut self, button: Option<ButtonHit>) {
+        *self = button.map_or(Self::Up, Self::Down)
+    }
+    fn release(&mut self, button: Option<ButtonHit>) -> bool {
+        matches!(std::mem::take(self),Self::Down(start) if Some(start)==button)
+    }
+}
+#[derive(Default)]
 struct Visual {
     status: String,
     launch: String,
@@ -101,16 +182,17 @@ struct Visual {
     show_fps: bool,
     ready: bool,
     live: bool,
+    watch: bool,
     actions: Vec<(u32, String, bool)>,
     quick_paths: Vec<String>,
-    pressed: Option<ButtonHit>,
+    pressed: Press,
     quick_revision: isize,
     hits: Vec<(RECT, u32)>,
     start: RECT,
     copy: RECT,
     detail: String,
     note: String,
-    hover: u32,
+    hover: Option<u32>,
 }
 pub fn dpi(h: HWND, n: i32) -> i32 {
     unsafe { (GetDpiForWindow(h) as i32 * n + 48) / 96 }
@@ -241,7 +323,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                     _ if on => 0xd3d067,
                     _ => 0xeeeae2,
                 };
-                let bg = match (cmd, v.hover == cmd) {
+                let bg = match (cmd, v.hover == Some(cmd)) {
                     (MENU, _) => Some(0xd3d067),
                     (LAUNCH_LIST, true) => Some(0x405869),
                     (LAUNCH_LIST, false) => Some(0x293d4e),
@@ -260,7 +342,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                 round(
                     dc,
                     &badge,
-                    if v.hover == SHOW_LAUNCH {
+                    if v.hover == Some(SHOW_LAUNCH) {
                         0xb1eeff
                     } else {
                         0x8be3ff
@@ -304,7 +386,7 @@ unsafe fn paint(h: HWND, bar: bool) {
                 round(
                     dc,
                     &badge,
-                    if v.hover == SHOW_FPS {
+                    if v.hover == Some(SHOW_FPS) {
                         0x514339
                     } else {
                         0x403429
@@ -421,7 +503,11 @@ unsafe fn paint(h: HWND, bar: bool) {
                 dc,
                 &v.start,
                 if v.ready {
-                    if v.hover == START { 0xebe981 } else { 0xd3d067 }
+                    if v.hover == Some(START) {
+                        0xebe981
+                    } else {
+                        0xd3d067
+                    }
                 } else {
                     0x504740
                 },
@@ -445,7 +531,11 @@ unsafe fn paint(h: HWND, bar: bool) {
                 round(
                     dc,
                     &v.copy,
-                    if v.hover == COPY { 0x493a31 } else { 0x302721 },
+                    if v.hover == Some(COPY) {
+                        0x493a31
+                    } else {
+                        0x302721
+                    },
                     dp(15),
                 );
                 txt(
@@ -711,10 +801,19 @@ pub fn update(
                 });
             }
         }
-        if v.quick_paths != s.launch.quick_targets || v.live != live {
+        let access_changed = v.live != live || v.watch != s.session.watch_mode;
+        if access_changed {
+            v.watch = s.session.watch_mode;
+            // A posted drop cannot authorize an action in a later control interval.
+            take_drop(h);
+        }
+        if access_changed || v.quick_paths != s.launch.quick_targets {
             v.quick_paths.clone_from(&s.launch.quick_targets);
             v.quick_revision = v.quick_revision.wrapping_add(1);
             v.hits.clear();
+        }
+        if access_changed || v.ready != ready {
+            v.pressed = Press::Up;
         }
         if v.actions != items {
             v.hits.clear();
@@ -732,6 +831,9 @@ fn shortcut(id: u32) -> bool {
     matches!(id, QUICK_FIRST..=QUICK_LAST)
 }
 pub fn action_current(id: u32, revision: isize) -> bool {
+    if id == DROP_EXE {
+        return DROPPED.with_borrow(|s| s.current(revision));
+    }
     !shortcut(id) || PAINT.with_borrow(|v| v.quick_revision == revision)
 }
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
@@ -748,15 +850,18 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 y: dpi(h, 300),
             }
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE if bar => {
-            PAINT.with_borrow_mut(|v| v.pressed = None);
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            PAINT.with_borrow_mut(|v| v.pressed = Press::Up);
             return DefWindowProcW(h, msg, wp, lp);
         }
-        WM_LBUTTONDOWN if bar => {
-            let press = hit(true, lp);
-            PAINT.with_borrow_mut(|v| v.pressed = press);
+        WM_LBUTTONDOWN => {
+            let press = hit(bar, lp);
             if press.is_some() {
                 SetCapture(h);
+            }
+            PAINT.with_borrow_mut(|v| v.pressed.begin(press));
+            if !bar && press.is_none() {
+                return DefWindowProcW(h, msg, wp, lp);
             }
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -765,14 +870,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
             if msg == WM_LBUTTONUP {
-                if bar {
-                    let press = PAINT.with_borrow_mut(|v| v.pressed.take());
-                    if GetCapture() == h {
-                        ReleaseCapture();
-                    }
-                    if press != button {
-                        return 0;
-                    }
+                let confirmed = PAINT.with_borrow_mut(|v| v.pressed.release(button));
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                if !confirmed {
+                    return 0;
                 }
                 if let Some(button) = button {
                     let revision = if shortcut(button.id) {
@@ -783,7 +886,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                     PostMessageW(dest, ACTION, button.id as _, revision);
                 }
             } else {
-                let hit = button.map_or(0, |button| button.id);
+                let hit = button.map(|button| button.id);
                 PAINT.with_borrow_mut(|v| {
                     if v.hover != hit {
                         v.hover = hit;
@@ -803,18 +906,29 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
         WM_EXITSIZEMOVE if !bar => {
             resize_now(h);
             PostMessageW(h, LAYOUT, 0, 0);
-            SetTimer(h, 8, 380, None);
+            crate::timers::set(
+                h,
+                crate::timers::Timer::Position,
+                crate::settings::POSITION_DELAY,
+            );
         }
         WM_MOVE if !bar => {
-            SetTimer(h, 8, 380, None);
+            crate::timers::set(
+                h,
+                crate::timers::Timer::Position,
+                crate::settings::POSITION_DELAY,
+            );
         }
         WM_DROPFILES => {
             let drop = wp as HDROP;
             let mut path = [0u16; 32768];
             let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
             if count == 1 && DragQueryFileW(drop, 0, path.as_mut_ptr(), path.len() as _) > 0 {
-                DROPPED.with_borrow_mut(|p| *p = Some(un(&path)));
-                PostMessageW(dest, ACTION, DROP_EXE as _, 0);
+                DROPPED.with_borrow_mut(|s| {
+                    s.offer(dest, un(&path), |rev| {
+                        PostMessageW(dest, ACTION, DROP_EXE as _, rev) != 0
+                    })
+                });
             }
             DragFinish(drop);
         }
@@ -847,13 +961,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
             PostMessageW(dest, ACTION, MAX as _, 0);
         }
         WM_DESTROY if !bar => {
-            LAYOUT_STATE.set(None);
+            LAYOUT_STATE.set(LAYOUT_STATE.get().detach(h));
+            take_drop(h);
             PostQuitMessage(0);
         }
-        WM_TIMER if !bar => {
-            KillTimer(h, wp);
-            PostMessageW(h, TIMER, wp, 0);
-        }
+        WM_TIMER if !bar && crate::timers::fired(h, wp) => {}
         TRAY => {
             if lp as u32 == WM_RBUTTONUP {
                 PostMessageW(h, ACTION, MENU as _, 1);
@@ -1004,11 +1116,10 @@ pub fn place(h: HWND, bar: HWND, view: HWND, full: bool, show: bool, sz: (i32, i
         h,
         bar,
         view,
-        full,
-        show,
+        placement: Placement::new(full, show),
         size: sz,
     };
-    LAYOUT_STATE.set(Some(layout));
+    LAYOUT_STATE.set(LayoutState::Bound(layout));
     position_children(layout)
 }
 fn position_children(
@@ -1016,8 +1127,7 @@ fn position_children(
         h,
         bar,
         view,
-        full,
-        show,
+        placement,
         size: sz,
     }: Layout,
 ) {
@@ -1027,7 +1137,11 @@ fn position_children(
             return;
         }
         let bh = dpi(h, 50);
-        let offset = if full { 0 } else { bh };
+        let offset = if placement == Placement::Docked {
+            bh
+        } else {
+            0
+        };
         let (x, y, width, height) = aspect(wi, he - offset, sz);
         SetWindowPos(
             view,
@@ -1046,7 +1160,7 @@ fn position_children(
             wi,
             bh,
             SWP_NOACTIVATE
-                | if !full || show {
+                | if placement != Placement::Hidden {
                     SWP_SHOWWINDOW
                 } else {
                     SWP_HIDEWINDOW
@@ -1387,6 +1501,26 @@ unsafe extern "system" fn dlg(h: HWND, msg: u32, wp: usize, lp: isize) -> isize 
         _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
+#[derive(Debug, Eq, PartialEq)]
+enum Prompt {
+    Dispatch,
+    Answer(u32),
+    Quit,
+}
+impl Prompt {
+    fn route(status: i32, m: &MSG, window: HWND, edit: HWND, report: bool) -> Self {
+        if status <= 0 {
+            return Self::Quit;
+        }
+        match m.message {
+            ACTION if m.hwnd == window => Self::Answer(m.wParam as u32),
+            WM_KEYDOWN if m.wParam == 27 => Self::Answer(2),
+            // IsDialogMessage handles Enter on a focused button, including Cancel.
+            WM_KEYDOWN if m.wParam == 13 && !report && m.hwnd == edit => Self::Answer(1),
+            _ => Self::Dispatch,
+        }
+    }
+}
 pub fn prompt(
     owner: HWND,
     caption: &str,
@@ -1474,27 +1608,20 @@ pub fn prompt(
             WS_TABSTOP,
             (cw - dp(115), ch - dp(49), dp(98), dp(33)),
         );
-        EnableWindow(owner, 0);
+        let restore_owner = EnableWindow(owner, 0) == 0;
         ShowWindow(win, SW_SHOW);
         SetFocus(edit);
         SendMessageW(edit, 0xb1, 0, if report { 0 } else { -1 });
         let mut m: MSG = zeroed();
         let ans = loop {
-            if GetMessageW(&mut m, null_mut(), 0, 0) <= 0 {
-                PostQuitMessage(0);
-                break 2;
-            }
-            if m.hwnd == win && m.message == ACTION {
-                break m.wParam as u32;
-            }
-            if m.message == WM_KEYDOWN {
-                if m.wParam == 27 {
+            let status = GetMessageW(&mut m, null_mut(), 0, 0);
+            match Prompt::route(status, &m, win, edit, report) {
+                Prompt::Quit => {
+                    PostQuitMessage(if status == 0 { m.wParam as i32 } else { 0 });
                     break 2;
                 }
-                // Let IsDialogMessage activate the focused button, including Cancel.
-                if m.wParam == 13 && !report && m.hwnd == edit {
-                    break 1;
-                }
+                Prompt::Answer(id) => break id,
+                Prompt::Dispatch => {}
             }
             if IsDialogMessageW(win, &m) == 0 {
                 TranslateMessage(&m);
@@ -1503,10 +1630,14 @@ pub fn prompt(
         };
         let mut value = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
         GetWindowTextW(edit, value.as_mut_ptr(), value.len() as i32);
-        EnableWindow(owner, 1);
+        if restore_owner {
+            EnableWindow(owner, 1);
+        }
         DestroyWindow(win);
         DeleteObject(font);
-        SetForegroundWindow(owner);
+        if restore_owner {
+            SetForegroundWindow(owner);
+        }
         PostMessageW(owner, LAYOUT, 0, 0);
         (ans, un(&value))
     }
@@ -1514,6 +1645,23 @@ pub fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_binding_is_window_specific_and_never_hides_a_docked_bar() {
+        assert_eq!(Placement::new(false, false), Placement::Docked);
+        assert_eq!(Placement::new(true, false), Placement::Hidden);
+        assert_eq!(Placement::new(true, true), Placement::Overlay);
+        let h = std::ptr::dangling_mut();
+        let state = LayoutState::Bound(Layout {
+            h,
+            bar: null_mut(),
+            view: null_mut(),
+            placement: Placement::Overlay,
+            size: (1280, 720),
+        });
+        assert!(state.current(null_mut()).is_none());
+        assert!(state.detach(null_mut()).current(h).is_some());
+        assert!(state.detach(h).current(h).is_none());
+    }
     #[test]
     fn toolbar_only_offers_remote_input_in_control_mode() {
         let mut cfg = Settings::default();
@@ -1557,6 +1705,123 @@ mod tests {
                 (QUICK_FIRST + 3, "工具".to_owned(), false),
             ]
         );
+    }
+    #[test]
+    fn prompt_routes_edit_enter_cancel_and_quit_without_stealing_button_enter() {
+        let h = std::ptr::dangling_mut();
+        let edit = null_mut();
+        let mut m = MSG {
+            message: WM_KEYDOWN,
+            wParam: 13,
+            hwnd: edit,
+            ..Default::default()
+        };
+        assert_eq!(Prompt::route(1, &m, h, edit, false), Prompt::Answer(1));
+        assert_eq!(Prompt::route(1, &m, h, edit, true), Prompt::Dispatch);
+        m.hwnd = h;
+        assert_eq!(Prompt::route(1, &m, h, edit, false), Prompt::Dispatch);
+        m.wParam = 27;
+        assert_eq!(Prompt::route(1, &m, h, edit, true), Prompt::Answer(2));
+        m.message = ACTION;
+        m.wParam = 4;
+        assert_eq!(Prompt::route(1, &m, h, edit, true), Prompt::Answer(4));
+        assert_eq!(Prompt::route(0, &m, h, edit, true), Prompt::Quit);
+        assert_eq!(Prompt::route(-1, &m, h, edit, true), Prompt::Quit);
+    }
+    #[test]
+    fn press_requires_the_same_button_bounds_and_revision_and_is_consumed_once() {
+        let mut press = Press::default();
+        let hit = ButtonHit {
+            id: QUICK_FIRST,
+            revision: 2,
+            bounds: [0, 0, 45, 25],
+        };
+        for end in [
+            None,
+            Some(ButtonHit {
+                id: QUICK_FIRST + 1,
+                ..hit
+            }),
+            Some(ButtonHit { revision: 3, ..hit }),
+            Some(ButtonHit {
+                bounds: [0, 0, 50, 25],
+                ..hit
+            }),
+        ] {
+            press.begin(Some(hit));
+            assert!(!press.release(end));
+            assert!(!press.release(Some(hit)));
+        }
+        press.begin(Some(hit));
+        assert!(press.release(Some(hit)));
+        assert!(!press.release(Some(hit)));
+        press.begin(Some(hit));
+        press.begin(None);
+        assert!(!press.release(Some(hit)));
+    }
+    #[test]
+    fn newest_successfully_posted_drop_is_taken_once_by_its_own_window() {
+        let mut drops = Drops::default();
+        let h = std::ptr::dangling_mut();
+        drops.offer(h, "one".into(), |_| true);
+        let old = drops.revision;
+        drops.offer(h, "two".into(), |_| true);
+        assert!(!drops.current(old));
+        drops.offer(h, "lost".into(), |_| false);
+        assert!(drops.current(drops.revision));
+        assert!(drops.take(null_mut()).is_none());
+        assert_eq!(drops.take(h).as_deref(), Some("two"));
+        assert!(drops.take(h).is_none());
+        assert!(!drops.current(drops.revision));
+    }
+    #[test]
+    #[ignore = "Drives the hidden Win32 window procedure without launching a command"]
+    fn host_buttons_and_queued_actions_cannot_outlive_their_press_or_control_interval() -> Result<()>
+    {
+        unsafe {
+            let (h, bar) = create()?;
+            PAINT.with_borrow_mut(|v| {
+                v.ready = true;
+                v.live = false;
+                v.start = rect4(1, 1, 32, 32);
+                v.copy = rect4(40, 1, 32, 32);
+            });
+            let at = 2 | (2 << 16);
+            let next = || {
+                let mut m = MSG::default();
+                (PeekMessageW(&mut m, h, ACTION, ACTION, PM_REMOVE) != 0).then_some(m.wParam as u32)
+            };
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            assert_eq!(next(), None);
+            SendMessageW(h, WM_LBUTTONDOWN, 0, at);
+            SendMessageW(h, WM_CANCELMODE, 0, 0);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            assert_eq!(next(), None);
+            SendMessageW(h, WM_LBUTTONDOWN, 0, at);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            assert_eq!(next(), Some(START));
+            assert_eq!(next(), None);
+
+            let mut cfg = Settings::default();
+            cfg.session.watch_mode = false;
+            cfg.launch.quick_targets = vec![r"C:\Apps\A.exe".into()];
+            update(h, bar, &cfg, true, false, false, String::new());
+            let before = PAINT.with_borrow(|v| v.quick_revision);
+            let drop = DROPPED.with_borrow_mut(|d| {
+                d.offer(h, "old.exe".into(), |_| true);
+                d.revision
+            });
+            for watch in [true, false] {
+                cfg.session.watch_mode = watch;
+                update(h, bar, &cfg, true, false, false, String::new());
+            }
+            assert!(!action_current(QUICK_FIRST, before));
+            assert!(!action_current(DROP_EXE, drop));
+            assert!(take_drop(h).is_none());
+            yes(DestroyWindow(h))?;
+        }
+        Ok(())
     }
     #[test]
     fn a_quick_launch_never_retargets_a_pending_click() {

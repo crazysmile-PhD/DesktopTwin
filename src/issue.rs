@@ -91,11 +91,40 @@ pub fn describe(
         advice(reason, connected)
     )
 }
-pub fn save(summary: &str) {
+/// A new connection clears its live error independently. Keep this run's
+/// latest issue, falling back to disk only until one has been observed.
+#[derive(Default)]
+pub enum History {
+    #[default]
+    LookUpPrevious,
+    Current(String),
+}
+impl History {
+    pub fn remember(&mut self, detail: String) {
+        save(&detail);
+        *self = Self::Current(detail);
+    }
+    pub fn latest(&self) -> Option<&str> {
+        match self {
+            Self::Current(detail) => Some(detail),
+            Self::LookUpPrevious => None,
+        }
+    }
+    fn resolve(&self, lookup: impl FnOnce() -> Option<String>) -> String {
+        self.latest()
+            .map(str::to_owned)
+            .or_else(lookup)
+            .unwrap_or_else(|| "暂无错误记录。".into())
+    }
+    pub fn report(&self) -> String {
+        self.resolve(previous)
+    }
+}
+fn save(summary: &str) {
     log(format!("故障记录 · {}", summary.replace(['\n', '\r'], " ")));
     let _ = fs::write(data().join("logs/last-issue.txt"), summary);
 }
-pub fn previous() -> Option<String> {
+fn previous() -> Option<String> {
     let f = fs::File::open(data().join("logs/last-issue.txt")).ok()?;
     let mut text = String::new();
     f.take(8192).read_to_string(&mut text).ok()?;
@@ -104,6 +133,15 @@ pub fn previous() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn issue_history_prefers_the_current_run_even_after_the_live_error_clears() {
+        let mut h = History::default();
+        assert!(h.latest().is_none());
+        assert_eq!(h.resolve(|| None), "暂无错误记录。");
+        assert_eq!(h.resolve(|| Some("previous".into())), "previous");
+        h = History::Current("this run".into());
+        assert_eq!(h.resolve(|| panic!("unnecessary disk read")), "this run");
+    }
     #[test]
     fn context_for_an_unspecified_failure() {
         let s = describe(

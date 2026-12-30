@@ -54,7 +54,10 @@ fn probe(session: &settings::Session, agent: bool) -> Result<Json> {
     }))
 }
 mod app;
+mod lifecycle;
+use lifecycle::{Entry, Role};
 mod batch;
+mod control;
 mod diag;
 mod game_status;
 mod hoyoplay;
@@ -73,7 +76,9 @@ mod shell_selection;
 mod shell_target;
 
 mod fps;
+mod timers;
 mod ui;
+mod window;
 
 fn request_elevation(args: &str) -> bool {
     let result = unsafe {
@@ -133,7 +138,7 @@ fn start(a: &[String]) -> Result<i32> {
         "--record" => return Ok(fps::run(&a[1..])),
         "--agent-pipe" => {
             ensure!(a.len() == 2);
-            return app::run(Some(&a[1]), true);
+            return app::run(Some(&a[1]), Role::Agent);
         }
         "" | "--control-pipe" => {
             ensure!(a.is_empty() || a.len() == 2);
@@ -142,14 +147,14 @@ fn start(a: &[String]) -> Result<i32> {
             }
             // Acquire the host token at interactive startup. Standard workers,
             // diagnostics and the agent never enter this arm.
-            if !elevated() {
+            if Role::Gui.entry(elevated(), false) == Entry::Elevate {
                 ensure!(
                     request_elevation(&a.join(" ")),
                     "未获得管理员权限，未打开桌面分身。"
                 );
                 return Ok(0);
             }
-            return app::run(a.get(1).map(String::as_str), false);
+            return app::run(a.get(1).map(String::as_str), Role::Gui);
         }
         _ => bail!("Unsupported command"),
     }

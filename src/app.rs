@@ -1,65 +1,57 @@
+use crate::lifecycle::{
+    Advance, Attempts, AutoStart, Close, CloseKind, Consent, Due, Entry, Feature, Generation,
+    Logoff, Phase, Process, RdpSlot, Retry, Role,
+};
 use crate::{
     agent, bridge,
     common::*,
+    control::{Control, Dispatch, Receiver, Snapshot},
     fps, guard,
-    input::{Input, Packet},
-    launch_watch::{LastLaunch, displayed},
+    input::{Input, Packet, RelativeInput},
+    launch_watch::{Admission, Approval, Badge, LastLaunch, QuickHistory},
     rdp::Rdp,
-    settings::{Position, Session, Settings, tr},
+    settings::{Persistence, Position, Session, Settings, tr},
+    timers::{self, Timer},
     ui::{self, *},
+    window::{Frame, Interaction, Request, Visibility},
 };
 use std::sync::mpsc;
 use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE};
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-    Idle,
-    Drain,
-    Wait,
-    Connecting,
-    Live,
-    Closing,
-    Failure,
-}
 struct App {
     h: HWND,
     bar: HWND,
     mail: Mail,
     rdp: Rdp,
-    used: bool,
+    slot: RdpSlot,
     cfg: Settings,
-    agent: bool,
-    attached: bool,
-    connection_lock: Option<Handle>,
-    input_permit: Option<bridge::InputPermit>,
+    role: Role,
+    control: Control,
     phase: Phase,
-    deadline: Instant,
-    attempt: u32,
-    reconfigure: bool,
-    auto: bool,
-    epoch: u64,
+    attempts: Attempts,
+    auto: AutoStart,
+    work: Generation,
     guard: Option<guard::Guard>,
-    session: Option<u32>,
-    active: Arc<AtomicBool>,
-    agent_peer: Arc<Mutex<Option<bridge::Peer>>>,
-    input: Option<Input>,
-    token: String,
-    reported: Option<u32>,
+    agent_peer: Receiver,
+    input: RelativeInput,
+    snapshot: Snapshot,
     error: Option<String>,
     status: String,
-    full: bool,
-    prev: RECT,
-    shown: bool,
-    last_over: Instant,
-    dirty: bool,
-    quit: bool,
-    disable: bool,
-    launching: bool,
+    frame: Frame,
+    interaction: Interaction,
+    persistence: Persistence,
+    process: Process,
+    dispatch: Dispatch,
     last_launch: LastLaunch,
     batch: Option<crate::batch::Batch>,
-    ready: Option<bridge::Ready>,
     meter: fps::History,
-    last_issue: Option<String>,
-    closing_id: Option<u32>,
+    last_issue: crate::issue::History,
+    diagnostics: crate::diag::Diagnostics,
+}
+struct SingleLaunch {
+    key: LaunchId,
+    active: Arc<AtomicBool>,
+    ready: Option<bridge::Ready>,
+    attached: Option<crate::control::AttachedLaunch>,
 }
 struct AltRelease;
 impl Drop for AltRelease {
@@ -68,36 +60,59 @@ impl Drop for AltRelease {
     }
 }
 impl App {
-    fn timer(&self, id: usize, delay: u32) {
-        unsafe {
-            KillTimer(self.h, id);
-            if delay > 0 {
-                SetTimer(self.h, id, delay, None);
-            }
-        }
+    fn new(h: HWND, bar: HWND, mail: Mail, cfg: Settings, role: Role) -> Result<Self> {
+        let rdp = Rdp::new(h, mail.clone(), 1)?;
+        Ok(Self {
+            h,
+            bar,
+            mail,
+            rdp,
+            slot: RdpSlot::Fresh,
+            frame: Frame::new(cfg.window.small_window_mode),
+            interaction: Interaction::default(),
+            cfg,
+            role,
+            control: Control::default(),
+            phase: Phase::Idle,
+            attempts: Attempts::new(false),
+            auto: AutoStart::Off,
+            work: Generation::default(),
+            guard: None,
+            agent_peer: Receiver::default(),
+            input: RelativeInput::Disabled,
+            snapshot: Snapshot::Unread,
+            error: None,
+            status: tr("Main.Status.NotStarted"),
+            persistence: Persistence::Clean,
+            process: Process::Running,
+            dispatch: Dispatch::Idle,
+            last_launch: LastLaunch::default(),
+            batch: None,
+            meter: fps::History::default(),
+            last_issue: crate::issue::History::default(),
+            diagnostics: crate::diag::Diagnostics::default(),
+        })
+    }
+    fn timer(&self, timer: Timer, delay: u32) {
+        timers::set(self.h, timer, delay)
     }
     fn mark(&mut self) {
-        // Protected settings are read-only for this entire run. Retrying on
-        // every window move or again on exit would only repeat the warning.
-        if !self.agent && !self.cfg.protected {
-            self.dirty = true;
-            self.timer(2, 800)
+        if let Some(delay) = self
+            .persistence
+            .mark(!self.role.agent() && !self.cfg.protected())
+        {
+            self.timer(Timer::Save, delay)
         }
     }
     fn save(&mut self) -> Result<()> {
-        if self.dirty {
-            self.cfg.save()?;
-            self.dirty = false
-        }
-        Ok(())
+        self.timer(Timer::Save, 0);
+        self.persistence.flush(|| self.cfg.save())
     }
     fn position(&mut self) {
-        if self.full
-            || self.agent
-            || unsafe {
-                IsIconic(self.h) != 0 || IsZoomed(self.h) != 0 || IsWindowVisible(self.h) == 0
-            }
-        {
+        let Frame::Windowed(mode) = self.frame else {
+            return;
+        };
+        if !Visibility::read(self.h).save_position(self.role, unsafe { IsZoomed(self.h) != 0 }) {
             return;
         }
         let r = rect(self.h);
@@ -105,12 +120,7 @@ impl App {
             left: r.left,
             top: r.top,
         };
-        let w = &mut self.cfg.window;
-        let slot = if w.small_window_mode {
-            &mut w.small_position
-        } else {
-            &mut w.normal_position
-        };
+        let slot = mode.slot(&mut self.cfg.window);
         if !slot
             .as_ref()
             .is_some_and(|v| v.left == p.left && v.top == p.top)
@@ -124,13 +134,13 @@ impl App {
             self.h,
             self.bar,
             self.rdp.h,
-            self.full,
-            self.shown,
-            self.rdp.reported.unwrap_or(self.cfg.session.size()),
+            self.frame.full(),
+            self.frame.shown(),
+            self.rdp.desktop.current(self.cfg.session.size()),
         )
     }
     fn refresh(&self) {
-        if self.agent {
+        if self.role.agent() {
             return;
         }
         let live = self.phase == Phase::Live;
@@ -151,8 +161,8 @@ impl App {
             self.bar,
             &self.cfg,
             live,
-            matches!(self.phase, Phase::Idle | Phase::Failure),
-            self.full,
+            self.phase.can_start(),
+            self.frame.full(),
             label,
         )
     }
@@ -161,68 +171,58 @@ impl App {
         self.status = s;
         self.refresh()
     }
-    fn launch_status(&mut self, status: &str) {
-        if self.last_launch.state == status {
+    fn launch_status(&mut self, status: LaunchState) {
+        let Some(badge) = self.last_launch.transition(status, Instant::now()) else {
             return;
-        }
-        self.last_launch.state = status.to_owned();
-        self.last_launch.elapsed_ms = self
-            .last_launch
-            .requested
-            .map(|t| t.elapsed().as_millis() as u64);
+        };
         log(format!(
             "启动状态 {status} · PID {} · 请求后 {} ms",
             self.last_launch.pid,
             self.last_launch.elapsed_ms.unwrap_or_default()
         ));
-        if self.agent {
+        if self.role.agent() {
             return;
         }
-        if self.last_launch.remember && (displayed(status) || status == "minimized") {
-            self.last_launch.remember = false;
-            if self.cfg.launch.remember_quick(&self.last_launch.file) {
-                self.mark();
-                self.refresh();
-            }
+        if self.last_launch.history.observe(status)
+            && self.cfg.launch.remember_quick(&self.last_launch.file)
+        {
+            self.mark();
+            self.refresh();
         }
         ui::update_launch(self.bar, self.last_launch.label());
-        self.last_over = Instant::now();
+        self.frame.reveal(Instant::now());
         self.toolbar();
-        self.timer(
-            9,
-            match status {
-                "starting" => 1500,
-                "preparing" | "waiting" | "slow" | "hung" | "hypWaiting" => 0,
-                "visible" | "focused" | "hypWindow" => 4000,
-                _ => 14000,
-            },
-        );
+        self.timer(Timer::Launch, badge.timer());
     }
     fn focus(&self) -> bool {
-        unsafe {
-            GetForegroundWindow() == self.h && IsIconic(self.h) == 0 && IsWindowVisible(self.h) != 0
-        }
+        Visibility::read(self.h) == Visibility::Foreground
     }
     fn release(&mut self) {
-        if let Some(i) = &mut self.input {
+        if let Some(i) = self.input.as_mut() {
             i.off()
         }
-        self.timer(4, 0)
+        self.timer(Timer::Input, 0)
     }
     fn poll(&mut self) {
-        if !self.focus() || self.cfg.session.watch_mode {
+        if !self.interaction.poll(
+            unsafe { IsWindowEnabled(self.h) != 0 },
+            self.focus(),
+            self.watch_mode(),
+        ) {
             self.release();
             return;
         }
-        if let Some(i) = &mut self.input {
+        if let Some(i) = self.input.as_mut() {
             let delay = i.tick(self.h, self.rdp.h);
-            self.timer(4, delay)
+            self.timer(Timer::Input, delay)
         }
     }
     // Suspend relative input for modal UI, including cancellation and errors.
     fn dialog<T>(&mut self, show: impl FnOnce(&Self) -> T) -> T {
+        self.interaction.enter();
         self.release();
         let result = show(self);
+        self.interaction.resume();
         self.poll();
         result
     }
@@ -231,43 +231,41 @@ impl App {
     }
     fn mouse(&mut self) {
         self.release();
-        self.input = None;
+        self.input = RelativeInput::Disabled;
         if self.phase == Phase::Live
             && self.cfg.session.relative_mouse_mode
-            && !self.agent
-            && let Some(id) = self.session
+            && !self.role.agent()
+            && let Some(id) = self.control.session()
         {
-            self.input = Some(Input::start(id, self.epoch, self.mail.clone()));
+            self.input = Input::start(id, self.work.epoch(), self.mail.clone());
             self.poll()
         }
     }
     fn invalidate(&mut self) {
         self.batch = None;
-        self.input_permit = None;
-        self.active.store(false, Ordering::Release);
+        self.control.disconnect();
+        self.work.invalidate();
         self.meter.reset();
         self.release();
-        self.input = None;
-        self.ready = None;
-        self.agent_peer = Arc::new(Mutex::new(None));
-        self.epoch += 1;
-        self.launching = false;
+        self.input = RelativeInput::Disabled;
+        self.agent_peer = Receiver::default();
+        self.dispatch = Dispatch::Idle;
         self.last_launch = LastLaunch::default();
-        self.timer(9, 0);
-        if !self.agent {
+        self.timer(Timer::Launch, 0);
+        if !self.role.agent() {
             ui::update_launch(self.bar, String::new());
         }
         self.guard.take();
-        self.token.clear();
-        self.timer(1, 0)
+        self.snapshot = Snapshot::Unread;
+        self.timer(Timer::Connection, 0)
     }
     fn fail(&mut self, s: String) {
         self.invalidate();
-        self.phase = Phase::Failure;
+        self.phase = self.phase.fail();
         self.error = Some(s.clone());
         self.remember(&s);
         self.rdp.disconnect();
-        self.connection_lock = None;
+        self.control.release();
         unsafe {
             ShowWindow(self.rdp.h, SW_HIDE);
         }
@@ -275,41 +273,45 @@ impl App {
     }
     fn connect(&mut self, settings: bool, allow: bool) -> Result<()> {
         ensure!(
-            !self.attached,
+            !self.control.attached(),
             "Attached agents do not own the RDP connection"
         );
-        ensure!(self.phase != Phase::Closing, "正在注销");
-        if !settings && !matches!(self.phase, Phase::Idle | Phase::Failure) {
+        ensure!(!self.phase.closing(), "正在注销");
+        if !settings && !self.phase.can_start() {
             return Ok(());
         }
         let existing = child()?;
-        if let Some(old) = self.closing_id {
-            ensure!(existing != Some(old), "正在等待旧分身完成注销");
-            self.closing_id = None;
-        }
-        if !self.cfg.child_session_notice_accepted && !allow {
-            if self.agent {
-                bail!("请明确提供 -EnableChildSessions")
+        ensure!(
+            self.phase.check_previous(existing),
+            "正在等待旧分身完成注销"
+        );
+        match self
+            .role
+            .consent(self.cfg.child_session_notice_accepted, allow)
+        {
+            Consent::Remembered | Consent::ThisRequest => {}
+            Consent::NeedsOptIn => bail!("请明确提供 -EnableChildSessions"),
+            Consent::Confirm => {
+                let message = if elevated() {
+                    tr("Startup.FirstRun.Message")
+                } else {
+                    "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
+                };
+                if !self.ask(&message) {
+                    return Ok(());
+                }
+                self.cfg.child_session_notice_accepted = true;
+                self.mark();
             }
-            let message = if elevated() {
-                tr("Startup.FirstRun.Message")
-            } else {
-                "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
-            };
-            if !confirm(self.h, &message) {
-                return Ok(());
+        }
+        match Feature::check(enabled()?, elevated) {
+            Feature::Enabled => {}
+            Feature::NeedsAdmin => {
+                bail!("请以管理员身份运行 DesktopTwin.exe，先启用 Windows 子会话。")
             }
-            self.cfg.child_session_notice_accepted = true;
-            self.mark();
+            Feature::Enable => unsafe { yes(WTSEnableChildSessions(1))? },
         }
-        if !enabled()? {
-            ensure!(
-                elevated(),
-                "请以管理员身份运行 DesktopTwin.exe，先启用 Windows 子会话。"
-            );
-            unsafe { yes(WTSEnableChildSessions(1))? }
-        }
-        if self.connection_lock.is_none() {
+        self.control.reserve(existing, || {
             let lock = Handle::wrap(unsafe {
                 CreateMutexW(null(), 0, w(r"Global\DesktopTwin.Connection").as_ptr())
             })?;
@@ -317,109 +319,103 @@ impl App {
                 unsafe { GetLastError() } != ERROR_ALREADY_EXISTS,
                 "已有连接，请用 attach 接入当前分身。"
             );
-            ensure!(child()? == existing, "分身已改变，请重新确认");
-            self.connection_lock = Some(lock);
-        }
-        self.auto = existing.is_none() && !settings && !self.agent;
-        self.session = existing;
-        self.reconfigure = settings;
-        self.attempt = 0;
+            Ok((lock, child()?))
+        })?;
+        self.auto = AutoStart::new(self.role, settings, existing);
+        self.attempts = Attempts::new(settings);
         self.error = None;
         self.begin()
     }
     fn begin(&mut self) -> Result<()> {
         self.invalidate();
-        self.phase = Phase::Drain;
-        self.deadline = Instant::now() + ms(10000);
+        self.phase = Phase::Drain(Instant::now() + ms(10000));
         self.rdp.disconnect();
         self.announce(tr("Main.Status.Connecting"));
         self.advance()
     }
     fn advance(&mut self) -> Result<()> {
-        if self.rdp.state() != 0 {
-            ensure!(Instant::now() < self.deadline, "RDP 释放超时");
-            self.timer(1, 200);
+        let Phase::Drain(deadline) = self.phase else {
             return Ok(());
+        };
+        match self
+            .slot
+            .advance(self.rdp.state(), deadline, Instant::now())
+        {
+            Advance::Expired => bail!("RDP 释放超时"),
+            Advance::Wait => {
+                self.timer(Timer::Connection, 200);
+                return Ok(());
+            }
+            Advance::UseInitial => {}
+            Advance::Replace => {
+                self.rdp = Rdp::new(self.h, self.mail.clone(), self.work.epoch())
+                    .context("重新创建 RDP 控件")?;
+            }
         }
-        if self.used {
-            let next =
-                Rdp::new(self.h, self.mail.clone(), self.epoch).context("重新创建 RDP 控件")?;
-            self.rdp = next;
-        }
-        self.used = true;
+        self.slot = RdpSlot::Used;
         self.layout();
         let before = child()?;
-        if let Some(id) = self.session {
+        if let Some(id) = self.control.session() {
             ensure!(before == Some(id), "会话已改变，已取消重连")
         }
-        if before.is_some() {
-            self.auto = false
-        }
-        self.active = Arc::new(AtomicBool::new(true));
+        self.auto.observe(before);
+        self.work.start();
         let (fb, hw) = self
             .rdp
-            .setup(&self.cfg.session, self.agent)
+            .setup(&self.cfg.session, self.role.agent())
             .context("设置 RDP 会话")?;
-        self.guard = if !self.agent && before.is_none() {
+        self.guard = if !self.role.agent() && before.is_none() {
             guard::start()
         } else {
             None
         };
         log(format!(
             "连接尝试 {} · 共享缓冲区请求={fb} 硬件解码请求={hw} 临时间隔={} ",
-            self.attempt + 1,
+            self.attempts.number(),
             self.guard.is_some()
         ));
-        self.phase = Phase::Connecting;
-        self.deadline = Instant::now() + ms(60000);
-        self.timer(1, 60000);
+        self.phase = Phase::Connecting(Instant::now() + ms(60000));
+        self.timer(Timer::Connection, 60000);
         unsafe {
             ShowWindow(self.rdp.h, SW_SHOWNA);
         }
         self.rdp.connect().context("连接 RDP 分身")
     }
     fn retry(&mut self, why: String) {
-        if self.phase != Phase::Connecting {
-            return;
-        }
+        let wait = match self.attempts.retry(&mut self.phase, Instant::now()) {
+            Retry::Ignore => return,
+            Retry::Exhausted => {
+                self.fail(why);
+                return;
+            }
+            Retry::Backoff(delay) => delay,
+        };
         self.guard.take();
-        if self.attempt >= if self.reconfigure { 3 } else { 1 } {
-            self.fail(why);
-            return;
-        }
-        self.attempt += 1;
-        let wait = retry_wait(self.reconfigure, self.attempt);
-        self.phase = Phase::Wait;
-        self.timer(1, wait);
+        self.timer(Timer::Connection, wait);
         self.announce(format!("{}  ·  {} s 后重试", why, wait / 1000))
     }
     fn login(&mut self) -> Result<()> {
-        if self.phase != Phase::Connecting {
+        if !self.phase.connecting() {
             return Ok(());
         }
         self.guard.take();
-        self.timer(1, 0);
+        self.timer(Timer::Connection, 0);
         let id = child()?.context("Windows 未确认子会话")?;
-        ensure!(self.session.is_none_or(|was| was == id), "分身已被替换");
-        self.session = Some(id);
+        self.control.login(id)?;
         self.phase = Phase::Live;
         self.error = None;
-        self.token.clear();
-        self.active.store(true, Ordering::Release);
-        unsafe {
-            EnableWindow(self.rdp.h, (!self.cfg.session.watch_mode) as _);
-        }
+        self.snapshot = Snapshot::Unread;
+        self.apply_control();
         self.layout();
         if self.focus() && !self.cfg.session.watch_mode {
             self.rdp.focus();
         }
         self.mouse();
-        self.warm();
-        if !self.agent && !self.cfg.window.hide_live_fps {
+        if !self.role.agent() && !self.cfg.window.hide_live_fps {
             self.meter.start(id, self.mail.clone());
         }
         self.announce(format!("Session {id}"));
-        if self.auto
+        if self.auto.consume()
             && self.cfg.launch.auto_launch_on_connect
             && self.cfg.launch.target_path.is_some()
             && self.cfg.launch.permitted()
@@ -432,53 +428,51 @@ impl App {
             if self.cfg.launch.run_as_administrator && !elevated() {
                 self.last_launch.file = self.cfg.launch.target_path.clone().unwrap_or_default();
                 self.last_launch.detail = "目标设为管理员启动。可在控制中心取消管理员选项，或保存工作后以管理员身份重新运行 DesktopTwin.exe。".into();
-                self.launch_status("skipped");
+                self.launch_status(LaunchState::Skipped);
             } else if let Err(e) = self.launch(false) {
                 self.announce(e.to_string())
             }
         }
-        self.auto = false;
         Ok(())
     }
-    fn require(&self, input: bool) -> Result<u32> {
-        let id = self.session.context("No session")?;
-        ensure!(
-            self.phase == Phase::Live
-                && (if self.attached {
-                    bridge::session_active(id)
-                } else {
-                    self.rdp.state() == 1
-                })
-                && child()? == Some(id),
-            "Active session required"
-        );
+    fn observe_attachment(&mut self, current: Option<u32>, live: impl FnOnce(u32) -> bool) -> bool {
+        let active = self.work.active();
+        let connected = self.control.observe_attachment(current, |id| {
+            active.is_some_and(|flag| live(id) && flag.load(Ordering::Acquire))
+        });
+        if !connected && self.phase == Phase::Live {
+            self.invalidate();
+            self.phase = self.phase.fail();
+            self.error = Some("分身已断开，请重新接入。".into());
+        }
+        connected && self.phase == Phase::Live
+    }
+    fn require(&mut self, input: bool) -> Result<u32> {
+        let id = self.control.session().context("No session")?;
+        ensure!(self.phase == Phase::Live, "Active session required");
+        let current = child()?;
+        let connected = if self.control.attached() {
+            self.observe_attachment(current, bridge::session_active)
+        } else {
+            self.rdp.state() == 1 && current == Some(id)
+        };
+        ensure!(connected, "Active session required");
         ensure!(!input || !self.watch_mode(), "Watch mode");
         Ok(id)
     }
     fn watch_mode(&self) -> bool {
-        if self.attached {
-            !self.session.is_some_and(bridge::InputPermit::allowed)
-        } else {
-            self.cfg.session.watch_mode
-        }
+        self.control.watch_mode(self.cfg.session.watch_mode)
     }
-    fn warm(&mut self) {
-        self.ready = None;
-        self.input_permit = None;
-        if !self.attached
-            && self.phase == Phase::Live
-            && !self.cfg.session.watch_mode
-            && let Some(id) = self.session
+    fn apply_control(&mut self) {
+        let watch = self.cfg.session.watch_mode;
+        if self.phase == Phase::Live
+            && let Some(active) = self.work.active()
         {
-            self.input_permit = bridge::InputPermit::publish(id)
-                .map_err(|e| log(format!("附加控制端仅可查看 {e:#}")))
-                .ok();
-            self.ready = Some(bridge::prepare(
-                id,
-                self.epoch,
-                self.active.clone(),
-                self.mail.clone(),
-            ));
+            self.control
+                .owner(self.work.epoch(), watch, active, self.mail.clone());
+        }
+        unsafe {
+            EnableWindow(self.rdp.h, (!watch) as _);
         }
     }
     fn launch(&mut self, control: bool) -> Result<()> {
@@ -503,51 +497,62 @@ impl App {
         )
     }
     fn show_launch_list(&mut self) -> Result<()> {
-        use crate::launch_list::{self, Choice};
-        ensure!(!self.agent && elevated(), "请在桌面分身窗口操作。");
+        use crate::{launch_list, settings::LaunchList};
+        ensure!(!self.role.agent() && elevated(), "请在桌面分身窗口操作。");
         let session = self.require(true).ok();
         let can_run = session.is_some()
-            && !self.launching
+            && !self.dispatch.busy()
             && !self.batch.as_ref().is_some_and(|b| b.pending());
         let result =
             self.dialog(|app| launch_list::show(app.h, app.cfg.launch.items(), can_run))?;
-        let (items, run) = match result {
-            Choice::Cancel => return Ok(()),
-            Choice::Save(list) => (list, false),
-            Choice::Run(list) => (list, true),
-        };
-        if self.cfg.launch.launch_list.as_ref() != Some(&items) {
-            let mut next = self.cfg.clone();
-            next.launch.launch_list = Some(items.clone());
-            next.save()?;
-            self.cfg = next;
-            self.dirty = false;
-            self.refresh();
-        }
-        if !run {
+        let Some(items) = result.commit(|items| {
+            if !self.cfg.launch.launch_list.contains_exactly(items) {
+                let mut next = self.cfg.clone();
+                next.launch.launch_list = LaunchList::Saved(items.to_vec());
+                next.save()?;
+                self.cfg = next;
+                self.persistence = Persistence::Clean;
+                self.timer(Timer::Save, 0);
+                self.refresh();
+            }
+            Ok(())
+        })?
+        else {
             return Ok(());
-        }
+        };
         let id = self.require(true)?;
         ensure!(
             can_run && session == Some(id),
             "分身或启动状态已改变，请重新确认。"
         );
         let serial = self.last_launch.serial.wrapping_add(1);
-        let batch = crate::batch::Batch::start(&items, id, self.epoch, serial, self.mail.clone())?;
+        let key = LaunchId {
+            epoch: self.work.epoch(),
+            serial,
+        };
+        let batch = crate::batch::Batch::start(&items, id, key, self.mail.clone())?;
         self.last_launch = LastLaunch {
             serial,
             ..Default::default()
         };
         self.batch = Some(batch);
-        self.launching = true;
+        self.dispatch = Dispatch::Batch(key);
         self.show_batch_progress();
         Ok(())
     }
     fn show_batch_progress(&mut self) {
         if let Some(batch) = &self.batch {
             ui::update_launch(self.bar, batch.label());
-            self.timer(9, if batch.pending() { 0 } else { 18000 });
-            self.last_over = Instant::now();
+            self.timer(
+                Timer::Launch,
+                if batch.pending() {
+                    Badge::Persistent
+                } else {
+                    Badge::Batch
+                }
+                .timer(),
+            );
+            self.frame.reveal(Instant::now());
             self.toolbar();
         }
     }
@@ -572,7 +577,7 @@ impl App {
     ) -> Result<()> {
         let id = self.require(true)?;
         ensure!(
-            !self.agent && elevated(),
+            !self.role.agent() && elevated(),
             "无法从当前控制通道请求管理员授权。"
         );
         crate::quick_open::check(&file)?;
@@ -595,6 +600,10 @@ impl App {
         let prompt = format!(
             "要在当前分身中以管理员权限打开 {name} 吗？\n\n{file}{details}\n\n{why}\n仅授权这一次。"
         );
+        let permission = Approval {
+            session: id,
+            epoch: self.work.epoch(),
+        };
         let accepted = self.dialog(|app| unsafe {
             MessageBoxW(
                 app.h,
@@ -603,8 +612,7 @@ impl App {
                 MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
             ) == IDOK
         });
-        if accepted {
-            ensure!(self.require(true)? == id, "分身已改变，未启动。");
+        if permission.confirm(accepted, || Ok((self.require(true)?, self.work.epoch())))? {
             self.open_in(file, args, true, true, true, cwd)
         } else {
             self.announce("已取消本次启动".into());
@@ -613,6 +621,35 @@ impl App {
     }
     fn open_quick(&mut self, file: String) -> Result<()> {
         self.open_in(file, String::new(), false, true, true, None)
+    }
+    // Capture authority and worker ownership in the same UI turn. Returning
+    // to Watch can then revoke future work without invalidating this request.
+    fn begin_single(&mut self, id: u32, file: &str, history: QuickHistory) -> Result<SingleLaunch> {
+        ensure!(self.phase == Phase::Live && !self.dispatch.busy(), "busy");
+        let active = self.work.active().context("No active connection")?;
+        let attached = self.control.authorize_launch(id)?;
+        self.batch = None;
+        let serial = self.last_launch.serial.wrapping_add(1);
+        self.last_launch = LastLaunch {
+            serial,
+            requested: Some(Instant::now()),
+            file: file.to_owned(),
+            history,
+            ..Default::default()
+        };
+        let key = LaunchId {
+            epoch: self.work.epoch(),
+            serial,
+        };
+        let ready = self.control.ready();
+        self.dispatch = Dispatch::Single(key);
+        self.launch_status(LaunchState::Starting);
+        Ok(SingleLaunch {
+            key,
+            active,
+            ready,
+            attached,
+        })
     }
     fn open_in(
         &mut self,
@@ -628,34 +665,27 @@ impl App {
             !admin || elevated(),
             "当前为普通权限，请取消目标的管理员选项或以管理员身份重新运行 DesktopTwin.exe。"
         );
-        if interactive && self.launching && self.last_launch.file.eq_ignore_ascii_case(&file) {
-            return Ok(());
-        }
-        ensure!(!self.launching, "正在处理上一次启动请求，请稍后再试");
-        if self.last_launch.pending(&file) {
-            if interactive {
+        match self
+            .last_launch
+            .admit(&file, self.dispatch.busy(), interactive)
+        {
+            Admission::Ignored => return Ok(()),
+            Admission::Busy => bail!("正在处理上一次启动请求，请稍后再试"),
+            Admission::ShowPrevious => {
                 ui::update_launch(self.bar, self.last_launch.label());
                 return Ok(());
             }
-            bail!("该程序正在等待窗口出现，未重复启动")
+            Admission::Duplicate => bail!("该程序正在等待窗口出现，未重复启动"),
+            Admission::Start => {}
         }
-        self.batch = None;
-        let serial = self.last_launch.serial.wrapping_add(1);
-        self.last_launch = LastLaunch {
-            serial,
-            requested: Some(Instant::now()),
-            file: file.clone(),
-            remember: interactive && !admin && args.is_empty(),
-            ..Default::default()
-        };
-        let active = self.active.clone();
-        let epoch = self.epoch;
+        let SingleLaunch {
+            key,
+            active,
+            ready,
+            attached,
+        } = self.begin_single(id, &file, QuickHistory::new(interactive, admin, &args))?;
         let m = self.mail.clone();
-        let ready = self.ready.clone();
-        let attached = self.attached;
-        let background = self.agent;
-        self.launching = true;
-        self.launch_status("starting");
+        let background = self.role.agent();
         thread::spawn(move || {
             let start = Instant::now();
             let options = bridge::LaunchOptions {
@@ -669,26 +699,26 @@ impl App {
             drop(ready);
             let elapsed = start.elapsed().as_millis() as u64;
             m.post(match r {
-                Ok(bridge::Started::Focused(pid)) => Event::Launched(epoch, pid, elapsed, true),
-                Ok(bridge::Started::Rejected(reason)) => Event::LaunchFailed(epoch, reason),
+                Ok(bridge::Started::Focused(pid)) => Event::Launched(key, pid, elapsed, true),
+                Ok(bridge::Started::Rejected(reason)) => Event::LaunchFailed(key, reason),
                 Ok(bridge::Started::Process(pid, watch)) => {
-                    m.post(Event::Launched(epoch, pid, elapsed, false));
+                    m.post(Event::Launched(key, pid, elapsed, false));
                     if let Some(watch) = watch {
                         watch.track(&active, |state, _| {
-                            m.post(Event::LaunchUpdate(epoch, serial, pid, state))
+                            m.post(Event::LaunchUpdate(key, pid, state))
                         });
                     }
                     return;
                 }
                 Ok(bridge::Started::Elevation(code)) if (interactive || background) && !admin => {
-                    Event::NeedsApproval(epoch, file, args, code)
+                    Event::NeedsApproval(key, file, args, code)
                 }
                 Ok(bridge::Started::Elevation(code)) => Event::LaunchFailed(
-                    epoch,
+                    key,
                     format!("Windows 拒绝创建进程（{code}），请检查目标程序权限和分身兼容性。"),
                 ),
                 Err(e) => Event::LaunchFailed(
-                    epoch,
+                    key,
                     format!(
                         "{}启动失败（{elapsed} ms） · {e:#}",
                         if admin { "管理员" } else { "普通" }
@@ -698,94 +728,82 @@ impl App {
         });
         Ok(())
     }
-    fn shutdown(&mut self, disable: bool, confirmed: Option<Option<u32>>) -> Result<()> {
-        ensure!(!self.attached, "Attached agents cannot log off a desktop");
+    fn shutdown(&mut self, kind: CloseKind, confirmed: Option<Option<u32>>) -> Result<()> {
+        self.diagnostics.ensure_no_repair()?;
+        let disable = kind == CloseKind::Disable;
+        ensure!(
+            !self.control.attached(),
+            "Attached agents cannot log off a desktop"
+        );
         ensure!(!disable || elevated(), "更改系统子会话设置需要管理员权限。");
-        ensure!(self.phase != Phase::Closing);
+        ensure!(!self.phase.closing());
         let id = child()?;
         if let Some(expected) = confirmed {
             ensure!(expected == id, "Session changed")
-        } else if (id.is_some() || disable || self.phase == Phase::Connecting)
-            && !confirm(
-                self.h,
-                &if disable {
-                    format!(
-                        "关闭系统 Child Sessions？\n{}",
-                        tr("Main.ConfirmClose.Message")
-                    )
-                } else {
+        } else if (id.is_some() || disable || self.phase.connecting())
+            && !self.ask(&if disable {
+                format!(
+                    "关闭系统 Child Sessions？\n{}",
                     tr("Main.ConfirmClose.Message")
-                },
-            )
+                )
+            } else {
+                tr("Main.ConfirmClose.Message")
+            })
         {
             return Ok(());
         }
         ensure!(child()? == id, "会话已改变，请重新确认");
         self.position();
         if let Err(e) = self.save()
-            && (self.agent || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")))
+            && (self.role.agent() || !self.ask(&format!("{e:#}\n不保存设置并退出？")))
         {
             return Err(e);
         }
+        self.diagnostics.prepare_close()?;
         self.invalidate();
-        self.disable = disable;
-        self.phase = Phase::Closing;
-        self.closing_id = id;
+        let close = Close { kind, session: id };
+        self.phase = Phase::Closing(close);
         self.rdp.disconnect();
         self.announce(id.map_or_else(
             || tr("Main.Status.Closing"),
             |session| tr("Main.Status.Closing.LoggingOff").replace("{0}", &session.to_string()),
         ));
-        let epoch = self.epoch;
+        let epoch = self.work.epoch();
         let m = self.mail.clone();
-        self.timer(7, 15000);
+        let started = Instant::now();
+        self.timer(Timer::Logoff, crate::lifecycle::LOGOFF_TIMEOUT);
         thread::spawn(move || {
-            let r = (|| -> Result<()> {
-                if let Some(id) = id {
-                    ensure!(child()? == Some(id), "分身已改变");
-                    unsafe { yes(WTSLogoffSession(null_mut(), id, 0))? }
-                    if disable {
-                        let start = Instant::now();
-                        while child()? == Some(id) {
-                            ensure!(start.elapsed() < ms(12000), "注销未完成");
-                            pause(100)
-                        }
-                    }
-                }
-                if disable {
-                    ensure!(child()?.is_none());
-                    unsafe { yes(WTSEnableChildSessions(0))? }
-                }
-                Ok(())
-            })();
-            m.post(Event::Logoff(epoch, r.map_err(|e| e.to_string())))
+            let result = close.execute(
+                child,
+                |id| unsafe { yes(WTSLogoffSession(null_mut(), id, 0)) },
+                || unsafe { yes(WTSEnableChildSessions(0)) },
+                || started.elapsed(),
+                || pause(100),
+            );
+            m.post(Event::Logoff(epoch, result))
         });
         Ok(())
     }
     fn fullscreen(&mut self) {
         unsafe {
-            if !self.full {
+            if let Some(previous) = self.frame.leave() {
+                self.timer(Timer::Toolbar, 0);
+                SetWindowLongPtrW(
+                    self.h,
+                    GWL_STYLE,
+                    (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as _,
+                );
+                position(self.h, fit(previous));
+            } else {
                 self.position();
-                self.prev = rect(self.h);
-                self.full = true;
+                self.frame.enter(rect(self.h), Instant::now());
                 SetWindowLongPtrW(
                     self.h,
                     GWL_STYLE,
                     (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as _,
                 );
                 position(self.h, monitor(self.h, true));
-                self.shown = true;
-                self.last_over = Instant::now();
-                self.toolbar()
-            } else {
-                self.full = false;
-                self.timer(5, 0);
-                SetWindowLongPtrW(
-                    self.h,
-                    GWL_STYLE,
-                    (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as _,
-                );
-                position(self.h, fit(self.prev))
+                self.toolbar();
             }
             SetWindowPos(
                 self.h,
@@ -801,49 +819,56 @@ impl App {
         }
     }
     fn toolbar(&mut self) {
-        self.timer(5, 0);
-        if !self.full {
+        let foreground = self.focus();
+        let Frame::Full { toolbar, .. } = &mut self.frame else {
             return;
-        }
-        let mut visible = self.focus();
-        if visible && !self.cfg.window.fullscreen_bar_pinned {
-            let p = agent::cursor();
-            let r = rect(self.h);
-            if p.x >= r.left
-                && p.x < r.right
-                && p.y >= r.top
-                && p.y - r.top
-                    <= if self.shown {
-                        dpi(self.h, 50)
-                    } else {
-                        dpi(self.h, 6)
-                    }
-            {
-                self.last_over = Instant::now()
-            }
-            visible = self.last_over.elapsed() < ms(6000);
-            self.timer(5, 150);
-        }
-        if self.shown != visible {
-            self.shown = visible;
+        };
+        let update = toolbar.sample(
+            Instant::now(),
+            foreground,
+            self.cfg.window.fullscreen_bar_pinned,
+            |height| {
+                let p = agent::cursor();
+                let r = rect(self.h);
+                p.x >= r.left && p.x < r.right && p.y >= r.top && p.y - r.top <= dpi(self.h, height)
+            },
+        );
+        self.timer(Timer::Toolbar, update.delay);
+        if update.changed {
             self.layout()
         }
     }
-    fn show(&mut self) {
-        unsafe {
-            ShowWindow(self.h, SW_RESTORE);
-            position(
-                self.h,
-                if self.full {
-                    monitor(self.h, true)
-                } else {
-                    fit(rect(self.h))
-                },
-            );
-            SetForegroundWindow(self.h);
-            self.layout();
-            self.toolbar();
+    fn present(&mut self, request: Request) {
+        match request {
+            Request::Hide | Request::Minimize => {
+                self.position();
+                self.release();
+                unsafe {
+                    ShowWindow(
+                        self.h,
+                        if matches!(request, Request::Minimize) {
+                            SW_MINIMIZE
+                        } else {
+                            SW_HIDE
+                        },
+                    );
+                }
+            }
+            Request::Activate => unsafe {
+                ShowWindow(self.h, SW_RESTORE);
+                position(
+                    self.h,
+                    if self.frame.full() {
+                        monitor(self.h, true)
+                    } else {
+                        fit(rect(self.h))
+                    },
+                );
+                SetForegroundWindow(self.h);
+                self.layout();
+            },
         }
+        self.toolbar();
     }
     fn pin_top(&self) {
         unsafe {
@@ -863,17 +888,26 @@ impl App {
         }
     }
     fn action(&mut self, id: u32, tray: bool) -> Result<()> {
-        if self.phase == Phase::Closing {
+        if self.phase.closing() {
             return Ok(());
         }
         // Hidden clients exit only through a session-bound pipe acknowledgement.
-        if self.agent {
+        if self.role.agent() {
             return Ok(());
         }
         let mut reconnect = false;
         match id {
             0 => return Ok(()),
-            CLOSE | DISABLE => return self.shutdown(id == DISABLE, None),
+            CLOSE | DISABLE => {
+                return self.shutdown(
+                    if id == DISABLE {
+                        CloseKind::Disable
+                    } else {
+                        CloseKind::Exit
+                    },
+                    None,
+                );
+            }
             MENU => {
                 let result = self.dialog(|app| {
                     menu(
@@ -882,30 +916,24 @@ impl App {
                         &app.cfg,
                         tray,
                         app.phase == Phase::Live,
-                        app.full,
+                        app.frame.full(),
                     )
                 });
                 return self
                     .action(result, false)
                     .with_context(|| crate::issue::action(result));
             }
-            SHOW => self.show(),
+            SHOW => self.present(Request::Activate),
             START => {
                 if let Err(e) = self.connect(false, false) {
                     self.fail(format!("{e:#}"))
                 }
             }
-            HIDE | MIN => {
-                self.position();
-                self.release();
-                unsafe {
-                    ShowWindow(self.h, if id == MIN { SW_MINIMIZE } else { SW_HIDE });
-                }
-                self.toolbar()
-            }
+            HIDE => self.present(Request::Hide),
+            MIN => self.present(Request::Minimize),
             MAX => {
-                if !self.full {
-                    self.show()
+                if !self.frame.full() {
+                    self.present(Request::Activate)
                 }
                 self.fullscreen()
             }
@@ -915,11 +943,11 @@ impl App {
                 self.mark()
             }
             SMALL => {
-                if self.full {
+                if self.frame.full() {
                     self.fullscreen()
                 }
                 self.position();
-                self.cfg.window.small_window_mode ^= true;
+                self.cfg.window.small_window_mode = self.frame.toggle_size();
                 reset(self.h, &self.cfg);
                 self.mark()
             }
@@ -938,16 +966,15 @@ impl App {
             }
             WATCH => {
                 self.cfg.session.watch_mode ^= true;
-                if self.cfg.session.watch_mode && self.batch.take().is_some() {
-                    self.launching = false;
-                    self.timer(9, 0);
-                    ui::update_launch(self.bar, String::new());
+                if self.cfg.session.watch_mode {
+                    self.dispatch.watch();
+                    if self.batch.take().is_some() {
+                        self.timer(Timer::Launch, 0);
+                        ui::update_launch(self.bar, String::new());
+                    }
                 }
-                unsafe {
-                    EnableWindow(self.rdp.h, (!self.cfg.session.watch_mode) as _);
-                }
+                self.apply_control();
                 self.poll();
-                self.warm();
                 self.mark()
             }
             TASK | DESK => {
@@ -980,14 +1007,16 @@ impl App {
                     let mut value = format!("{a} x {b}");
                     let mut hint = Session::range_text("Resolution.Range");
                     loop {
-                        let (ans, input) = prompt(
-                            self.h,
-                            &tr("Resolution.Title"),
-                            &hint,
-                            &value,
-                            false,
-                            &[&tr("Common.Apply")],
-                        );
+                        let (ans, input) = self.dialog(|app| {
+                            prompt(
+                                app.h,
+                                &tr("Resolution.Title"),
+                                &hint,
+                                &value,
+                                false,
+                                &[&tr("Common.Apply")],
+                            )
+                        });
                         if ans != 1 {
                             return Ok(());
                         }
@@ -1009,71 +1038,60 @@ impl App {
                 }
             }
             SET | 200..=207 => {
-                self.release();
-                let file = if id == SET {
-                    choose(self.h).map(|p| p.to_string_lossy().into_owned())
-                } else {
-                    self.cfg
-                        .launch
-                        .recent_targets
-                        .get(id as usize - 200)
-                        .cloned()
-                };
+                let file = self.dialog(|app| {
+                    if id == SET {
+                        choose(app.h).map(|p| p.to_string_lossy().into_owned())
+                    } else {
+                        app.cfg
+                            .launch
+                            .recent_targets
+                            .get(id as usize - 200)
+                            .cloned()
+                    }
+                });
                 if let Some(file) = file {
                     self.cfg.launch.select(file, String::new());
                     self.mark()
                 }
-                self.poll()
             }
             ARGS => {
-                let l = &mut self.cfg.launch;
-                let p = l.target_path.clone().context("No target")?;
-                let (answer, s) = prompt(
-                    self.h,
-                    "启动参数",
-                    &p,
-                    &l.target_arguments,
-                    false,
-                    &["保存"],
-                );
+                let p = self.cfg.launch.target_path.clone().context("No target")?;
+                let (answer, s) = self.dialog(|app| {
+                    prompt(
+                        app.h,
+                        "启动参数",
+                        &p,
+                        &app.cfg.launch.target_arguments,
+                        false,
+                        &["保存"],
+                    )
+                });
                 if answer == 1 {
-                    l.select(p, s);
+                    self.cfg.launch.select(p, s);
                     self.mark()
                 }
             }
             ADMIN => {
-                let l = &mut self.cfg.launch;
-                l.run_as_administrator ^= true;
-                l.elevated_auto_launch_consent = None;
-                if l.run_as_administrator {
-                    l.auto_launch_on_connect = false
-                }
+                self.cfg.launch.toggle_admin();
                 self.mark()
             }
             AUTO => {
-                let l = &mut self.cfg.launch;
-                if !l.auto_launch_on_connect && l.run_as_administrator {
-                    if l.target_path.is_none() {
-                        info(self.h, &tr("Startup.NeedTarget.Message"));
+                use crate::settings::AutoChange;
+                let change = self.cfg.launch.auto_change();
+                let confirmed = match &change {
+                    AutoChange::ChooseTarget => {
+                        self.dialog(|app| info(app.h, &tr("Startup.NeedTarget.Message")));
                         return Ok(());
                     }
-                    if !confirm(
-                        self.h,
-                        &format!(
-                            "允许以管理员权限自动启动？\n{}\n{}",
-                            l.target_path.as_deref().unwrap_or(""),
-                            l.target_arguments
-                        ),
-                    ) {
-                        return Ok(());
+                    AutoChange::Confirm { path, args } => {
+                        self.ask(&format!("允许以管理员权限自动启动？\n{path}\n{args}"))
                     }
-                    l.authorize()?
-                } else {
-                    l.elevated_auto_launch_consent = None
+                    AutoChange::EnableStandard | AutoChange::Disable => false,
+                };
+                if self.cfg.launch.apply_auto(change, confirmed)? {
+                    self.mark();
+                    self.save()?
                 }
-                l.auto_launch_on_connect ^= true;
-                self.mark();
-                self.save()?
             }
             LAUNCH_LIST => self.show_launch_list()?,
             QUICK | QUICK_ADMIN => self.select_once(id == QUICK_ADMIN)?,
@@ -1084,7 +1102,7 @@ impl App {
             }
             CLEAR_RECENTS => {
                 self.cfg.launch.quick_targets.clear();
-                self.last_launch.remember = false;
+                self.last_launch.history = QuickHistory::Cleared;
                 self.mark();
             }
             QUICK_FIRST..=QUICK_LAST => {
@@ -1104,7 +1122,9 @@ impl App {
                     self.dialog(|app| {
                         prompt(app.h, "启动清单 · 结果", &label, &details, true, &[])
                     });
-                } else if self.last_launch.state == "hypAdmin" && !self.cfg.session.watch_mode {
+                } else if self.last_launch.state == LaunchState::HypAdmin
+                    && !self.cfg.session.watch_mode
+                {
                     let id = self.require(true)?;
                     if self.ask(&format!(
                         "{}\n\n要请求 Windows 授权，在当前分身启动一次 HoYoPlay 吗？不传递额外参数。",
@@ -1118,7 +1138,7 @@ impl App {
                 }
             }
             DROP_EXE => {
-                if let Some(file) = ui::take_drop() {
+                if let Some(file) = ui::take_drop(self.h) {
                     self.require(true)?;
                     crate::quick_open::check(&file)?;
                     if self.ask(&format!("在分身中打开此程序？\n\n{file}")) {
@@ -1130,7 +1150,8 @@ impl App {
                 self.cfg.window.hide_live_fps ^= true;
                 self.meter.reset();
                 if !self.cfg.window.hide_live_fps && self.phase == Phase::Live {
-                    self.meter.start(self.require(false)?, self.mail.clone());
+                    let session = self.require(false)?;
+                    self.meter.start(session, self.mail.clone());
                 }
                 self.mark();
             }
@@ -1145,11 +1166,7 @@ impl App {
                 })?;
             }
             LAST_ISSUE => {
-                let report = self
-                    .last_issue
-                    .clone()
-                    .or_else(crate::issue::previous)
-                    .unwrap_or_else(|| "暂无错误记录。".to_owned());
+                let report = self.last_issue.report();
                 if self.ask(&format!("{report}\n\n要复制这份错误信息吗？")) {
                     clipboard(self.h, &report)?
                 }
@@ -1166,7 +1183,8 @@ impl App {
             }
             DIAG | RECHECK | COPY | FEED => {
                 self.release();
-                crate::diag::request(self.mail.clone(), id);
+                self.diagnostics
+                    .request(self.mail.clone(), crate::diag::Job::Check(id))?;
                 self.announce(tr("Diag.Checking"));
             }
             _ => {}
@@ -1175,7 +1193,7 @@ impl App {
             self.mark();
             if matches!(
                 self.phase,
-                Phase::Live | Phase::Connecting | Phase::Wait | Phase::Drain
+                Phase::Live | Phase::Connecting(_) | Phase::Wait(_) | Phase::Drain(_)
             ) && let Err(e) = self.connect(true, false)
             {
                 self.fail(format!("{e:#}"))
@@ -1187,52 +1205,32 @@ impl App {
 
     fn state(&mut self) -> Result<Json> {
         let id = child()?;
-        if self.reported != id || self.token.is_empty() {
-            self.reported = id;
-            self.token = nonce()
-        }
-        let connected = if self.attached {
-            let live = self.session == id && id.is_some_and(bridge::session_active);
-            if !live && self.phase == Phase::Live {
-                self.active.store(false, Ordering::Release);
-                self.agent_peer = Arc::new(Mutex::new(None));
-                self.phase = Phase::Failure;
-                self.error = Some("分身已断开，请重新接入。".into());
-            }
-            (live && self.phase == Phase::Live) as i32
+        let connected = if self.control.attached() {
+            self.observe_attachment(id, bridge::session_active) as i32
         } else {
             self.rdp.state()
         };
-        let logged =
-            self.phase == Phase::Live && id.is_some() && id == self.session && connected == 1;
-        let status = match self.phase {
-            Phase::Closing => "closing",
-            Phase::Failure => "error",
-            Phase::Idle => "idle",
-            Phase::Live if logged => "ready",
-            Phase::Live => "error",
-            _ => "connecting",
-        };
-        let ready = self
-            .agent_peer
-            .try_lock()
-            .ok()
-            .is_some_and(|p| p.as_ref().is_some_and(|p| p.process.alive()));
+        let logged = self.phase == Phase::Live
+            && id.is_some()
+            && id == self.control.session()
+            && connected == 1;
+        let status = self.phase.public(logged);
+        let ready = self.agent_peer.ready(id);
         let mut state = json!({
             "processId":pid(), "status":status, "error":self.error, "sessionId":id,
             "connected":connected, "loggedIn":logged, "watchMode":self.watch_mode(),
-            "settingsProtected":self.cfg.protected, "receiverReady":ready,
+            "settingsProtected":self.cfg.protected(), "receiverReady":ready,
             "launch":self.last_launch.snapshot()
         });
-        if self.agent {
-            state["attached"] = json!(self.attached);
-            state["canLogoff"] = json!(self.can_logoff(id));
-            state["exitToken"] = json!(self.token);
+        if self.role.agent() {
+            state["attached"] = json!(self.control.attached());
+            state["canLogoff"] = json!(self.control.can_logoff(id));
+            state["exitToken"] = json!(self.snapshot.observe(id));
             return Ok(state);
         }
         let f = unsafe { GetFocus() };
         let v = self.rdp.h;
-        let (x, y) = self.rdp.reported.unwrap_or(self.cfg.session.size());
+        let (x, y) = self.rdp.desktop.current(self.cfg.session.size());
         state["exitToken"] = json!("");
         state["foreground"] = json!(self.focus());
         state["window"] = agent::bounds(rect(self.h));
@@ -1241,18 +1239,10 @@ impl App {
         state["relativeRequested"] = json!(self.cfg.session.relative_mouse_mode);
         state["nativeAbsoluteResetAccepted"] = json!(self.rdp.abs);
         state["ignoreServerGeneratedMouseMoves"] = json!(self.rdp.ignore_server_moves);
-        state["sessionInput"] = self.input.as_ref().map(Input::status).unwrap_or_else(|| {
-            json!({
-                "ready":false, "captured":false, "capturePolling":false, "rawMoves":0,
-                "nativeClicks":0, "nativeKeys":0, "failure":null, "status":null
-            })
-        });
+        state["sessionInput"] = self.input.status();
         state["inputFocused"] = json!(f == v || unsafe { IsChild(v, f) != 0 });
         state["cursor"] = agent::cursor_state();
         Ok(state)
-    }
-    fn can_logoff(&self, id: Option<u32>) -> bool {
-        !self.attached && self.connection_lock.is_some() && id.is_some() && self.session == id
     }
     fn request(
         &mut self,
@@ -1266,14 +1256,16 @@ impl App {
             return self.state().map(Some);
         }
         ensure!(
-            unsafe { IsWindowEnabled(self.h) != 0 } && self.phase != Phase::Closing,
+            self.interaction
+                .available(unsafe { IsWindowEnabled(self.h) != 0 })
+                && !self.phase.closing(),
             "busy"
         );
         match cmd.as_str() {
             "game_status" => return crate::game_status::inspect(self.require(false)?).map(Some),
             "fps" => {
                 let id = self.require(false)?;
-                let active = self.active.clone();
+                let active = self.work.active().context("No active connection")?;
                 thread::spawn(move || {
                     let v = fps::one(id).and_then(|v| {
                         ensure!(active.load(Ordering::Acquire), "session changed");
@@ -1283,25 +1275,24 @@ impl App {
                 });
                 return Ok(None);
             }
-            "attach" if self.agent => {
+            "attach" if self.role.agent() => {
                 ensure!(
-                    self.phase == Phase::Idle && !self.attached && !elevated(),
+                    self.phase == Phase::Idle && !self.control.attached() && !elevated(),
                     "Open a new standard agent to attach"
                 );
                 let id = child()?.context("No active child desktop")?;
                 ensure!(bridge::session_active(id), "Child desktop is disconnected");
                 ensure!(
-                    id != session(pid())? && Some(id) == self.reported,
+                    id != session(pid())? && self.snapshot.saw(id),
                     "Read state before attaching"
                 );
-                self.session = Some(id);
-                self.attached = true;
+                self.control.attach(id)?;
                 self.phase = Phase::Live;
-                self.active = Arc::new(AtomicBool::new(true));
-                self.token.clear();
+                self.work.start();
+                self.snapshot = Snapshot::Unread;
                 return self.state().map(Some);
             }
-            "inspect_item" | "open_item" if self.agent => {
+            "inspect_item" | "open_item" if self.role.agent() => {
                 let launch = cmd == "open_item";
                 let id = self.require(launch)?;
                 ensure!(
@@ -1336,8 +1327,8 @@ impl App {
                 ));
             }
             "connect" => {
-                if self.agent {
-                    ensure!(!self.attached, "Already attached");
+                if self.role.agent() {
+                    ensure!(!self.control.attached(), "Already attached");
                     if let Err(e) = self.connect(false, q["enablechildsessions"] == true) {
                         self.fail(format!("{e:#}"));
                         return Err(e);
@@ -1348,13 +1339,13 @@ impl App {
                     }
                 }
             }
-            "exit" if self.agent => {
+            "exit" if self.role.agent() => {
                 let id = child()?;
                 ensure!(
-                    !self.token.is_empty()
-                        && q["exittoken"] == self.token
-                        && self.reported == id
-                        && self.can_logoff(id) == (q["logoff"] == true),
+                    self.snapshot.accepts(
+                        &ExitIntent::from_request(&q, id),
+                        self.control.can_logoff(id)
+                    ),
                     "Read state and confirm the current session before exit."
                 );
                 return Ok(Some(
@@ -1362,12 +1353,12 @@ impl App {
                 ));
             }
             "launch_target" => {
-                if !self.agent {
+                if !self.role.agent() {
                     self.require_focus()?
                 }
                 self.launch(true)?
             }
-            _ if self.agent => {
+            _ if self.role.agent() => {
                 ensure!(
                     matches!(
                         cmd.as_str(),
@@ -1385,55 +1376,24 @@ impl App {
                 );
                 let input = !matches!(cmd.as_str(), "screenshot" | "windows");
                 let id = self.require(input)?;
-                let attached = self.attached;
+                let attached = self.control.attached();
                 let cell = self.agent_peer.clone();
-                let active = self.active.clone();
+                let active = self.work.active().context("No active connection")?;
                 thread::spawn(move || {
-                    let r = (|| -> Result<Json> {
-                        let mut connection = cell.lock().unwrap();
-                        if !connection
-                            .as_ref()
-                            .is_some_and(|p| p.process.alive() && p.session == id)
-                        {
-                            *connection = Some(bridge::launch(id, "agent", false, &active)?)
-                        }
-                        ensure!(
-                            active.load(Ordering::Acquire)
-                                && child()? == Some(id)
-                                && (!attached
-                                    || (bridge::session_active(id)
-                                        && (!input || bridge::InputPermit::allowed(id))))
-                                && Instant::now() < until,
-                            "session or control mode changed"
-                        );
-                        let p = &mut connection.as_mut().unwrap().pipe;
-                        let response = p
-                            .send(&q, until)
-                            .and_then(|_| p.recv(128 * 1024 * 1024, Some(until)));
-                        if response.is_err() {
-                            *connection = None
-                        }
-                        let mut r = response?;
-                        ensure!(
-                            active.load(Ordering::Acquire)
-                                && child()? == Some(id)
-                                && r["ok"] == true,
-                            "{}",
-                            fstr(&r, "error")
-                        );
-                        Ok(r["result"].take())
-                    })();
+                    let r = cell.request(id, &active, attached, input, until, &q);
                     let _ = tx.send(r.map_err(|e| format!("{e:#}")));
                 });
                 return Ok(None);
             }
             "focus" => {
-                self.show();
+                self.present(Request::Activate);
                 return Ok(Some(json!({"focused":self.focus()&&self.rdp.focus()})));
             }
             "resize" => {
                 let (wi, he) = (number(&q, "width", 0), number(&q, "height", 0));
-                ensure!(!self.full && (415..=7680).contains(&wi) && (120..=4320).contains(&he));
+                ensure!(
+                    !self.frame.full() && (415..=7680).contains(&wi) && (120..=4320).contains(&he)
+                );
                 let mut r = rect(self.h);
                 r.right = r.left + dpi(self.h, wi);
                 r.bottom = r.top + dpi(self.h, he);
@@ -1462,7 +1422,7 @@ impl App {
                             if self
                                 .input
                                 .as_ref()
-                                .is_some_and(|i| !i.captured && i.visible_cursor())
+                                .is_some_and(|i| !i.captured() && i.visible_cursor())
                             {
                                 break;
                             }
@@ -1517,11 +1477,9 @@ impl App {
                     }
                     "mouse" => {
                         ensure!(x.unsigned_abs() <= 500 && y.unsigned_abs() <= 500);
-                        if !self
-                            .input
-                            .as_ref()
-                            .is_some_and(|i| i.captured && i.send(Packet(1, x, y)))
-                        {
+                        if let Some(i) = self.input.as_mut().filter(|i| i.captured()) {
+                            ensure!(i.send(Packet(1, x, y)), "Input channel closed");
+                        } else {
                             let at = agent::cursor();
                             ensure!(unsafe { PtInRect(&r, at) != 0 });
                             send(&[agent::mouse(
@@ -1564,7 +1522,7 @@ impl App {
                     }
                     "click" => {
                         ensure!(x >= 0 && x < r.right - r.left && y >= 0 && y < r.bottom - r.top);
-                        if let Some(i) = self.input.as_ref().filter(|i| i.captured) {
+                        if let Some(i) = self.input.as_mut().filter(|i| i.captured()) {
                             ensure!(
                                 i.send(Packet(2, 1, 1)) && i.send(Packet(2, 1, 0)),
                                 "Input channel closed"
@@ -1625,7 +1583,7 @@ impl App {
             thread::sleep(remember.min(ms(12)))
         }
     }
-    fn require_focus(&self) -> Result<()> {
+    fn require_focus(&mut self) -> Result<()> {
         self.require(true)?;
         let f = unsafe { GetFocus() };
         ensure!(
@@ -1635,73 +1593,87 @@ impl App {
         );
         Ok(())
     }
-    fn accepts_desktop_event(&self, epoch: u64, id: u32) -> bool {
-        epoch == self.epoch
-            && self.session == Some(id)
-            && self.phase == Phase::Live
-            && !self.cfg.session.watch_mode
-            && !self.attached
+    fn accepts_desktop_event(&self, source: DesktopSource) -> bool {
+        self.phase == Phase::Live
+            && self.control.session() == Some(source.session)
+            && source.epoch == self.work.epoch()
+            && self.control.accepts(source)
+    }
+    fn finish_single(&mut self, id: LaunchId) -> bool {
+        id.epoch == self.work.epoch()
+            && id.serial == self.last_launch.serial
+            && self.dispatch.finish(Dispatch::Single(id))
     }
     fn event(&mut self, e: Event) -> Result<()> {
+        if self.process == Process::ExitRequested {
+            return Ok(());
+        }
         match e {
+            Event::Timer(key) => {
+                if let Some(timer) = timers::consume(self.h, key) {
+                    self.tick(timer)?;
+                }
+            }
             Event::Reply(q, tx, t) => {
                 let r = self.request(q, tx.clone(), t);
                 if !matches!(r, Ok(None)) {
                     let _ = tx.send(r.map(|x| x.unwrap()).map_err(|e| format!("{e:#}")));
                 }
             }
-            Event::Exit(tok, id) => {
-                if !tok.is_empty() && self.token == tok && self.reported == id {
-                    if !self.can_logoff(id) {
-                        self.quit = true
+            Event::Exit(intent) => {
+                if self.snapshot.confirm(&intent, &self.control, child) {
+                    if intent.logoff {
+                        self.shutdown(CloseKind::Exit, Some(intent.session))?
                     } else {
-                        self.shutdown(false, Some(id))?
+                        self.process = Process::ExitRequested
                     }
                 }
             }
-            Event::ListProgress(epoch, serial, i, progress) if epoch == self.epoch => {
-                if let Some(batch) = self.batch.as_mut().filter(|b| b.serial == serial) {
-                    batch.update(i, progress);
+            Event::ListProgress(key, i, progress) if key.epoch == self.work.epoch() => {
+                if let Some(batch) = self.batch.as_mut().filter(|b| b.key == key)
+                    && batch.update(i, progress)
+                {
                     self.show_batch_progress();
                 }
             }
-            Event::ListDispatched(epoch, serial)
-                if epoch == self.epoch
-                    && self.batch.as_ref().is_some_and(|b| b.serial == serial) =>
+            Event::ListDispatched(key)
+                if key.epoch == self.work.epoch()
+                    && self.batch.as_ref().is_some_and(|b| b.key == key)
+                    && self.dispatch.finish(Dispatch::Batch(key)) =>
             {
-                self.launching = false;
                 self.show_batch_progress();
             }
             Event::Rate(serial, sample)
                 if self.phase == Phase::Live
-                    && serial == self.meter.serial
-                    && !self.agent
+                    && !self.role.agent()
                     && !self.cfg.window.hide_live_fps =>
             {
-                ui::update_rate(self.bar, self.meter.accept(sample));
+                if let Some(rate) = self.meter.accept(serial, sample) {
+                    ui::update_rate(self.bar, rate);
+                }
             }
-            Event::DesktopOpen(n, id, file, args, cwd) if self.accepts_desktop_event(n, id) => {
-                if self.agent {
+            Event::DesktopOpen(source, file, args, cwd) if self.accepts_desktop_event(source) => {
+                if self.role.agent() {
                     // Background clients may report a pending approval, never grant it.
-                    if !self.launching {
+                    if !self.dispatch.busy() {
                         self.last_launch = LastLaunch {
                             file,
                             serial: self.last_launch.serial.wrapping_add(1),
                             ..Default::default()
                         };
-                        self.launch_status("approvalRequired");
+                        self.launch_status(LaunchState::ApprovalRequired);
                     }
-                } else if self.launching {
+                } else if self.dispatch.busy() {
                     self.announce("正在处理上一次启动请求，本次双击未启动。".into());
                 } else {
                     log("桌面双击 · 等待用户确认");
                     self.approve(file, args, Some(cwd), "此程序或快捷方式要求管理员权限。")?;
                 }
             }
-            Event::LaunchHint(n, id, file, elevation)
-                if self.accepts_desktop_event(n, id)
-                    && !self.agent
-                    && !self.launching
+            Event::LaunchHint(source, file, elevation)
+                if self.accepts_desktop_event(source)
+                    && !self.role.agent()
+                    && !self.dispatch.busy()
                     && self.focus() =>
             {
                 self.require(true)?;
@@ -1721,25 +1693,22 @@ impl App {
                     self.open_quick(file)?;
                 }
             }
-            Event::NeedsApproval(n, file, args, code) if n == self.epoch => {
-                self.launching = false;
+            Event::NeedsApproval(key, file, args, code) if self.finish_single(key) => {
                 self.last_launch.detail = format!("Windows 要求提升权限（{code}）。");
-                self.launch_status("approvalRequired");
-                if self.phase == Phase::Live && !self.cfg.session.watch_mode && !self.agent {
+                self.launch_status(LaunchState::ApprovalRequired);
+                if self.phase == Phase::Live && !self.watch_mode() && !self.role.agent() {
                     self.approve(file, args, None, "Windows 要求提升权限（740）。")?;
                 }
             }
-            Event::LaunchFailed(n, s) if n == self.epoch => {
-                self.launching = false;
+            Event::LaunchFailed(key, s) if self.finish_single(key) => {
                 self.remember(&s);
                 if s.contains("BetterGI 已以普通权限运行") {
                     self.dialog(|app| info(app.h, &s))
                 }
                 self.last_launch.detail = s;
-                self.launch_status("failed");
+                self.launch_status(LaunchState::Failed);
             }
-            Event::Launched(n, pid, elapsed, focused) if n == self.epoch => {
-                self.launching = false;
+            Event::Launched(key, pid, elapsed, focused) if self.finish_single(key) => {
                 self.last_launch.pid = pid;
                 self.last_launch.detail = format!(
                     "{}耗时 {elapsed} ms",
@@ -1749,125 +1718,136 @@ impl App {
                         "助手响应"
                     }
                 );
-                self.launch_status(if focused { "focused" } else { "waiting" })
+                self.launch_status(if focused {
+                    LaunchState::Focused
+                } else {
+                    LaunchState::Waiting
+                })
             }
-            Event::LaunchUpdate(n, serial, pid, state)
-                if n == self.epoch
-                    && serial == self.last_launch.serial
-                    && pid == self.last_launch.pid =>
+            Event::LaunchUpdate(key, pid, state)
+                if self.last_launch.follows(self.work.epoch(), key, pid) =>
             {
-                self.launch_status(&state);
+                self.launch_status(state);
             }
-            Event::Error(n, s) if n == self.epoch => {
-                self.input = None;
+            Event::InputFailed(id, s)
+                if id.epoch == self.work.epoch() && self.input.fail(id, &s) =>
+            {
+                self.timer(Timer::Input, 0);
                 self.remember(&s);
                 self.announce(s)
             }
-            Event::Report(s) => {
-                self.announce(if self.phase == Phase::Failure {
-                    self.error.clone().unwrap_or_default()
-                } else {
-                    String::new()
-                });
-                crate::diag::show(self.h, &s, self.mail.clone())?;
-                self.poll()
+            Event::Report(report) => {
+                use crate::diag::Delivery;
+                match self.diagnostics.receive(report) {
+                    Delivery::Ignore => {}
+                    Delivery::RepairNotice(message) => self.dialog(|app| info(app.h, &message)),
+                    Delivery::Present { cmd, text } => {
+                        self.announce(if self.phase.failed() {
+                            self.error.clone().unwrap_or_default()
+                        } else {
+                            String::new()
+                        });
+                        if let Some(job) = self
+                            .dialog(|app| crate::diag::show(app.h, cmd, &text, &app.diagnostics))?
+                        {
+                            self.diagnostics.request(self.mail.clone(), job)?;
+                        }
+                    }
+                }
             }
 
-            Event::Logoff(n, result) if n == self.epoch => {
-                self.timer(7, 0);
-                match result {
-                    Ok(()) if self.disable => {
-                        self.connection_lock = None;
-                        self.phase = Phase::Idle;
-                        self.session = None;
-                        self.closing_id = None;
+            Event::Logoff(n, result) if n == self.work.epoch() => {
+                let action = self.phase.logoff(result);
+                if action != Logoff::Stale {
+                    self.timer(Timer::Logoff, 0);
+                }
+                match action {
+                    Logoff::Disabled => {
+                        self.control.clear();
                         self.announce(tr("Svc.Status.ChildSessionsDisabled"))
                     }
-                    Ok(()) => self.quit = true,
-                    Err(s) => {
-                        self.closing_id = None;
-                        self.fail(s)
-                    }
+                    Logoff::Exit => self.process = Process::ExitRequested,
+                    Logoff::Failed(s) => self.fail(s),
+                    Logoff::Stale => {}
                 }
             }
-            Event::Rdp(n, kind, a, b) if n == self.rdp.epoch && self.phase != Phase::Closing => {
-                match kind {
-                    3 | 33 => {
-                        if let Err(e) = self.login() {
-                            self.fail(format!("{e:#}"))
-                        }
+            Event::Rdp(n, kind, a, b) if n == self.rdp.epoch && !self.phase.closing() => match kind
+            {
+                3 | 33 => {
+                    if let Err(e) = self.login() {
+                        self.fail(format!("{e:#}"))
                     }
-                    4 | 10 => {
-                        let detail = self
+                }
+                4 | 10 => {
+                    let detail = self
+                        .rdp
+                        .c
+                        .get("ExtendedDisconnectReason")
+                        .map(|v| v.int())
+                        .unwrap_or(0);
+                    let text = if a == 2055 {
+                        format!(
+                            "RDP 登录失败（2055，扩展原因 {detail}），请检查 Windows 登录环境。"
+                        )
+                    } else {
+                        let reason = self
                             .rdp
                             .c
-                            .get("ExtendedDisconnectReason")
-                            .map(|v| v.int())
-                            .unwrap_or(0);
-                        let text = if a == 2055 {
-                            format!(
-                                "RDP 登录失败（2055，扩展原因 {detail}），请检查 Windows 登录环境。"
-                            )
-                        } else {
-                            let reason = self
-                                .rdp
-                                .c
-                                .call("GetErrorDescription", &mut [a.into(), detail.into()])
-                                .map(|v| v.text())
-                                .unwrap_or_default();
-                            format!("RDP 连接失败（{a}，扩展原因 {detail}）{reason}")
-                        };
-                        if self.phase == Phase::Live {
-                            self.fail(text)
-                        } else if self.phase == Phase::Drain {
-                            self.timer(1, 20)
-                        } else {
-                            self.retry(text)
-                        }
+                            .call("GetErrorDescription", &mut [a.into(), detail.into()])
+                            .map(|v| v.text())
+                            .unwrap_or_default();
+                        format!("RDP 连接失败（{a}，扩展原因 {detail}）{reason}")
+                    };
+                    if self.phase == Phase::Live {
+                        self.fail(text)
+                    } else if matches!(self.phase, Phase::Drain(_)) {
+                        self.timer(Timer::Connection, 20)
+                    } else {
+                        self.retry(text)
                     }
-                    12 if (1..=8192).contains(&a) && (1..=8192).contains(&b) => {
-                        self.rdp.reported = Some((a, b));
-                        self.layout()
-                    }
-                    22 if ![-5, -4, -3, -2, 3].contains(&a) => self.retry(format!("登录错误 {a}")),
-                    _ => {}
                 }
-            }
+                12 if self.rdp.desktop.observe(a, b) => self.layout(),
+                22 if ![-5, -4, -3, -2, 3].contains(&a) => self.retry(format!("登录错误 {a}")),
+                _ => {}
+            },
             _ => {}
         }
         Ok(())
     }
-    fn tick(&mut self, id: usize) -> Result<()> {
+    fn tick(&mut self, id: Timer) -> Result<()> {
         match id {
-            1 => {
-                let r = match self.phase {
-                    Phase::Connecting => {
-                        let now = Instant::now();
-                        if now >= self.deadline {
-                            self.fail("RDP 连接超时".into())
-                        } else {
-                            self.timer(1, (self.deadline - now).as_millis() as u32 + 1)
-                        }
+            Timer::Connection => {
+                let r = match self.phase.due(Instant::now()) {
+                    Due::Advance => self.advance(),
+                    Due::Retry => self.begin(),
+                    Due::Timeout => {
+                        self.fail("RDP 连接超时".into());
                         Ok(())
                     }
-                    Phase::Drain => self.advance(),
-                    Phase::Wait => self.begin(),
-                    _ => Ok(()),
+                    Due::Rearm(delay) => {
+                        self.timer(Timer::Connection, delay);
+                        Ok(())
+                    }
+                    Due::Ignore => Ok(()),
                 };
                 if let Err(e) = r {
                     self.fail(format!("{e:#}"))
                 }
             }
-            2 => self.save()?,
-            4 => self.poll(),
-            5 => self.toolbar(),
-            7 if self.phase == Phase::Closing => self.fail("注销超时，请检查分身会话状态。".into()),
-            8 => self.position(),
-            9 if self.launching && self.last_launch.state == "starting" => {
-                self.launch_status("preparing")
+            Timer::Save => self.save()?,
+            Timer::Input => self.poll(),
+            Timer::Toolbar => self.toolbar(),
+            Timer::Logoff if self.phase.closing() => {
+                self.fail("注销超时，请检查分身会话状态。".into())
             }
-            9 => ui::update_launch(self.bar, String::new()),
-            _ => {}
+            Timer::Position => self.position(),
+            Timer::Launch
+                if self.dispatch.busy() && self.last_launch.state == LaunchState::Starting =>
+            {
+                self.launch_status(LaunchState::Preparing)
+            }
+            Timer::Launch => ui::update_launch(self.bar, String::new()),
+            Timer::Logoff => {}
         }
         Ok(())
     }
@@ -1887,7 +1867,7 @@ impl App {
                         if m.wParam != 0 {
                             position(
                                 self.h,
-                                if self.full {
+                                if self.frame.full() {
                                     monitor(self.h, true)
                                 } else {
                                     fit(rect(self.h))
@@ -1906,15 +1886,12 @@ impl App {
                         self.toolbar();
                         return Ok(());
                     }
-                    TIMER => {
-                        self.tick(m.wParam)?;
-                        return Ok(());
-                    }
                     APP_EVENT => return Ok(()),
                     _ => {}
                 }
             }
             if self.phase == Phase::Live
+                && !self.watch_mode()
                 && (m.message == WM_INPUT
                     || (0x100..=0x109).contains(&m.message)
                     || (0x200..=0x20e).contains(&m.message))
@@ -1939,30 +1916,29 @@ impl App {
         let detail = crate::issue::describe(
             cause,
             connected,
-            self.full,
+            self.frame.full(),
             size,
             bar,
             view,
-            self.rdp.reported.unwrap_or(self.cfg.session.size()),
+            self.rdp.desktop.current(self.cfg.session.size()),
         );
-        crate::issue::save(&detail);
-        self.last_issue = Some(detail);
+        self.last_issue.remember(detail);
     }
     fn report(&mut self, e: anyhow::Error) {
         let msg = format!("{e:#}");
-        self.remember(&msg);
-        self.announce(msg.clone());
-        if self.agent {
-            self.error = Some(msg);
-            self.phase = Phase::Failure
+        if self.role.agent() {
+            // An event failure must retire the same permits, worker and
+            // generation as a connection failure. Request errors go to the client.
+            self.fail(msg)
         } else {
-            self.release();
-            info(self.h, self.last_issue.as_deref().unwrap_or(&msg));
-            self.poll()
+            self.remember(&msg);
+            self.announce(msg.clone());
+            self.dialog(|app| info(app.h, app.last_issue.latest().unwrap_or(&msg)))
         }
     }
 }
-pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
+pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
+    let agent = role.agent();
     unsafe {
         let _apt = crate::com::Apartment::new()?;
         let ev = Handle::wrap(CreateEventW(
@@ -1988,7 +1964,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
         ))?;
         // A GUI is unique. Independent local clients may inspect a running
         // session, but the RDP connection mutex still has a single owner.
-        if GetLastError() == ERROR_ALREADY_EXISTS && !agent {
+        if role.entry(true, GetLastError() == ERROR_ALREADY_EXISTS) == Entry::ActivateExisting {
             SetEvent(ev.0);
             return Ok(3);
         }
@@ -2002,48 +1978,8 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             hwnd: h as usize,
             send,
         };
-        let rdp = Rdp::new(h, mail.clone(), 1)?;
-        let mut a = App {
-            h,
-            bar,
-            mail: mail.clone(),
-            rdp,
-            used: false,
-            cfg,
-            agent,
-            attached: false,
-            connection_lock: None,
-            input_permit: None,
-            phase: Phase::Idle,
-            deadline: Instant::now(),
-            attempt: 0,
-            reconfigure: false,
-            auto: false,
-            epoch: 0,
-            guard: None,
-            session: None,
-            active: Arc::new(AtomicBool::new(false)),
-            agent_peer: Arc::new(Mutex::new(None)),
-            input: None,
-            token: String::new(),
-            reported: None,
-            error: None,
-            status: tr("Main.Status.NotStarted"),
-            full: false,
-            prev: zeroed(),
-            shown: true,
-            last_over: Instant::now(),
-            dirty: false,
-            quit: false,
-            disable: false,
-            launching: false,
-            last_launch: LastLaunch::default(),
-            batch: None,
-            ready: None,
-            meter: fps::History::default(),
-            last_issue: None,
-            closing_id: None,
-        };
+        let timers = timers::bind(h, mail.clone());
+        let mut a = App::new(h, bar, mail.clone(), cfg, role)?;
         reset(h, &a.cfg);
         a.pin_top();
         a.layout();
@@ -2056,7 +1992,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             tray(h, NIM_ADD);
             ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
-            if a.cfg.protected {
+            if a.cfg.protected() {
                 let path = data().join("settings.json");
                 info(
                     h,
@@ -2065,18 +2001,23 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             }
         }
         let mut m: MSG = zeroed();
-        while !a.quit {
-            let res =
-                MsgWaitForMultipleObjectsEx(1, &ev.0, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        while a.process == Process::Running {
+            let res = MsgWaitForMultipleObjectsEx(
+                1,
+                &ev.0,
+                timers::wait(h),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
             if res == WAIT_FAILED {
                 return Err(err());
             }
             if res == WAIT_OBJECT_0 && !agent {
-                a.show()
+                a.present(Request::Activate)
             }
             while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if m.message == WM_QUIT {
-                    a.quit = true;
+                    a.process = Process::ExitRequested;
                     break;
                 }
                 if let Err(e) = a.msg(&m) {
@@ -2087,7 +2028,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
                         a.report(e)
                     }
                 }
-                if a.quit {
+                if a.process == Process::ExitRequested {
                     break;
                 }
             }
@@ -2099,20 +2040,166 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
         }
         bridge::await_task_cleanup();
         drop(a);
+        drop(timers);
         DestroyWindow(h);
         Ok(0)
     }
 }
 
-fn retry_wait(settings: bool, n: u32) -> u32 {
-    if settings { 1000 << n } else { 4000 }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn queued_launch_timer(a: &mut App, events: &mpsc::Receiver<Event>) -> Result<Event> {
+        a.timer(Timer::Launch, 10);
+        let deadline = Instant::now() + ms(3000);
+        let mut msg: MSG = unsafe { zeroed() };
+        while Instant::now() < deadline {
+            if unsafe { PeekMessageW(&mut msg, a.h, WM_TIMER, WM_TIMER, PM_REMOVE) } != 0 {
+                a.msg(&msg)?;
+                for event in events.try_iter() {
+                    if matches!(event, Event::Timer(key) if key == msg.wParam) {
+                        return Ok(event);
+                    }
+                }
+            }
+            thread::sleep(ms(1));
+        }
+        bail!("host did not deliver WM_TIMER")
+    }
+
+    #[test]
+    #[ignore = "Creates the hidden Windows host and ActiveX control without connecting"]
+    fn host_dispatch_survives_rearm_watch_and_late_worker_events() -> Result<()> {
+        let _apt = crate::com::Apartment::new()?;
+        let (h, bar) = create()?;
+        let (send, events) = mpsc::channel();
+        let mail = Mail {
+            hwnd: h as usize,
+            send,
+        };
+        let binding = timers::bind(h, mail.clone());
+        let mut a = App::new(h, bar, mail, Settings::default(), Role::Gui)?;
+        a.work.invalidate();
+        a.work.start();
+        a.phase = Phase::Live;
+        a.cfg.session.watch_mode = false;
+        let epoch = a.work.epoch();
+        let source = a.control.simulated_owner(epoch, 17)?;
+        let input = InputId { epoch, serial: 4 };
+        a.input = RelativeInput::simulated_ready(input);
+        let single = a.begin_single(17, "first.exe", QuickHistory::Ineligible)?;
+        let key = single.key;
+        assert!(single.ready.is_some());
+        assert_eq!(a.last_launch.state, LaunchState::Starting);
+
+        // Simulate a nested loop delivering the timer before a rearm.
+        let stale = queued_launch_timer(&mut a, &events)?;
+        a.timer(Timer::Launch, 5000);
+        a.event(stale)?;
+        assert_eq!(a.last_launch.state, LaunchState::Starting);
+        let current = queued_launch_timer(&mut a, &events)?;
+        a.event(current)?;
+        assert_eq!(a.last_launch.state, LaunchState::Preparing);
+
+        a.action(WATCH, false)?;
+        assert!(a.watch_mode() && a.control.ready().is_none());
+        assert!(!a.control.accepts(source));
+        assert!(single.active.load(Ordering::Acquire));
+        assert_eq!(a.dispatch, Dispatch::Single(key));
+        a.event(Event::InputFailed(
+            InputId { serial: 3, ..input },
+            "late".into(),
+        ))?;
+        assert_eq!(a.input.status()["ready"], true);
+        a.event(Event::InputFailed(input, "broken".into()))?;
+        assert_eq!(a.input.status()["failure"], "broken");
+        a.event(Event::LaunchFailed(
+            LaunchId { serial: 0, ..key },
+            "stale".into(),
+        ))?;
+        assert_eq!(a.dispatch, Dispatch::Single(key));
+        a.event(Event::Launched(key, 42, 10, false))?;
+        a.event(Event::LaunchFailed(key, "duplicate".into()))?;
+        a.event(Event::LaunchUpdate(key, 43, LaunchState::Visible))?;
+        assert_eq!(a.last_launch.state, LaunchState::Waiting);
+        a.event(Event::LaunchUpdate(key, 42, LaunchState::Visible))?;
+        assert_eq!(a.last_launch.state, LaunchState::Visible);
+        assert_eq!(a.dispatch, Dispatch::Idle);
+        assert!(
+            a.begin_single(17, "blocked.exe", QuickHistory::Ineligible)
+                .is_err()
+        );
+        assert_eq!(a.last_launch.file, "first.exe");
+
+        // A 740 reply can report a need for approval, never grant it in Watch.
+        a.cfg.session.watch_mode = false;
+        a.control.simulated_owner(epoch, 17)?;
+        let second = a.begin_single(17, "second.exe", QuickHistory::Ineligible)?;
+        a.action(WATCH, false)?;
+        a.event(Event::NeedsApproval(
+            second.key,
+            "second.exe".into(),
+            String::new(),
+            740,
+        ))?;
+        assert_eq!(a.last_launch.state, LaunchState::ApprovalRequired);
+        assert_eq!(a.dispatch, Dispatch::Idle);
+        a.invalidate();
+        assert!(!single.active.load(Ordering::Acquire));
+        a.event(Event::Launched(second.key, 45, 12, false))?;
+        assert_eq!(a.last_launch.state, LaunchState::Idle);
+        a.role = Role::Agent;
+        a.work.start();
+        a.phase = Phase::Live;
+        let owner = a.control.simulated_owner(a.work.epoch(), 17)?;
+        let active = a.work.active().unwrap();
+        a.report(anyhow!("failed event"));
+        assert!(a.phase.failed() && !a.control.accepts(owner));
+        assert!(!active.load(Ordering::Acquire));
+        assert!(!a.control.can_logoff(Some(17)));
+
+        // A request can detect disconnection before the next status poll.
+        a.control.clear();
+        a.control.attach(17)?;
+        a.work.start();
+        let attached = a.work.active().unwrap();
+        a.phase = Phase::Live;
+        assert!(a.observe_attachment(Some(17), |_| true));
+        assert!(!a.observe_attachment(Some(17), |_| false));
+        assert!(a.phase.failed() && !attached.load(Ordering::Acquire));
+        assert!(!a.observe_attachment(Some(17), |_| panic!("cannot rebind")));
+
+        a.process = Process::ExitRequested;
+        a.input = RelativeInput::simulated_ready(InputId {
+            epoch: a.work.epoch(),
+            ..input
+        });
+        a.event(Event::InputFailed(
+            InputId {
+                epoch: a.work.epoch(),
+                ..input
+            },
+            "too late".into(),
+        ))?;
+        assert_eq!(a.input.status()["ready"], true);
+        drop(a);
+        drop(binding);
+        unsafe {
+            yes(DestroyWindow(h))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn delay() {
-        assert_eq!([1, 2, 3].map(|i| retry_wait(true, i)), [2000, 4000, 8000]);
-        assert_eq!(retry_wait(false, 1), 4000)
+        for (reconfigure, delays) in [(true, vec![2000, 4000, 8000]), (false, vec![4000])] {
+            let mut attempts = Attempts::new(reconfigure);
+            let now = Instant::now();
+            for delay in delays {
+                let mut phase = Phase::Connecting(now + ms(60000));
+                assert_eq!(attempts.retry(&mut phase, now), Retry::Backoff(delay));
+                assert_eq!(phase, Phase::Wait(now + ms(delay as u64)));
+            }
+        }
     }
 }

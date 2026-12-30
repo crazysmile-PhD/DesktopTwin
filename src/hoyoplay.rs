@@ -69,23 +69,67 @@ pub fn confirm_launch(id: u32) -> Result<Option<String>> {
     confirm_on(id, desktop(id)?)
 }
 
+struct Proposal {
+    session: u32,
+    explorer: u64,
+    installation: (String, String),
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Cancelled,
+    Changed,
+    Approved(String),
+}
+impl Proposal {
+    fn decide(
+        self,
+        accepted: bool,
+        desktop: impl FnOnce(u32) -> Result<u64>,
+        installation: impl FnOnce() -> Result<(String, String)>,
+    ) -> Result<Decision> {
+        if !accepted {
+            return Ok(Decision::Cancelled);
+        }
+        if desktop(self.session)? != self.explorer || installation()? != self.installation {
+            return Ok(Decision::Changed);
+        }
+        Ok(Decision::Approved(self.installation.0))
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Evidence {
+    #[default]
+    AwaitingCore,
+    Seen,
+}
+impl Evidence {
+    fn observe(&mut self, state: LaunchState) {
+        if state == LaunchState::HypWindow {
+            *self = Self::Seen
+        }
+    }
+}
+
 fn confirm_on(id: u32, created: u64) -> Result<Option<String>> {
     ensure!(elevated(), "需要在 Windows 中确认本次启动。");
-    let installation = hyp_install::installed()?;
-    let (file, core) = &installation;
-    if !confirm(
+    let proposal = Proposal {
+        session: id,
+        explorer: created,
+        installation: hyp_install::installed()?,
+    };
+    let (file, core) = &proposal.installation;
+    let accepted = confirm(
         null_mut(),
         &format!(
             "HoYoPlay 的 HYP.exe 要求管理员权限。是否只在当前分身 {id} 中以管理员身份启动这一次？\n\n{file}\n{core}\n\n不会注销分身，也不会保存授权。"
         ),
-    ) {
-        return Ok(None);
-    }
-    ensure!(
-        desktop(id)? == created && hyp_install::installed()? == installation,
-        "分身或安装版本已改变，请重新确认。"
     );
-    Ok(Some(installation.0))
+    match proposal.decide(accepted, desktop, hyp_install::installed)? {
+        Decision::Cancelled => Ok(None),
+        Decision::Changed => bail!("分身或安装版本已改变，请重新确认。"),
+        Decision::Approved(file) => Ok(Some(file)),
+    }
 }
 
 fn run(id: u32, created: u64) -> Result<()> {
@@ -109,13 +153,13 @@ fn run(id: u32, created: u64) -> Result<()> {
     )?;
     match start {
         bridge::Started::Process(_, Some(watch)) => {
-            let mut shown = false;
+            let mut evidence = Evidence::default();
             watch.receive(&active, |state, _| {
                 log(format!("HoYoPlay · {state}"));
-                shown |= state == "hypWindow";
+                evidence.observe(state);
             })?;
             ensure!(
-                shown,
+                evidence == Evidence::Seen,
                 "未能确认分身中的 HoYoPlay 主窗口。请检查分身的任务栏、托盘或 HoYoPlay 日志。未自动重试。"
             );
             Ok(())
@@ -128,6 +172,50 @@ fn run(id: u32, created: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn approval_binds_the_explorer_lifetime_and_installation() -> Result<()> {
+        let install =
+            || -> Result<(String, String)> { Ok(("launcher.exe".into(), "v1/HYP.exe".into())) };
+        let request = || Proposal {
+            session: 7,
+            explorer: 53,
+            installation: install().unwrap(),
+        };
+        assert_eq!(
+            request().decide(false, |_| panic!(), || panic!())?,
+            Decision::Cancelled
+        );
+        assert_eq!(
+            request().decide(true, |_| Ok(54), || panic!())?,
+            Decision::Changed
+        );
+        assert_eq!(
+            request().decide(
+                true,
+                |_| Ok(53),
+                || Ok(("launcher.exe".into(), "v2/HYP.exe".into()))
+            )?,
+            Decision::Changed
+        );
+        assert_eq!(
+            request().decide(
+                true,
+                |id| {
+                    assert_eq!(id, 7);
+                    Ok(53)
+                },
+                install
+            )?,
+            Decision::Approved("launcher.exe".into())
+        );
+        let mut evidence = Evidence::default();
+        evidence.observe(LaunchState::Visible);
+        assert_eq!(evidence, Evidence::AwaitingCore);
+        evidence.observe(LaunchState::HypWindow);
+        evidence.observe(LaunchState::Unknown);
+        assert_eq!(evidence, Evidence::Seen);
+        Ok(())
+    }
     #[test]
     fn unrelated_launchers_are_not_hoyoplay() {
         assert!(core_for(r"C:\Example\launcher.exe").is_none());

@@ -14,6 +14,27 @@ pub enum Choice {
     Run(Vec<LaunchItem>),
 }
 
+impl Choice {
+    /// Commit the edited snapshot before asking the caller to revalidate
+    /// the connection. Saving and launching are separate outcomes.
+    pub fn commit(
+        self,
+        save: impl FnOnce(&[LaunchItem]) -> Result<()>,
+    ) -> Result<Option<Vec<LaunchItem>>> {
+        match self {
+            Self::Cancel => Ok(None),
+            Self::Save(items) => {
+                save(&items)?;
+                Ok(None)
+            }
+            Self::Run(items) => {
+                save(&items)?;
+                Ok(Some(items))
+            }
+        }
+    }
+}
+
 const TITLE: &str = "DesktopTwin · 管理员启动清单";
 const LIST: i32 = 101;
 const ADD: i32 = 102;
@@ -26,11 +47,40 @@ const COUNT: i32 = 108;
 const HEADER: i32 = 110;
 const HINT: i32 = 111;
 
+enum Editing {
+    SaveOnly,
+    CanRun,
+    Finished(Choice),
+    Failed(anyhow::Error),
+}
+impl Editing {
+    fn active(&self) -> bool {
+        matches!(self, Self::SaveOnly | Self::CanRun)
+    }
+    fn can_run(&self) -> bool {
+        matches!(self, Self::CanRun)
+    }
+    fn submit(&mut self, id: i32, items: &mut Vec<LaunchItem>) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let choice = match id {
+            IDCANCEL => Choice::Cancel,
+            SAVE => Choice::Save(std::mem::take(items)),
+            RUN if self.can_run() && items.iter().any(|item| item.checked) => {
+                Choice::Run(std::mem::take(items))
+            }
+            _ => return false,
+        };
+        *self = Self::Finished(choice);
+        true
+    }
+}
+
 struct Editor {
     items: Vec<LaunchItem>,
-    can_run: bool,
+    state: Editing,
     fonts: [HFONT; 2],
-    error: Option<anyhow::Error>,
 }
 
 // Add the entire selection or leave the original list untouched. Retain
@@ -242,7 +292,7 @@ impl Editor {
         let selected = self.items.get(index as usize);
         let hint = if self.items.is_empty() {
             "点击「添加程序」选择程序或桌面快捷方式，可以一次选择多个。"
-        } else if !self.can_run {
+        } else if !self.state.can_run() {
             "可先保存清单。请在分身连接、允许控制且上次启动完成后再启动。"
         } else {
             "只启动勾选的程序，并记住本次选择。取消勾选不会移除程序。"
@@ -254,7 +304,7 @@ impl Editor {
             w(format!("已勾选 {count} / {}", self.items.len())).as_ptr(),
         );
         SetDlgItemTextW(h, RUN, w(format!("启动已勾选的程序 ({count})")).as_ptr());
-        EnableWindow(GetDlgItem(h, RUN), (self.can_run && count > 0) as _);
+        EnableWindow(GetDlgItem(h, RUN), (self.state.can_run() && count > 0) as _);
         EnableWindow(GetDlgItem(h, REMOVE), selected.is_some() as _);
         EnableWindow(GetDlgItem(h, ALL), (count < self.items.len()) as _);
         EnableWindow(GetDlgItem(h, NONE), (count > 0) as _);
@@ -298,8 +348,7 @@ impl Editor {
                 self.refresh(h);
                 SetFocus(list);
             }
-            RUN if !self.can_run || !self.items.iter().any(|i| i.checked) => {}
-            RUN | SAVE | IDCANCEL => {
+            RUN | SAVE | IDCANCEL if self.state.submit(id, &mut self.items) => {
                 EndDialog(h, id as isize);
             }
             _ => {}
@@ -321,6 +370,9 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
     let Ok(mut editor) = (*ptr).try_borrow_mut() else {
         return 0;
     };
+    if !editor.state.active() {
+        return 0;
+    }
     let result = match msg {
         WM_INITDIALOG => editor.init(h),
         WM_CLOSE => editor.command(h, IDCANCEL),
@@ -336,7 +388,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
         _ => return 0,
     };
     if let Err(e) = result {
-        editor.error = Some(e);
+        editor.state = Editing::Failed(e);
         EndDialog(h, IDCANCEL as isize);
     }
     (msg != WM_INITDIALOG) as isize
@@ -363,9 +415,12 @@ pub fn show(owner: HWND, items: Vec<LaunchItem>, can_run: bool) -> Result<Choice
     );
     let state = RefCell::new(Editor {
         items,
-        can_run,
+        state: if can_run {
+            Editing::CanRun
+        } else {
+            Editing::SaveOnly
+        },
         fonts: [null_mut(); 2],
-        error: None,
     });
     let result = unsafe {
         yes(InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -388,13 +443,10 @@ pub fn show(owner: HWND, items: Vec<LaunchItem>, can_run: bool) -> Result<Choice
             }
         }
     }
-    if let Some(e) = editor.error {
-        return Err(e);
-    }
-    match result as i32 {
-        IDCANCEL => Ok(Choice::Cancel),
-        SAVE => Ok(Choice::Save(editor.items)),
-        RUN => Ok(Choice::Run(editor.items)),
+    match editor.state {
+        Editing::Failed(e) => Err(e),
+        Editing::Finished(choice) if result != -1 => Ok(choice),
+        _ if result as i32 == IDCANCEL => Ok(Choice::Cancel),
         _ => bail!("无法打开管理员启动清单。"),
     }
 }
@@ -402,6 +454,35 @@ pub fn show(owner: HWND, items: Vec<LaunchItem>, can_run: bool) -> Result<Choice
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editor_only_commits_once_and_save_failure_blocks_dispatch() -> Result<()> {
+        let mut items = vec![LaunchItem {
+            source: r"C:\Game.exe".into(),
+            checked: false,
+        }];
+        let mut editing = Editing::CanRun;
+        assert!(!editing.submit(RUN, &mut items));
+        items[0].checked = true;
+        assert!(!Editing::SaveOnly.submit(RUN, &mut items));
+        assert!(editing.submit(RUN, &mut items));
+        assert!(!editing.submit(SAVE, &mut items));
+        let Editing::Finished(choice) = editing else {
+            panic!()
+        };
+        assert!(choice.commit(|_| bail!("disk full")).is_err());
+        assert!(Choice::Cancel.commit(|_| panic!())?.is_none());
+        let mut commits = 0;
+        assert!(
+            Choice::Save(vec![])
+                .commit(|_| {
+                    commits += 1;
+                    Ok(())
+                })?
+                .is_none()
+        );
+        assert_eq!(commits, 1);
+        Ok(())
+    }
     thread_local! {
         static ACTION:std::cell::Cell<i32>=const{std::cell::Cell::new(0)};
         static ERROR:RefCell<Option<anyhow::Error>>=const{RefCell::new(None)};

@@ -92,25 +92,45 @@ impl LaunchItem {
         // valid_item rejects control and bidi characters but also accepts bare desktop names.
         Path::new(source).is_absolute() && crate::protocol::valid_item(source)
     }
+}
 
-    fn decode_list(value: Json) -> Option<Vec<Self>> {
+// Missing/null may seed from the old target. An intentionally empty or
+// damaged list is still configured and must never re-enable that target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum LaunchList {
+    #[default]
+    Unconfigured,
+    Saved(Vec<LaunchItem>),
+}
+impl LaunchList {
+    fn unconfigured(&self) -> bool {
+        matches!(self, Self::Unconfigured)
+    }
+    pub fn contains_exactly(&self, items: &[LaunchItem]) -> bool {
+        matches!(self,Self::Saved(previous) if previous==items)
+    }
+}
+impl<'de> Deserialize<'de> for LaunchList {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = Json::deserialize(d)?;
         let entries = match value {
-            Json::Null => return None,
+            Json::Null => return Ok(Self::Unconfigured),
             Json::Array(entries) => entries,
             // A damaged list must not silently select the legacy target again.
-            _ => return Some(Vec::new()),
+            _ => return Ok(Self::Saved(Vec::new())),
         };
         let mut seen = std::collections::HashSet::new();
         let items = entries
             .into_iter()
             .filter(Json::is_object)
-            .filter_map(|entry| serde_json::from_value::<Self>(entry).ok())
+            .filter_map(|entry| serde_json::from_value::<LaunchItem>(entry).ok())
             .filter(|item| {
-                Self::valid_source(&item.source) && seen.insert(item.source.to_lowercase())
+                LaunchItem::valid_source(&item.source) && seen.insert(item.source.to_lowercase())
             })
             .take(LIST_LIMIT)
             .collect();
-        Some(items)
+        Ok(Self::Saved(items))
     }
 }
 
@@ -121,11 +141,11 @@ pub struct Launch {
     pub target_arguments: String,
     pub auto_launch_on_connect: bool,
     pub run_as_administrator: bool,
-    pub elevated_auto_launch_consent: Option<String>,
+    elevated_auto_launch_consent: Option<String>,
     pub recent_targets: Vec<String>,
     pub quick_targets: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub launch_list: Option<Vec<LaunchItem>>,
+    #[serde(skip_serializing_if = "LaunchList::unconfigured")]
+    pub launch_list: LaunchList,
 }
 impl Default for Launch {
     fn default() -> Self {
@@ -137,14 +157,62 @@ impl Default for Launch {
             elevated_auto_launch_consent: None,
             recent_targets: vec![],
             quick_targets: vec![],
-            launch_list: None,
+            launch_list: LaunchList::Unconfigured,
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoChange {
+    Disable,
+    EnableStandard,
+    ChooseTarget,
+    Confirm { path: String, args: String },
+}
 impl Launch {
+    fn invalidate_consent(&mut self) {
+        self.elevated_auto_launch_consent = None;
+        if self.run_as_administrator {
+            self.auto_launch_on_connect = false
+        }
+    }
+    pub fn toggle_admin(&mut self) {
+        self.run_as_administrator = !self.run_as_administrator;
+        self.invalidate_consent();
+    }
+    pub fn auto_change(&self) -> AutoChange {
+        match (
+            self.auto_launch_on_connect,
+            self.run_as_administrator,
+            &self.target_path,
+        ) {
+            (true, _, _) => AutoChange::Disable,
+            (false, false, _) => AutoChange::EnableStandard,
+            (false, true, None) => AutoChange::ChooseTarget,
+            (false, true, Some(path)) => AutoChange::Confirm {
+                path: path.clone(),
+                args: self.target_arguments.clone(),
+            },
+        }
+    }
+    pub fn apply_auto(&mut self, change: AutoChange, confirmed: bool) -> Result<bool> {
+        ensure!(change == self.auto_change(), "启动目标已改变，请重新确认。");
+        match change {
+            AutoChange::ChooseTarget => return Ok(false),
+            AutoChange::Confirm { .. } if !confirmed => return Ok(false),
+            AutoChange::Confirm { .. } => {
+                self.authorize()?;
+                self.auto_launch_on_connect = true;
+            }
+            AutoChange::EnableStandard | AutoChange::Disable => {
+                self.elevated_auto_launch_consent = None;
+                self.auto_launch_on_connect = change == AutoChange::EnableStandard
+            }
+        }
+        Ok(true)
+    }
     // Manual selections never inherit arguments or automatic launch authorization.
     pub fn items(&self) -> Vec<LaunchItem> {
-        if let Some(items) = &self.launch_list {
+        if let LaunchList::Saved(items) = &self.launch_list {
             return items.clone();
         }
         if self.run_as_administrator
@@ -176,10 +244,7 @@ impl Launch {
     }
     pub fn select(&mut self, p: String, args: String) {
         if self.target_path.as_ref() != Some(&p) || self.target_arguments != args {
-            self.elevated_auto_launch_consent = None;
-            if self.run_as_administrator {
-                self.auto_launch_on_connect = false
-            }
+            self.invalidate_consent();
         }
         self.recent_targets
             .retain(|a| a.to_lowercase() != p.to_lowercase());
@@ -198,7 +263,7 @@ impl Launch {
         );
         Ok(format!("{}\0{}", p.to_lowercase(), self.target_arguments).into_bytes())
     }
-    pub fn authorize(&mut self) -> Result<()> {
+    fn authorize(&mut self) -> Result<()> {
         self.elevated_auto_launch_consent = Some(B64.encode(protect(&self.payload()?, true)?));
         Ok(())
     }
@@ -230,6 +295,59 @@ fn protect(buf: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         Ok(bytes)
     }
 }
+const VERSION: u32 = 2;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Origin {
+    #[default]
+    New,
+    Migrated,
+    Current,
+    Future,
+    Corrupt,
+    Unreadable,
+}
+impl Origin {
+    fn version(v: u32) -> Self {
+        match v.cmp(&VERSION) {
+            std::cmp::Ordering::Less => Self::Migrated,
+            std::cmp::Ordering::Equal => Self::Current,
+            std::cmp::Ordering::Greater => Self::Future,
+        }
+    }
+    fn protected(self) -> bool {
+        matches!(self, Self::Future | Self::Corrupt | Self::Unreadable)
+    }
+}
+
+/// Position sampling and file persistence have distinct debounce intervals.
+/// A failed write stays pending without scheduling a retry loop.
+pub const POSITION_DELAY: u32 = 380;
+#[derive(Debug, Default, Eq, PartialEq)]
+pub enum Persistence {
+    #[default]
+    Clean,
+    Scheduled,
+    RetryPending,
+}
+impl Persistence {
+    pub fn mark(&mut self, writable: bool) -> Option<u32> {
+        if !writable {
+            return None;
+        }
+        *self = Self::Scheduled;
+        Some(800)
+    }
+    pub fn flush(&mut self, save: impl FnOnce() -> Result<()>) -> Result<()> {
+        if *self == Self::Clean {
+            return Ok(());
+        }
+        *self = Self::RetryPending;
+        save()?;
+        *self = Self::Clean;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
@@ -242,24 +360,32 @@ pub struct Settings {
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Json>,
     #[serde(skip)]
-    pub protected: bool,
+    origin: Origin,
 }
 impl Settings {
     pub fn load() -> Self {
         let file = data().join("settings.json");
-        match fs::read_to_string(file) {
-            Ok(s) => Self::decode(&s).unwrap_or_else(|e| {
-                log(format!("设置保护 {e}"));
-                Self {
-                    protected: true,
-                    ..Default::default()
+        Self::from_read(fs::read_to_string(file))
+    }
+    pub fn protected(&self) -> bool {
+        self.origin.protected() || self.settings_version > VERSION
+    }
+    fn from_read(input: io::Result<String>) -> Self {
+        let origin = match input {
+            Ok(s) => match Self::decode(&s) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    log(format!("设置保护 {e}"));
+                    Origin::Corrupt
                 }
-            }),
-            Err(e) => Self {
-                settings_version: 2,
-                protected: e.kind() != io::ErrorKind::NotFound,
-                ..Default::default()
             },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Origin::New,
+            Err(_) => Origin::Unreadable,
+        };
+        Self {
+            origin,
+            settings_version: VERSION,
+            ..Default::default()
         }
     }
     pub fn decode(s: &str) -> Result<Self> {
@@ -280,17 +406,15 @@ impl Settings {
                 a.retain(Json::is_string)
             }
         }
-        let list = v["Launch"]["LaunchList"].take();
         let mut c: Self = serde_json::from_value(v)?;
-        c.launch.launch_list = LaunchItem::decode_list(list);
-        if c.settings_version < 2 || smart {
+        c.origin = Origin::version(c.settings_version);
+        if c.origin == Origin::Migrated || smart {
             c.session.smart_sizing = true
         }
-        if c.settings_version < 2 {
-            c.window.small_window_mode = false
+        if c.origin == Origin::Migrated {
+            c.window.small_window_mode = false;
+            c.settings_version = VERSION;
         }
-        c.protected = c.settings_version > 2;
-        c.settings_version = c.settings_version.max(2);
         if !Session::valid(c.session.size()) {
             c.session.desktop_width = 1920;
             c.session.desktop_height = 1080
@@ -311,22 +435,33 @@ impl Settings {
         Ok(c)
     }
     pub fn save(&self) -> Result<()> {
-        ensure!(!self.protected, "设置文件已损坏或版本较新，保留原文件。");
-        let dir = data();
-        fs::create_dir_all(&dir)?;
+        self.save_to(&data())
+    }
+    fn save_to(&self, dir: &Path) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        ensure!(!self.protected(), "设置文件已损坏或版本较新，保留原文件。");
+        fs::create_dir_all(dir)?;
+        // Rust file creation accepts long paths. Use the same extended-length
+        // directory for both Win32 rename operands, including a new destination.
+        let dir = fs::canonicalize(dir)?;
         let dst = dir.join("settings.json");
         let tmp = dir.join(format!("{}.tmp", nonce()));
         let mut f = fs::File::create_new(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(self)?)?;
-        f.sync_all()?;
-        drop(f);
-        let res = unsafe {
-            yes(MoveFileExW(
-                w(tmp.to_string_lossy()).as_ptr(),
-                w(dst.to_string_lossy()).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            ))
-        };
+        let res = (|| -> Result<()> {
+            f.write_all(&serde_json::to_vec_pretty(self)?)?;
+            f.sync_all()?;
+            drop(f);
+            let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+            let from = wide(&tmp);
+            let to = wide(&dst);
+            unsafe {
+                yes(MoveFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                ))
+            }
+        })();
         if res.is_err() {
             let _ = fs::remove_file(tmp);
         }
@@ -395,11 +530,36 @@ mod tests {
         assert!(v.session.smart_sizing && !v.window.small_window_mode);
         assert_eq!(v.session.size(), (1920, 1080));
         assert_eq!(v.launch.recent_targets.len(), 2);
-        assert!(v.launch.launch_list.is_none() && v.launch.items().is_empty());
+        assert!(v.launch.launch_list.unconfigured() && v.launch.items().is_empty());
         assert_eq!(
             serde_json::to_value(v).unwrap()["Automation"]["Secret"],
             "unchanged"
         );
+    }
+    #[test]
+    fn auto_change_rechecks_the_exact_command_and_revokes_old_authorizations() -> Result<()> {
+        let mut launch = Launch::default();
+        launch.toggle_admin();
+        assert_eq!(launch.auto_change(), AutoChange::ChooseTarget);
+        assert!(!launch.apply_auto(AutoChange::ChooseTarget, true)?);
+        launch.select(r"C:\a.exe".into(), "first".into());
+        let old = launch.auto_change();
+        launch.select(r"C:\a.exe".into(), "second".into());
+        assert!(launch.apply_auto(old, true).is_err());
+        assert!(!launch.apply_auto(launch.auto_change(), false)?);
+        assert!(!launch.permitted() && !launch.auto_launch_on_connect);
+        assert!(launch.apply_auto(launch.auto_change(), true)?);
+        assert!(launch.permitted() && launch.auto_launch_on_connect);
+        launch.select(r"C:\a.exe".into(), "second".into());
+        assert!(launch.permitted());
+        launch.select(r"C:\b.exe".into(), "second".into());
+        assert!(!launch.permitted() && !launch.auto_launch_on_connect);
+        launch.toggle_admin();
+        assert!(launch.apply_auto(AutoChange::EnableStandard, false)?);
+        assert!(launch.auto_launch_on_connect);
+        launch.toggle_admin();
+        assert!(!launch.auto_launch_on_connect && !launch.permitted());
+        Ok(())
     }
     #[test]
     fn consent() {
@@ -418,9 +578,28 @@ mod tests {
     fn i18n() {
         let mut m = HashMap::new();
         parse(&mut m, TEMPLATE);
-        assert_eq!(m.len(), 410);
-        for key in ["main.quickopen", "menu.quickopenadmin", "menu.lastissue"] {
+        assert_eq!(m.len(), 413);
+        for key in [
+            "main.quickopen",
+            "menu.quickopenadmin",
+            "menu.lastissue",
+            "diag.persistence.pending",
+            "diag.persistence.incomplete",
+            "diag.repair.busy",
+        ] {
             assert!(m.get(key).is_some_and(|text| !text.is_empty()));
+        }
+        let mut en = HashMap::new();
+        parse(
+            &mut en,
+            include_str!("../Localization/DesktopTwin-0.2.9-EN.lng"),
+        );
+        for key in [
+            "diag.persistence.pending",
+            "diag.persistence.incomplete",
+            "diag.repair.busy",
+        ] {
+            assert!(en.get(key).is_some_and(|text| !text.is_empty()), "{key}");
         }
         parse(&mut m, "main.TITLE= Test\\n1\nMAIN.Title=");
         assert_eq!(m["main.title"], " Test\n1");
@@ -439,6 +618,29 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn null_and_damaged_lists_have_distinct_serialization_and_initial_selection() -> Result<()> {
+        for value in [
+            Json::Null,
+            json!(false),
+            json!({}),
+            json!([]),
+            json!([false]),
+        ] {
+            let source = json!({"Launch":{"TargetPath":r"C:\old.exe","RunAsAdministrator":true,"LaunchList":value}});
+            let launch = Settings::decode(&source.to_string())?.launch;
+            let encoded = serde_json::to_value(&launch)?;
+            if value.is_null() {
+                assert_eq!(launch.items(), [item(r"C:\old.exe", true)]);
+                assert!(encoded.get("LaunchList").is_none());
+                assert!(!launch.launch_list.contains_exactly(&[]));
+            } else {
+                assert_eq!(encoded["LaunchList"], json!([]));
+                assert!(launch.launch_list.contains_exactly(&[]) && launch.items().is_empty());
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn unconfigured_list_seeds_only_a_valid_administrator_target() -> Result<()> {
         let mut launch = Settings::decode(
             r#"{"Launch":{"RunAsAdministrator":true,
@@ -447,7 +649,7 @@ mod compatibility_tests {
         )?
         .launch;
         assert_eq!(launch.items(), [item(r"C:\Game.exe", true)]);
-        assert!(launch.launch_list.is_none() && !launch.auto_launch_on_connect);
+        assert!(launch.launch_list.unconfigured() && !launch.auto_launch_on_connect);
         launch.run_as_administrator = false;
         assert!(launch.items().is_empty());
         launch.run_as_administrator = true;
@@ -471,9 +673,9 @@ mod compatibility_tests {
         )?;
         assert!(cfg.launch.items().is_empty());
         for rows in [vec![], vec![item(r"D:\工具.LnK", false)]] {
-            cfg.launch.launch_list = Some(rows.clone());
+            cfg.launch.launch_list = LaunchList::Saved(rows.clone());
             let restored = Settings::decode(&serde_json::to_string(&cfg)?)?.launch;
-            assert!(restored.launch_list.is_some());
+            assert!(!restored.launch_list.unconfigured());
             assert_eq!(restored.items(), rows);
         }
         Ok(())
@@ -491,10 +693,10 @@ mod compatibility_tests {
             item(r"D:\遊戲 1.lnk", false),
             item(r"C:\Tools\App.EXE", true),
         ];
-        cfg.launch.launch_list = Some(rows.clone());
+        cfg.launch.launch_list = LaunchList::Saved(rows.clone());
         let mut restored = Settings::decode(&serde_json::to_string(&cfg)?)?.launch;
         assert_eq!(restored.items(), rows);
-        restored.launch_list = None;
+        restored.launch_list = LaunchList::Unconfigured;
         assert_eq!(serde_json::to_value(restored)?, before);
         Ok(())
     }
@@ -517,7 +719,7 @@ mod compatibility_tests {
         let mut doc = json!({"Session":{"AudioMuted":true},"Launch":{
             "TargetPath":"C:\\Game.exe","RunAsAdministrator":true,"LaunchList":entries}});
         let cfg = Settings::decode(&doc.to_string())?;
-        assert!(!cfg.protected && cfg.session.audio_muted);
+        assert!(!cfg.protected() && cfg.session.audio_muted);
         let rows = cfg.launch.items();
         assert_eq!(rows.len(), LIST_LIMIT);
         assert_eq!(rows[0], item(r"C:\First.LnK", false));
@@ -577,9 +779,88 @@ mod compatibility_tests {
             r#"{"Launch":{"RecentTargets":null}}"#,
         ] {
             let settings = Settings::decode(doc).unwrap();
-            assert!(!settings.protected && settings.launch.recent_targets.is_empty());
+            assert!(!settings.protected() && settings.launch.recent_targets.is_empty());
             assert_eq!(settings.session.size(), Session::default().size());
         }
+    }
+    #[test]
+    fn missing_corrupt_and_future_documents_cannot_be_confused() {
+        for (input, origin, protected) in [
+            (Err(io::ErrorKind::NotFound.into()), Origin::New, false),
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                Origin::Unreadable,
+                true,
+            ),
+            (Ok("[]".to_owned()), Origin::Corrupt, true),
+            (Ok("{}".to_owned()), Origin::Migrated, false),
+            (
+                Ok(r#"{"SettingsVersion":2}"#.into()),
+                Origin::Current,
+                false,
+            ),
+            (Ok(r#"{"SettingsVersion":8}"#.into()), Origin::Future, true),
+        ] {
+            let cfg = Settings::from_read(input);
+            assert_eq!(cfg.origin, origin);
+            assert_eq!(cfg.protected(), protected);
+            assert!(cfg.settings_version >= VERSION);
+            assert!(serde_json::to_value(&cfg).unwrap().get("Origin").is_none());
+        }
+    }
+    #[test]
+    fn unsuccessful_flush_remains_pending_until_the_next_explicit_attempt() -> Result<()> {
+        let mut p = Persistence::default();
+        assert_eq!(POSITION_DELAY, 380);
+        assert_eq!(p.mark(false), None);
+        p.flush(|| panic!())?;
+        assert_eq!(p.mark(true), Some(800));
+        assert!(p.flush(|| bail!("full")).is_err());
+        assert_eq!(p, Persistence::RetryPending);
+        p.flush(|| Ok(()))?;
+        assert_eq!(p, Persistence::Clean);
+        assert_eq!(p.mark(true), Some(800));
+        assert_eq!(p.mark(true), Some(800));
+        Ok(())
+    }
+    #[test]
+    fn atomic_save_preserves_the_destination_and_removes_failed_temporary_files() -> Result<()> {
+        let dir = data().join(nonce());
+        verify_atomic_save(&dir)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn long_unicode_paths_preserve_the_atomic_save_contract() -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        let root = data().join(nonce());
+        let mut dir = root.clone();
+        while dir.as_os_str().encode_wide().count() < 280 {
+            dir.push("DesktopTwin 儲存測試");
+        }
+        verify_atomic_save(&dir)?;
+        for folder in dir.ancestors().take_while(|p| p.starts_with(&root)) {
+            fs::remove_dir(folder)?;
+        }
+        Ok(())
+    }
+    fn verify_atomic_save(dir: &Path) -> Result<()> {
+        let dst = dir.join("settings.json");
+        let mut cfg = Settings::decode("{}")?;
+        cfg.save_to(dir)?;
+        cfg.session.desktop_width = 1600;
+        cfg.save_to(dir)?;
+        let prior = fs::read_to_string(&dst)?;
+        assert_eq!(Settings::decode(&prior)?.session.desktop_width, 1600);
+        let future = Settings::decode(r#"{"SettingsVersion":9}"#)?;
+        assert!(future.save_to(dir).is_err());
+        assert_eq!(fs::read_to_string(&dst)?, prior);
+        fs::remove_file(&dst)?;
+        fs::create_dir(&dst)?;
+        assert!(cfg.save_to(dir).is_err());
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        fs::remove_dir(dst)?;
+        Ok(())
     }
     #[test]
     fn rejects_incompatible_documents_without_writing() {
@@ -587,7 +868,7 @@ mod compatibility_tests {
             assert!(Settings::decode(s).is_err());
         }
         let v = Settings::decode(r#"{"SettingsVersion":3,"FutureFields":{"list":[1]}}"#).unwrap();
-        assert!(v.protected);
+        assert!(v.protected());
         assert_eq!(v.extra["FutureFields"]["list"][0], 1);
         assert!(v.save().is_err());
     }

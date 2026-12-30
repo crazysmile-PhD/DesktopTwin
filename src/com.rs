@@ -36,6 +36,18 @@ unsafe fn text_of(b: windows_sys::core::BSTR) -> String {
     ))
     .replace(['\r', '\n', '\0'], " ")
 }
+#[derive(Debug)]
+pub struct InvocationError {
+    pub code: i32,
+    detail: String,
+}
+impl std::fmt::Display for InvocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for InvocationError {}
+
 pub fn detailed(hrcode: i32, mut exception: EXCEPINFO) -> Result<()> {
     if hrcode >= 0 {
         return Ok(());
@@ -89,7 +101,14 @@ pub fn detailed(hrcode: i32, mut exception: EXCEPINFO) -> Result<()> {
                 io::Error::from_raw_os_error(hrcode & 0xffff)
             ));
         }
-        bail!("{s}")
+        // Preserve the code independently of the localized error text.
+        // IDispatch can return the server error inside EXCEPINFO.
+        let code = if hrcode == DISP_E_EXCEPTION && exception.scode < 0 {
+            exception.scode
+        } else {
+            hrcode
+        };
+        Err(InvocationError { code, detail: s }.into())
     }
 }
 pub struct Apartment;
