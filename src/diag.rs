@@ -441,6 +441,14 @@ pub enum Delivery {
     RepairNotice(String),
     Present { cmd: u32, text: String },
 }
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    Recheck,
+    Close,
+    Repair,
+    Copy,
+    Restart,
+}
 #[derive(Default)]
 pub struct Diagnostics {
     serial: u64,
@@ -518,6 +526,27 @@ impl Diagnostics {
         ensure!(self.repair.is_none(), "{}", tr("Diag.Repair.Busy"));
         Ok(())
     }
+    // Retire outstanding read-only checks only after the user has confirmed
+    // closing and settings have been saved. A late report must not offer
+    // another repair while logoff or disabling is already in progress.
+    pub fn prepare_close(&mut self) -> Result<()> {
+        self.ensure_no_repair()?;
+        self.request = Request::Idle;
+        Ok(())
+    }
+    fn choice(&self, id: u32) -> Result<Choice> {
+        let action = match id {
+            1 => Choice::Recheck,
+            3 => Choice::Repair,
+            4 => Choice::Copy,
+            5 => Choice::Restart,
+            _ => Choice::Close,
+        };
+        if matches!(action, Choice::Repair | Choice::Restart) {
+            self.ensure_no_repair()?;
+        }
+        Ok(action)
+    }
     fn begin(&mut self, job: Job) -> Result<u64> {
         // A read-only check can supersede the dialog, never the running
         // mutation. Reject a competing repair before assigning a new serial.
@@ -580,7 +609,7 @@ impl Diagnostics {
     }
 }
 
-pub fn show(h: HWND, cmd: u32, text: &str) -> Result<Option<Job>> {
+pub fn show(h: HWND, cmd: u32, text: &str, diagnostics: &Diagnostics) -> Result<Option<Job>> {
     match cmd {
         COPY | FEED => {
             clipboard(h, text)?;
@@ -602,13 +631,13 @@ pub fn show(h: HWND, cmd: u32, text: &str) -> Result<Option<Job>> {
                 true,
                 &[&tr("Diag.Button.Recheck"), "选择修复…", "复制", "重启…"],
             );
-            match result {
-                1 => return Ok(Some(Job::Check(RECHECK))),
-                3 if !elevated() => info(
+            match diagnostics.choice(result)? {
+                Choice::Recheck => return Ok(Some(Job::Check(RECHECK))),
+                Choice::Repair if !elevated() => info(
                     h,
                     "系统修复需要管理员权限。请先保存分身内的工作，再以管理员身份重新运行 DesktopTwin.exe。",
                 ),
-                3 => {
+                Choice::Repair => {
                     let list: Vec<_> = findings()
                         .into_iter()
                         .filter(|k| *k != "OldSystem")
@@ -655,13 +684,13 @@ pub fn show(h: HWND, cmd: u32, text: &str) -> Result<Option<Job>> {
                         }
                     }
                 }
-                4 => clipboard(h, text)?,
-                5 if confirm(h, &tr("Diag.Reboot.Message")) => {
+                Choice::Copy => clipboard(h, text)?,
+                Choice::Restart if confirm(h, &tr("Diag.Reboot.Message")) => {
                     run_hidden(system("shutdown.exe"))
                         .args(["/r", "/t", "5"])
                         .spawn()?;
                 }
-                _ => {}
+                Choice::Close | Choice::Restart => {}
             }
         }
     }
@@ -698,6 +727,50 @@ mod tests {
         assert_eq!(d.receive(report_for(old, "Wrapper")), Delivery::Ignore);
         assert_eq!(d.receive(report_for(new, "Termsrv")), Delivery::Ignore);
         assert_eq!(d.history.previous, BTreeSet::from(["RdpOff"]));
+    }
+    #[test]
+    fn an_accepted_close_retires_checks_before_they_can_offer_a_repair() -> Result<()> {
+        for cmd in [DIAG, RECHECK, COPY, FEED] {
+            let mut d = Diagnostics::default();
+            let pending = d.begin(Job::Check(cmd))?;
+            d.prepare_close()?;
+            assert_eq!(d.receive(report_for(pending, "Wrapper")), Delivery::Ignore);
+            assert!(d.history.previous.is_empty());
+            // A failed shutdown can be followed by a fresh check.
+            let next = d.begin(Job::Check(cmd))?;
+            assert!(matches!(
+                d.receive(report_for(next, "Termsrv")),
+                Delivery::Present { .. }
+            ));
+        }
+        let mut d = Diagnostics::default();
+        let repair = d.begin(Job::Repair("TermStopped"))?;
+        assert!(d.prepare_close().is_err());
+        assert!(matches!(
+            d.receive(report_for(repair, "RdpOff")),
+            Delivery::Present { .. }
+        ));
+        d.prepare_close()
+    }
+    #[test]
+    fn a_dialog_during_repair_allows_inspection_but_neither_restart_nor_another_fix() -> Result<()>
+    {
+        let mut d = Diagnostics::default();
+        let repair = d.begin(Job::Repair("TermStopped"))?;
+        let check = d.begin(Job::Check(DIAG))?;
+        assert!(matches!(
+            d.receive(report_for(check, "RdpOff")),
+            Delivery::Present { .. }
+        ));
+        assert_eq!(d.choice(1)?, Choice::Recheck);
+        assert_eq!(d.choice(2)?, Choice::Close);
+        assert_eq!(d.choice(4)?, Choice::Copy);
+        assert!(d.choice(3).is_err());
+        assert!(d.choice(5).is_err());
+        d.receive(report_for(repair, "Termsrv"));
+        assert_eq!(d.choice(3)?, Choice::Repair);
+        assert_eq!(d.choice(5)?, Choice::Restart);
+        Ok(())
     }
     #[test]
     fn a_new_check_cannot_unlock_an_in_flight_repair_or_allow_a_second_writer() -> Result<()> {

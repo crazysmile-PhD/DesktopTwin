@@ -759,6 +759,7 @@ impl App {
         {
             return Err(e);
         }
+        self.diagnostics.prepare_close()?;
         self.invalidate();
         let close = Close { kind, session: id };
         self.phase = Phase::Closing(close);
@@ -1746,8 +1747,8 @@ impl App {
                         } else {
                             String::new()
                         });
-                        if let Some(job) =
-                            self.dialog(|app| crate::diag::show(app.h, cmd, &text))?
+                        if let Some(job) = self
+                            .dialog(|app| crate::diag::show(app.h, cmd, &text, &app.diagnostics))?
                         {
                             self.diagnostics.request(self.mail.clone(), job)?;
                         }

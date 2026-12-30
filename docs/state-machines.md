@@ -53,7 +53,7 @@ cargo test --locked --all-features
 | 清單批次 | 停止後續派送，保留已開啟的程式 | 取消尚未派送的項目 |
 | 舊控制期間的桌面通知 | 忽略。再次切回控制仍然無效 | 忽略 |
 
-[原生宿主整合測試](../src/app.rs#L2071) 使用實際視窗程序與計時器。它初始化 ActiveX，以測試資料提供登入、助手及程序回執。測試沒有建立 RDP 連線、提權、送出真實輸入或變更系統功能。原生測試不能取代實機 RDP、實體滑鼠、跨工作階段授權和系統還原驗收。
+[原生宿主整合測試](../src/app.rs#L2072) 使用實際視窗程序與計時器。它初始化 ActiveX，以測試資料提供登入、助手及程序回執。測試沒有建立 RDP 連線、提權、送出真實輸入或變更系統功能。原生測試不能取代實機 RDP、實體滑鼠、跨工作階段授權和系統還原驗收。
 
 ### H02　長路徑的原子寫入
 
@@ -172,7 +172,7 @@ cargo test --locked --all-features
 
 | 編號 | 流程與型別 | 轉換規則 | 測試 |
 |---|---|---|---|
-| `J01` | 環境診斷的最新請求與歷史差集<br>[`Diagnostics`](../src/diag.rs#L445) [`Request`](../src/diag.rs#L430) [`History`](../src/diag.rs#L452) [`Delivery`](../src/diag.rs#L439) [`ScanCoverage`](../src/common.rs#L429) | 修復完成前仍可檢查，另一項修復、停用分身或正常退出需等修復結果。只有最新報告能更新歷史。過時修復結果僅提示一次。快速或未完成的檢查不可清除需要完整複查的發現。 | [7 項](../build/state-machine-tests.json#L280-L288) |
+| `J01` | 環境診斷的最新請求與歷史差集<br>[`Diagnostics`](../src/diag.rs#L453) [`Request`](../src/diag.rs#L430) [`History`](../src/diag.rs#L460) [`Delivery`](../src/diag.rs#L439) [`Choice`](../src/diag.rs#L445) [`ScanCoverage`](../src/common.rs#L429) | 修復完成前可檢查與複製報告，禁止再次修復、停用分身、正常退出或要求重啟。確認關閉後，尚未送達的檢查結果失效。只有最新報告能更新歷史。過時修復結果僅提示一次。快速或未完成的檢查不可清除需要完整複查的發現。 | [9 項](../build/state-machine-tests.json#L280-L290) |
 
 ## 相鄰流程與驗證界線
 

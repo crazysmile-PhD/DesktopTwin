@@ -284,6 +284,8 @@
     "diag::tests::quick_findings_can_be_cleared_by_a_complete_quick_scan",
     "diag::tests::a_quick_scan_cannot_clear_a_deep_only_finding",
     "diag::tests::a_new_check_cannot_unlock_an_in_flight_repair_or_allow_a_second_writer",
+    "diag::tests::an_accepted_close_retires_checks_before_they_can_offer_a_repair",
+    "diag::tests::a_dialog_during_repair_allows_inspection_but_neither_restart_nor_another_fix",
     "settings::tests::i18n"
   ]
 }
