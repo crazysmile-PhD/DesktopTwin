@@ -1,8 +1,10 @@
+mod capture;
 use crate::{
     agent::{button, cursor, key, mouse, send},
     bridge::{self, Pipe},
     common::*,
 };
+use capture::{Capture, Gate, RawDevice};
 use std::{collections::VecDeque, sync::Condvar};
 use windows_sys::Win32::UI::Input::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -376,19 +378,13 @@ pub struct Input {
     id: InputId,
     sig: Arc<Signal>,
     alive: Arc<AtomicBool>,
-    pub captured: bool,
+    capture: Capture<RawDevice>,
+    gate: Gate,
     pub raw: u64,
     clicks: u64,
     native_keys: u64,
-    released: bool,
-    registered: HWND,
-    clip: Option<RECT>,
     last: Option<Instant>,
-    pub polling: bool,
     held: bool,
-    prior: Option<RAWINPUTDEVICE>,
-    absolute: Option<(i32, i32)>,
-    buttons: u8,
 }
 impl Input {
     pub fn start(session: u32, epoch: u64, mail: Mail) -> RelativeInput {
@@ -415,25 +411,19 @@ impl Input {
             id,
             sig: Arc::new(Signal::default()),
             alive: Arc::new(AtomicBool::new(true)),
-            captured: false,
+            capture: Capture::Off,
+            gate: Gate::Eligible,
             raw: 0,
             clicks: 0,
             native_keys: 0,
-            released: false,
-            registered: null_mut(),
-            clip: None,
             last: None,
-            polling: false,
             held: false,
-            prior: None,
-            absolute: None,
-            buttons: 0,
         }
     }
     pub fn status(&self) -> Json {
         let q = self.sig.q.lock().unwrap();
         let a = &q.reply;
-        json!({"ready":q.channel == Channel::Ready,"captured":self.captured,"rawMoves":self.raw,"nativeClicks":self.clicks,"nativeKeys":self.native_keys,"capturePolling":self.polling,"failure":q.channel.failure(),"status":{"sessionId":get(a,0),"foregroundPid":get(a,4),"cursorVisible":get(a,8)==1,"cursorX":get(a,12),"cursorY":get(a,16),"injectedMoves":i64::from_le_bytes(a[20..28].try_into().unwrap()),"heldCount":get(a,32),"sequence":q.seq}})
+        json!({"ready":q.channel == Channel::Ready,"captured":self.captured(),"rawMoves":self.raw,"nativeClicks":self.clicks,"nativeKeys":self.native_keys,"capturePolling":self.capture.polling(),"failure":q.channel.failure(),"status":{"sessionId":get(a,0),"foregroundPid":get(a,4),"cursorVisible":get(a,8)==1,"cursorX":get(a,12),"cursorY":get(a,16),"injectedMoves":i64::from_le_bytes(a[20..28].try_into().unwrap()),"heldCount":get(a,32),"sequence":q.seq}})
     }
     pub fn send(&mut self, p: Packet) -> bool {
         let mut q = self.sig.q.lock().unwrap();
@@ -472,38 +462,19 @@ impl Input {
         self.lease(true);
         self.send(p)
     }
-    pub fn release(&mut self) {
-        self.captured = false;
+    pub fn captured(&self) -> bool {
+        self.capture.captured()
+    }
+    fn release(&mut self) {
+        self.capture.release();
         self.held = false;
-        self.buttons = 0;
+        self.gate.release_buttons();
         self.lease(false);
-        self.absolute = None;
-        unsafe {
-            if let Some(r) = self.clip.take() {
-                let mut now = zeroed();
-                if GetClipCursor(&mut now) != 0
-                    && (r.left, r.top, r.right, r.bottom)
-                        == (now.left, now.top, now.right, now.bottom)
-                {
-                    ClipCursor(null());
-                }
-            }
-            if !self.registered.is_null() {
-                let mut dev = self.prior.take().unwrap_or_default();
-                if dev.usUsage == 0 {
-                    dev.usUsagePage = 1;
-                    dev.usUsage = 2;
-                    dev.dwFlags = RIDEV_REMOVE;
-                }
-                RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as _);
-                self.registered = null_mut();
-            }
-        }
     }
     pub fn off(&mut self) {
-        self.polling = false;
+        self.release();
+        self.capture = Capture::Off;
         self.last = None;
-        self.release()
     }
     pub fn tick(&mut self, main: HWND, view: HWND) -> u32 {
         unsafe {
@@ -524,8 +495,8 @@ impl Input {
                         return 0;
                     }
                 }
-                self.polling = true;
-                if !self.captured && self.last.is_none_or(|v| v.elapsed() >= ms(250)) {
+
+                if !self.captured() && self.last.is_none_or(|v| v.elapsed() >= ms(250)) {
                     q.query = true;
                     self.last = Some(now);
                     self.sig.wake.notify_one()
@@ -534,40 +505,17 @@ impl Input {
             };
             let alt = GetAsyncKeyState(18) < 0;
             if alt && GetAsyncKeyState(17) < 0 {
-                self.released = true
+                self.gate = Gate::ManualRelease
             }
             let over = PtInRect(&r, pt) != 0;
-            let should =
-                hidden && over && !alt && !self.released && (self.captured || self.buttons == 0);
-            if !should && self.captured {
-                self.release()
+            if self
+                .capture
+                .sample(self.gate, hidden, over, alt, || RawDevice::acquire(main))
+            {
+                self.release();
             }
-            if should && !self.captured {
-                let mut n = 0;
-                let len = size_of::<RAWINPUTDEVICE>() as u32;
-                GetRegisteredRawInputDevices(null_mut(), &mut n, len);
-                let mut all = vec![RAWINPUTDEVICE::default(); n as usize];
-                if n > 0 {
-                    GetRegisteredRawInputDevices(all.as_mut_ptr(), &mut n, len);
-                    self.prior = all
-                        .into_iter()
-                        .find(|v| v.usUsagePage == 1 && v.usUsage == 2)
-                }
-                let raw = RAWINPUTDEVICE {
-                    usUsagePage: 1,
-                    usUsage: 2,
-                    dwFlags: 0,
-                    hwndTarget: main,
-                };
-                if RegisterRawInputDevices(&raw, 1, len) != 0 {
-                    self.registered = main;
-                    self.captured = true;
-                }
-            }
-            if self.captured {
-                if ClipCursor(&r) != 0 {
-                    self.clip = Some(r)
-                }
+            if let Capture::Captured(device) = &mut self.capture {
+                device.clip(r);
                 self.lease(true);
                 32
             } else if self.held {
@@ -595,14 +543,16 @@ impl Input {
                 if (m.wParam == 18 && GetAsyncKeyState(17) < 0)
                     || (m.wParam == 17 && GetAsyncKeyState(18) < 0)
                 {
-                    self.released = true
+                    self.gate = Gate::ManualRelease
                 }
-                if self.captured {
+                if self.captured() {
                     self.release()
                 }
                 return false;
             }
-            if code == WM_INPUT && self.captured {
+            if code == WM_INPUT
+                && let Capture::Captured(device) = &mut self.capture
+            {
                 let mut raw: RAWINPUT = zeroed();
                 let mut n = size_of::<RAWINPUT>() as u32;
                 if GetRawInputData(
@@ -614,22 +564,7 @@ impl Input {
                 ) != u32::MAX
                     && raw.header.dwType == RIM_TYPEMOUSE
                 {
-                    let a = raw.data.mouse;
-                    let (mut dx, mut dy) = (a.lLastX, a.lLastY);
-                    if a.usFlags & 1 != 0 {
-                        let vs = a.usFlags & 2 != 0;
-                        let (x, y) = (
-                            (dx as i64 * GetSystemMetrics(if vs { 78 } else { 0 }) as i64 / 65535)
-                                as i32,
-                            (dy as i64 * GetSystemMetrics(if vs { 79 } else { 1 }) as i64 / 65535)
-                                as i32,
-                        );
-                        let old = self.absolute.replace((x, y)).unwrap_or((x, y));
-                        dx = x - old.0;
-                        dy = y - old.1
-                    } else {
-                        self.absolute = None
-                    }
+                    let (dx, dy) = device.movement(raw.data.mouse);
                     if dx != 0 || dy != 0 {
                         self.raw += 1;
                         self.send(Packet(1, dx, dy));
@@ -657,24 +592,19 @@ impl Input {
             if b != 0 {
                 self.clicks += 1;
                 let down = !matches!(code, 0x202 | 0x205 | 0x208 | 0x20c);
-                if down {
-                    self.buttons |= 1 << b;
-                    self.released = false
-                } else {
-                    self.buttons &= !(1 << b)
-                }
-                if self.captured {
+                self.gate.button(b, down);
+                if self.captured() {
                     return self.send(Packet(2, b, down as _));
                 }
             }
-            if self.captured && matches!(code, 0x20a | 0x20e) {
+            if self.captured() && matches!(code, 0x20a | 0x20e) {
                 return self.send(Packet(
                     4,
                     (code == 0x20e) as _,
                     (m.wParam >> 16) as i16 as i32,
                 ));
             }
-            self.captured && code == WM_MOUSEMOVE
+            self.captured() && code == WM_MOUSEMOVE
         }
     }
 }
@@ -747,10 +677,9 @@ mod tests {
                 assert!(q.push(Packet(2, 1, 1)));
             }
         }
-        input.captured = true;
-        input.polling = true;
+        input.capture = Capture::Polling;
         assert!(!input.send(Packet(2, 1, 0)));
-        assert!(!input.captured && !input.polling && !input.diagnostic_ready());
+        assert!(!input.captured() && !input.capture.polling() && !input.diagnostic_ready());
         let mut q = input.sig.q.lock().unwrap();
         q.reply([1; 36]);
         assert!(q.events.is_empty() && q.until.is_none());

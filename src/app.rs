@@ -1455,7 +1455,7 @@ impl App {
                             if self
                                 .input
                                 .as_ref()
-                                .is_some_and(|i| !i.captured && i.visible_cursor())
+                                .is_some_and(|i| !i.captured() && i.visible_cursor())
                             {
                                 break;
                             }
@@ -1510,7 +1510,7 @@ impl App {
                     }
                     "mouse" => {
                         ensure!(x.unsigned_abs() <= 500 && y.unsigned_abs() <= 500);
-                        if let Some(i) = self.input.as_mut().filter(|i| i.captured) {
+                        if let Some(i) = self.input.as_mut().filter(|i| i.captured()) {
                             ensure!(i.send(Packet(1, x, y)), "Input channel closed");
                         } else {
                             let at = agent::cursor();
@@ -1555,7 +1555,7 @@ impl App {
                     }
                     "click" => {
                         ensure!(x >= 0 && x < r.right - r.left && y >= 0 && y < r.bottom - r.top);
-                        if let Some(i) = self.input.as_mut().filter(|i| i.captured) {
+                        if let Some(i) = self.input.as_mut().filter(|i| i.captured()) {
                             ensure!(
                                 i.send(Packet(2, 1, 1)) && i.send(Packet(2, 1, 0)),
                                 "Input channel closed"
