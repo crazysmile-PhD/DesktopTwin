@@ -32,6 +32,20 @@ impl Snapshot {
             && matches!(self, Self::Reported {session,token} if *session == intent.session
             && !token.is_empty() && *token == intent.token)
     }
+    // The pipe ACK may arrive after a desktop change. Consume only our
+    // original ticket and never invalidate a newer snapshot on a late ACK.
+    pub fn confirm(
+        &mut self,
+        intent: &ExitIntent,
+        control: &Control,
+        read: impl FnOnce() -> Result<Option<u32>>,
+    ) -> bool {
+        if !self.accepts(intent, control.can_logoff(intent.session)) {
+            return false;
+        }
+        *self = Self::Unread;
+        matches!(read(), Ok(current) if current == intent.session)
+    }
 }
 
 /// Holding the mutex loans this receiver to exactly one request. Status
@@ -148,6 +162,37 @@ mod tests {
         snapshot = Snapshot::Unread;
         assert!(!snapshot.accepts(&intent, true));
         assert_ne!(snapshot.observe(Some(5)), intent.token);
+    }
+    #[test]
+    fn exit_ack_checks_the_current_desktop_once_without_consuming_a_later_token() -> Result<()> {
+        let mut control = Control::default();
+        control.attach(5)?;
+        let mut snapshot = Snapshot::Unread;
+        for seen in [None, Some(5)] {
+            let ticket = |snapshot: &mut Snapshot| ExitIntent {
+                token: snapshot.observe(seen).into(),
+                session: seen,
+                logoff: false,
+            };
+            let old = ticket(&mut snapshot);
+            assert!(!snapshot.confirm(&old, &control, || Ok(Some(6))));
+            assert!(!snapshot.confirm(&old, &control, || panic!("already consumed")));
+            let unreadable = ticket(&mut snapshot);
+            assert!(!snapshot.confirm(&unreadable, &control, || bail!("WTS unavailable")));
+            let current = ticket(&mut snapshot);
+            assert!(!snapshot.confirm(&old, &control, || panic!("stale")));
+            assert!(snapshot.confirm(&current, &control, || Ok(seen)));
+            assert!(!snapshot.confirm(&current, &control, || panic!("duplicate")));
+        }
+        let mut owner = Control::default();
+        owner.simulated_owner(5, 17)?;
+        let exit = ExitIntent {
+            token: snapshot.observe(Some(17)).into(),
+            session: Some(17),
+            logoff: true,
+        };
+        assert!(!snapshot.confirm(&exit, &owner, || Ok(Some(18))));
+        Ok(())
     }
     #[test]
     fn receiver_reuses_a_live_session_and_discards_desynchronized_pipes() {

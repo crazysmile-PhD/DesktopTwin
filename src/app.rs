@@ -1614,14 +1614,10 @@ impl App {
                 }
             }
             Event::Exit(intent) => {
-                if self
-                    .snapshot
-                    .accepts(&intent, self.control.can_logoff(intent.session))
-                {
+                if self.snapshot.confirm(&intent, &self.control, child) {
                     if intent.logoff {
                         self.shutdown(CloseKind::Exit, Some(intent.session))?
                     } else {
-                        self.snapshot = Snapshot::Unread;
                         self.process = Process::ExitRequested
                     }
                 }
