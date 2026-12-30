@@ -24,7 +24,9 @@ impl LastLaunch {
         if self.state.is_empty() {
             return Json::Null;
         }
-        let current_pid = (self.pid != 0 && self.state != "handoff").then_some(self.pid);
+        let current_pid =
+            (self.pid != 0 && self.state != "handoff" && !self.state.starts_with("hyp"))
+                .then_some(self.pid);
         let label = message(&self.state).trim_end_matches(" · 点此查看");
         json!({"status":self.state,"pid":current_pid,"message":label})
     }
@@ -54,7 +56,10 @@ impl LastLaunch {
     }
     pub fn pending(&self, path: &str) -> bool {
         self.file.eq_ignore_ascii_case(path)
-            && matches!(self.state.as_str(), "waiting" | "slow" | "hung")
+            && matches!(
+                self.state.as_str(),
+                "waiting" | "slow" | "hung" | "hypWaiting"
+            )
     }
 }
 pub struct Watch {
@@ -93,6 +98,10 @@ impl Watch {
                     | "visible"
                     | "background"
                     | "handoff"
+                    | "hypWaiting"
+                    | "hypAdmin"
+                    | "hypWindow"
+                    | "hypUnknown"
                     | "unknown"
             ));
             update(state);
@@ -141,6 +150,7 @@ pub fn observe(
     ensure!(valid(name, PREFIX));
     let mut pipe = Pipe::open(name, parent)?;
     let start = Instant::now();
+    let hyp = crate::hoyoplay::core_for(file);
     let mut visible_since = None;
     let mut offered = false;
     let mut button = None;
@@ -153,6 +163,28 @@ pub fn observe(
             .previous
             .filter(|_| latest && visible_since.is_none() && start.elapsed() < ms(3000));
         let mut state = launch_window::inspect_with_focus(target, created, focus);
+        if let Some(core) = &hyp {
+            // The bootstrapper can display an error dialog and then exit.
+            // Only the actual versioned HYP.exe counts as a confirmed window.
+            let (status, done) = hyp_feedback(
+                launch_window::visible_for_file(core).is_some(),
+                state == "exited",
+                elevated(),
+                start.elapsed(),
+            );
+            if status != last || done {
+                pipe.send(
+                    &json!({"state":status,"done":done}),
+                    Instant::now() + ms(1500),
+                )?;
+                last = status;
+            }
+            if done {
+                return Ok(());
+            }
+            pause(250);
+            continue;
+        }
         if state == "background" && last == "visible" {
             return pipe.send(
                 &json!({"state":last,"done":true}),
@@ -214,9 +246,30 @@ pub fn observe(
     }
 }
 
+fn hyp_feedback(
+    visible: bool,
+    exited: bool,
+    admin: bool,
+    elapsed: Duration,
+) -> (&'static str, bool) {
+    if visible {
+        ("hypWindow", true)
+    } else if exited && !admin && elapsed >= ms(1500) {
+        ("hypAdmin", true)
+    } else if elapsed >= ms(30000) {
+        ("hypUnknown", true)
+    } else {
+        ("hypWaiting", false)
+    }
+}
+
 pub fn message(state: &str) -> &'static str {
     match state {
         "starting" => "正在启动",
+        "hypWaiting" => "等待 HoYoPlay 主窗口",
+        "hypAdmin" => "HoYoPlay 需要管理员 · 点此查看",
+        "hypWindow" => "已检测到 HoYoPlay 主窗口",
+        "hypUnknown" => "未确认 HoYoPlay 主窗口 · 点此查看",
         "preparing" => "等待启动确认 · 点此查看",
         "waiting" => "等待窗口出现",
         "slow" => "仍未出现窗口 · 点此查看",
@@ -238,6 +291,11 @@ pub fn message(state: &str) -> &'static str {
 
 pub fn help(state: &str) -> &'static str {
     match state {
+        "hypWaiting" => "启动器已运行，正在检查 HYP.exe 的实际窗口。",
+        "hypAdmin" => {
+            "启动器已退出。该版本的 HYP.exe 要求管理员权限，分身中没有检测到它的可见窗口。可使用 DesktopTwin-HoYoPlay.exe 单次启动，无需注销分身。"
+        }
+        "hypUnknown" => "未检测到 HYP.exe 的可见窗口，请查看分身任务栏、托盘和 HoYoPlay 日志。",
         "starting" | "preparing" => {
             "尚未收到助手的启动或切换结果。刚登录时分身可能仍在准备，请勿重复启动。"
         }
@@ -276,6 +334,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hoyoplay_checks_the_core_and_never_assumes_elevation_will_fix_every_exit() {
+        assert_eq!(
+            hyp_feedback(false, false, false, ms(2500)),
+            ("hypWaiting", false)
+        );
+        assert_eq!(
+            hyp_feedback(false, true, false, ms(2500)),
+            ("hypAdmin", true)
+        );
+        assert_eq!(
+            hyp_feedback(true, true, false, ms(2500)),
+            ("hypWindow", true)
+        );
+        assert_eq!(
+            hyp_feedback(false, true, true, ms(2500)),
+            ("hypWaiting", false)
+        );
+        assert_eq!(
+            hyp_feedback(false, true, true, ms(30000)),
+            ("hypUnknown", true)
+        );
+    }
     #[test]
     fn completion_allows_retry_and_snapshot_omits_local_paths() {
         let mut item = LastLaunch {

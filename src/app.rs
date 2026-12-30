@@ -176,7 +176,7 @@ impl App {
         }
         if matches!(
             status,
-            "visible" | "focused" | "minimized" | "handoff" | "background"
+            "visible" | "focused" | "minimized" | "handoff" | "background" | "hypWindow"
         ) && self.last_launch.remember
         {
             self.last_launch.remember = false;
@@ -192,8 +192,8 @@ impl App {
             9,
             match status {
                 "starting" => 1500,
-                "preparing" | "waiting" | "slow" | "hung" => 0,
-                "visible" | "focused" => 4000,
+                "preparing" | "waiting" | "slow" | "hung" | "hypWaiting" => 0,
+                "visible" | "focused" | "hypWindow" => 4000,
                 _ => 14000,
             },
         );
@@ -975,9 +975,28 @@ impl App {
                 }
             }
             SHOW_LAUNCH => {
-                self.release();
-                info(self.h, &self.last_launch.details());
-                self.poll();
+                let details = self.last_launch.details();
+                if self.last_launch.state == "hypAdmin"
+                    && !self.agent
+                    && !self.cfg.session.watch_mode
+                {
+                    let id = self.require(true)?;
+                    self.release();
+                    let accepted = confirm(
+                        self.h,
+                        &format!(
+                            "{details}\n\n要请求 Windows 授权，在当前分身启动一次 HoYoPlay 吗？不传递额外参数。"
+                        ),
+                    );
+                    self.poll();
+                    if accepted {
+                        crate::hoyoplay::request(id)?;
+                    }
+                } else {
+                    self.release();
+                    info(self.h, &details);
+                    self.poll();
+                }
             }
             DROP_EXE => {
                 if let Some(file) = ui::take_drop() {

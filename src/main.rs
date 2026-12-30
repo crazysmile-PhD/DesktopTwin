@@ -53,6 +53,8 @@ fn probe() -> Result<Json> {
 mod app;
 mod diag;
 mod game_status;
+mod hoyoplay;
+mod hyp_install;
 mod issue;
 mod launch_watch;
 mod launch_window;
@@ -84,6 +86,11 @@ fn start(a: &[String]) -> Result<i32> {
         return Ok(fps::run(a));
     }
     match first {
+        "" if a.is_empty() && hoyoplay::is_shortcut() => {
+            let id = child()?.context("请先打开 DesktopTwin 并连接分身，再启动 HoYoPlay。")?;
+            hoyoplay::request(id)?;
+        }
+        "--hoyoplay-once" => hoyoplay::approved(a)?,
         #[cfg(feature = "bench")]
         "--bench-child-sessions" if a.len() == 2 => {
             ensure!(
@@ -150,7 +157,7 @@ fn main() {
             let s = format!("{e:#}");
             eprintln!("{s}");
             log(&s);
-            if args.is_empty() {
+            if args.is_empty() || args.first().is_some_and(|s| s == "--hoyoplay-once") {
                 info(null_mut(), &s)
             }
             1
