@@ -1,6 +1,6 @@
 //! Process admission, connection attempts and shutdown policy. No Win32 work
 //! happens here. The UI performs the effects selected by these transitions.
-use crate::common::{Instant, ms};
+use crate::common::{Arc, AtomicBool, Instant, Ordering, ms};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -253,9 +253,74 @@ impl Attempts {
     }
 }
 
+/// Each active generation owns one cancellation flag. Retired flags are
+/// never switched on again, even when Windows recycles a session ID.
+#[derive(Default)]
+pub struct Generation {
+    epoch: u64,
+    activity: Activity,
+}
+#[derive(Default)]
+enum Activity {
+    #[default]
+    Inactive,
+    Active(Arc<AtomicBool>),
+}
+impl Generation {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn start(&mut self) {
+        if matches!(self.activity, Activity::Inactive) {
+            self.activity = Activity::Active(Arc::new(AtomicBool::new(true)));
+        }
+    }
+    pub fn active(&self) -> Option<Arc<AtomicBool>> {
+        match &self.activity {
+            Activity::Inactive => None,
+            Activity::Active(token) => Some(token.clone()),
+        }
+    }
+    pub fn cancel(&mut self) {
+        if let Activity::Active(token) = std::mem::take(&mut self.activity) {
+            token.store(false, Ordering::Release);
+        }
+    }
+    pub fn invalidate(&mut self) {
+        self.cancel();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+}
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.cancel()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalidation_and_drop_revoke_only_the_original_work() {
+        let mut generation = Generation::default();
+        assert!(generation.active().is_none());
+        generation.invalidate();
+        generation.start();
+        let old = generation.active().unwrap();
+        let epoch = generation.epoch();
+        generation.invalidate();
+        assert_ne!(generation.epoch(), epoch);
+        generation.start();
+        let current = generation.active().unwrap();
+        assert!(!old.load(Ordering::Acquire));
+        assert!(current.load(Ordering::Acquire));
+        generation.cancel();
+        assert!(!current.load(Ordering::Acquire));
+        generation.start();
+        let last = generation.active().unwrap();
+        drop(generation);
+        assert!(!last.load(Ordering::Acquire));
+    }
     #[test]
     fn singleton_and_consent_are_separate_for_agents() {
         assert_eq!(Role::Gui.entry(false, true), Entry::Elevate);

@@ -1,6 +1,6 @@
 use crate::lifecycle::{
-    Advance, Attempts, AutoStart, Close, CloseKind, Consent, Due, Entry, Feature, Logoff, Phase,
-    Process, RdpSlot, Retry, Role,
+    Advance, Attempts, AutoStart, Close, CloseKind, Consent, Due, Entry, Feature, Generation,
+    Logoff, Phase, Process, RdpSlot, Retry, Role,
 };
 use crate::{
     agent, bridge,
@@ -25,14 +25,11 @@ struct App {
     cfg: Settings,
     role: Role,
     control: Control,
-    connection_lock: Option<Handle>,
     phase: Phase,
     attempts: Attempts,
     auto: AutoStart,
-    epoch: u64,
+    work: Generation,
     guard: Option<guard::Guard>,
-    session: Option<u32>,
-    active: Arc<AtomicBool>,
     agent_peer: Arc<Mutex<Option<bridge::Peer>>>,
     input: RelativeInput,
     token: String,
@@ -220,21 +217,20 @@ impl App {
         if self.phase == Phase::Live
             && self.cfg.session.relative_mouse_mode
             && !self.role.agent()
-            && let Some(id) = self.session
+            && let Some(id) = self.control.session()
         {
-            self.input = Input::start(id, self.epoch, self.mail.clone());
+            self.input = Input::start(id, self.work.epoch(), self.mail.clone());
             self.poll()
         }
     }
     fn invalidate(&mut self) {
         self.batch = None;
         self.control.disconnect();
-        self.active.store(false, Ordering::Release);
+        self.work.invalidate();
         self.meter.reset();
         self.release();
         self.input = RelativeInput::Disabled;
         self.agent_peer = Arc::new(Mutex::new(None));
-        self.epoch += 1;
         self.dispatch = Dispatch::Idle;
         self.last_launch = LastLaunch::default();
         self.timer(Timer::Launch, 0);
@@ -251,7 +247,7 @@ impl App {
         self.error = Some(s.clone());
         self.remember(&s);
         self.rdp.disconnect();
-        self.connection_lock = None;
+        self.control.release();
         unsafe {
             ShowWindow(self.rdp.h, SW_HIDE);
         }
@@ -297,7 +293,7 @@ impl App {
             }
             Feature::Enable => unsafe { yes(WTSEnableChildSessions(1))? },
         }
-        if self.connection_lock.is_none() {
+        self.control.reserve(existing, || {
             let lock = Handle::wrap(unsafe {
                 CreateMutexW(null(), 0, w(r"Global\DesktopTwin.Connection").as_ptr())
             })?;
@@ -305,11 +301,9 @@ impl App {
                 unsafe { GetLastError() } != ERROR_ALREADY_EXISTS,
                 "已有连接，请用 attach 接入当前分身。"
             );
-            ensure!(child()? == existing, "分身已改变，请重新确认");
-            self.connection_lock = Some(lock);
-        }
+            Ok((lock, child()?))
+        })?;
         self.auto = AutoStart::new(self.role, settings, existing);
-        self.session = existing;
         self.attempts = Attempts::new(settings);
         self.error = None;
         self.begin()
@@ -336,18 +330,18 @@ impl App {
             }
             Advance::UseInitial => {}
             Advance::Replace => {
-                self.rdp =
-                    Rdp::new(self.h, self.mail.clone(), self.epoch).context("重新创建 RDP 控件")?;
+                self.rdp = Rdp::new(self.h, self.mail.clone(), self.work.epoch())
+                    .context("重新创建 RDP 控件")?;
             }
         }
         self.slot = RdpSlot::Used;
         self.layout();
         let before = child()?;
-        if let Some(id) = self.session {
+        if let Some(id) = self.control.session() {
             ensure!(before == Some(id), "会话已改变，已取消重连")
         }
         self.auto.observe(before);
-        self.active = Arc::new(AtomicBool::new(true));
+        self.work.start();
         let (fb, hw) = self
             .rdp
             .setup(&self.cfg.session, self.role.agent())
@@ -389,12 +383,10 @@ impl App {
         self.guard.take();
         self.timer(Timer::Connection, 0);
         let id = child()?.context("Windows 未确认子会话")?;
-        ensure!(self.session.is_none_or(|was| was == id), "分身已被替换");
-        self.session = Some(id);
+        self.control.login(id)?;
         self.phase = Phase::Live;
         self.error = None;
         self.token.clear();
-        self.active.store(true, Ordering::Release);
         self.apply_control();
         self.layout();
         if self.focus() && !self.cfg.session.watch_mode {
@@ -426,7 +418,7 @@ impl App {
         Ok(())
     }
     fn require(&self, input: bool) -> Result<u32> {
-        let id = self.session.context("No session")?;
+        let id = self.control.session().context("No session")?;
         ensure!(
             self.phase == Phase::Live
                 && (if self.control.attached() {
@@ -446,16 +438,10 @@ impl App {
     fn apply_control(&mut self) {
         let watch = self.cfg.session.watch_mode;
         if self.phase == Phase::Live
-            && !self.control.attached()
-            && let Some(id) = self.session
+            && let Some(active) = self.work.active()
         {
-            self.control.owner(
-                id,
-                self.epoch,
-                watch,
-                self.active.clone(),
-                self.mail.clone(),
-            );
+            self.control
+                .owner(self.work.epoch(), watch, active, self.mail.clone());
         }
         unsafe {
             EnableWindow(self.rdp.h, (!watch) as _);
@@ -513,14 +499,15 @@ impl App {
             "分身或启动状态已改变，请重新确认。"
         );
         let serial = self.last_launch.serial.wrapping_add(1);
-        let batch = crate::batch::Batch::start(&items, id, self.epoch, serial, self.mail.clone())?;
+        let batch =
+            crate::batch::Batch::start(&items, id, self.work.epoch(), serial, self.mail.clone())?;
         self.last_launch = LastLaunch {
             serial,
             ..Default::default()
         };
         self.batch = Some(batch);
         self.dispatch = Dispatch::Batch(LaunchId {
-            epoch: self.epoch,
+            epoch: self.work.epoch(),
             serial,
         });
         self.show_batch_progress();
@@ -623,6 +610,7 @@ impl App {
             }
             bail!("该程序正在等待窗口出现，未重复启动")
         }
+        let active = self.work.active().context("No active connection")?;
         self.batch = None;
         let serial = self.last_launch.serial.wrapping_add(1);
         self.last_launch = LastLaunch {
@@ -632,9 +620,8 @@ impl App {
             remember: interactive && !admin && args.is_empty(),
             ..Default::default()
         };
-        let active = self.active.clone();
         let key = LaunchId {
-            epoch: self.epoch,
+            epoch: self.work.epoch(),
             serial,
         };
         let m = self.mail.clone();
@@ -725,7 +712,7 @@ impl App {
             || tr("Main.Status.Closing"),
             |session| tr("Main.Status.Closing.LoggingOff").replace("{0}", &session.to_string()),
         ));
-        let epoch = self.epoch;
+        let epoch = self.work.epoch();
         let m = self.mail.clone();
         self.timer(Timer::Logoff, 15000);
         thread::spawn(move || {
@@ -1189,9 +1176,9 @@ impl App {
             self.token = nonce()
         }
         let connected = if self.control.attached() {
-            let live = self.session == id && id.is_some_and(bridge::session_active);
+            let live = self.control.observe_attachment(id, bridge::session_active);
             if !live && self.phase == Phase::Live {
-                self.active.store(false, Ordering::Release);
+                self.work.cancel();
                 self.agent_peer = Arc::new(Mutex::new(None));
                 self.phase = self.phase.fail();
                 self.error = Some("分身已断开，请重新接入。".into());
@@ -1200,8 +1187,10 @@ impl App {
         } else {
             self.rdp.state()
         };
-        let logged =
-            self.phase == Phase::Live && id.is_some() && id == self.session && connected == 1;
+        let logged = self.phase == Phase::Live
+            && id.is_some()
+            && id == self.control.session()
+            && connected == 1;
         let status = self.phase.public(logged);
         let ready = self
             .agent_peer
@@ -1216,7 +1205,7 @@ impl App {
         });
         if self.role.agent() {
             state["attached"] = json!(self.control.attached());
-            state["canLogoff"] = json!(self.can_logoff(id));
+            state["canLogoff"] = json!(self.control.can_logoff(id));
             state["exitToken"] = json!(self.token);
             return Ok(state);
         }
@@ -1235,12 +1224,6 @@ impl App {
         state["inputFocused"] = json!(f == v || unsafe { IsChild(v, f) != 0 });
         state["cursor"] = agent::cursor_state();
         Ok(state)
-    }
-    fn can_logoff(&self, id: Option<u32>) -> bool {
-        !self.control.attached()
-            && self.connection_lock.is_some()
-            && id.is_some()
-            && self.session == id
     }
     fn request(
         &mut self,
@@ -1261,7 +1244,7 @@ impl App {
             "game_status" => return crate::game_status::inspect(self.require(false)?).map(Some),
             "fps" => {
                 let id = self.require(false)?;
-                let active = self.active.clone();
+                let active = self.work.active().context("No active connection")?;
                 thread::spawn(move || {
                     let v = fps::one(id).and_then(|v| {
                         ensure!(active.load(Ordering::Acquire), "session changed");
@@ -1282,10 +1265,9 @@ impl App {
                     id != session(pid())? && Some(id) == self.reported,
                     "Read state before attaching"
                 );
-                self.session = Some(id);
-                self.control.attach(id);
+                self.control.attach(id)?;
                 self.phase = Phase::Live;
-                self.active = Arc::new(AtomicBool::new(true));
+                self.work.start();
                 self.token.clear();
                 return self.state().map(Some);
             }
@@ -1342,7 +1324,7 @@ impl App {
                     !self.token.is_empty()
                         && q["exittoken"] == self.token
                         && self.reported == id
-                        && self.can_logoff(id) == (q["logoff"] == true),
+                        && self.control.can_logoff(id) == (q["logoff"] == true),
                     "Read state and confirm the current session before exit."
                 );
                 return Ok(Some(
@@ -1375,7 +1357,7 @@ impl App {
                 let id = self.require(input)?;
                 let attached = self.control.attached();
                 let cell = self.agent_peer.clone();
-                let active = self.active.clone();
+                let active = self.work.active().context("No active connection")?;
                 thread::spawn(move || {
                     let r = (|| -> Result<Json> {
                         let mut connection = cell.lock().unwrap();
@@ -1623,12 +1605,12 @@ impl App {
     }
     fn accepts_desktop_event(&self, source: DesktopSource) -> bool {
         self.phase == Phase::Live
-            && self.session == Some(source.session)
-            && source.epoch == self.epoch
+            && self.control.session() == Some(source.session)
+            && source.epoch == self.work.epoch()
             && self.control.accepts(source)
     }
     fn finish_single(&mut self, id: LaunchId) -> bool {
-        id.epoch == self.epoch
+        id.epoch == self.work.epoch()
             && id.serial == self.last_launch.serial
             && self.dispatch.finish(Dispatch::Single(id))
     }
@@ -1647,21 +1629,21 @@ impl App {
             }
             Event::Exit(tok, id) => {
                 if !tok.is_empty() && self.token == tok && self.reported == id {
-                    if !self.can_logoff(id) {
+                    if !self.control.can_logoff(id) {
                         self.process = Process::ExitRequested
                     } else {
                         self.shutdown(CloseKind::Exit, Some(id))?
                     }
                 }
             }
-            Event::ListProgress(epoch, serial, i, progress) if epoch == self.epoch => {
+            Event::ListProgress(epoch, serial, i, progress) if epoch == self.work.epoch() => {
                 if let Some(batch) = self.batch.as_mut().filter(|b| b.serial == serial) {
                     batch.update(i, progress);
                     self.show_batch_progress();
                 }
             }
             Event::ListDispatched(epoch, serial)
-                if epoch == self.epoch
+                if epoch == self.work.epoch()
                     && self.batch.as_ref().is_some_and(|b| b.serial == serial)
                     && self
                         .dispatch
@@ -1746,13 +1728,15 @@ impl App {
                 self.launch_status(if focused { "focused" } else { "waiting" })
             }
             Event::LaunchUpdate(key, pid, state)
-                if key.epoch == self.epoch
+                if key.epoch == self.work.epoch()
                     && key.serial == self.last_launch.serial
                     && pid == self.last_launch.pid =>
             {
                 self.launch_status(&state);
             }
-            Event::InputFailed(id, s) if id.epoch == self.epoch && self.input.fail(id, &s) => {
+            Event::InputFailed(id, s)
+                if id.epoch == self.work.epoch() && self.input.fail(id, &s) =>
+            {
                 self.timer(Timer::Input, 0);
                 self.remember(&s);
                 self.announce(s)
@@ -1767,15 +1751,14 @@ impl App {
                 self.poll()
             }
 
-            Event::Logoff(n, result) if n == self.epoch => {
+            Event::Logoff(n, result) if n == self.work.epoch() => {
                 let action = self.phase.logoff(result);
                 if action != Logoff::Stale {
                     self.timer(Timer::Logoff, 0);
                 }
                 match action {
                     Logoff::Disabled => {
-                        self.connection_lock = None;
-                        self.session = None;
+                        self.control.clear();
                         self.announce(tr("Svc.Status.ChildSessionsDisabled"))
                     }
                     Logoff::Exit => self.process = Process::ExitRequested,
@@ -2004,14 +1987,11 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             cfg,
             role,
             control: Control::default(),
-            connection_lock: None,
             phase: Phase::Idle,
             attempts: Attempts::new(false),
             auto: AutoStart::Off,
-            epoch: 0,
+            work: Generation::default(),
             guard: None,
-            session: None,
-            active: Arc::new(AtomicBool::new(false)),
             agent_peer: Arc::new(Mutex::new(None)),
             input: RelativeInput::Disabled,
             token: String::new(),
