@@ -37,15 +37,14 @@ impl Registration {
     fn finish(
         &mut self,
         delete: impl FnOnce(&str) -> Result<()>,
-        absent: impl FnOnce(&str) -> bool,
+        absent: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
         let Self::Verified(_) = self else {
             bail!("Worker not verified")
         };
         self.remove(|name| {
             delete(name)?;
-            ensure!(absent(name), "Temporary task remains registered");
-            Ok(())
+            absent(name)
         })
     }
 }
@@ -57,6 +56,20 @@ pub(super) struct Task {
 fn delete(folder: &Obj, name: &str) -> Result<()> {
     folder.call("DeleteTask", &mut [name.into(), 0.into()])?;
     Ok(())
+}
+fn confirm_absent(lookup: Result<Var>) -> Result<()> {
+    // A failed RPC or access check cannot confirm that a task disappeared.
+    const NOT_FOUND: i32 = 0x80070002u32 as i32;
+    match lookup {
+        Ok(_) => bail!("Temporary task remains registered"),
+        Err(e)
+            if e.downcast_ref::<InvocationError>()
+                .is_some_and(|err| err.code == NOT_FOUND) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.context("Cannot verify temporary task removal")),
+    }
 }
 impl Task {
     pub fn registered(folder: Obj, name: String) -> Self {
@@ -76,7 +89,7 @@ impl Task {
         self.registration.verify(hello, who, id, mode, admin)?;
         self.registration.finish(
             |name| delete(&self.folder, name),
-            |name| self.folder.call("GetTask", &mut [name.into()]).is_err(),
+            |name| confirm_absent(self.folder.call("GetTask", &mut [name.into()])),
         )
     }
 }
@@ -153,13 +166,17 @@ mod tests {
         }
         state.verify(&hello, 3, 7, "launch", false)?;
         assert!(state.finish(|_| bail!("busy"), |_| panic!()).is_err());
-        assert!(state.finish(|_| Ok(()), |_| false).is_err());
+        assert!(
+            state
+                .finish(|_| Ok(()), |_| confirm_absent(Ok(Var::default())))
+                .is_err()
+        );
         state.finish(
             |name| {
                 assert_eq!(name, "test");
                 Ok(())
             },
-            |_| true,
+            |_| Ok(()),
         )?;
         state.remove(|_| panic!("duplicate delete"))?;
         assert!(matches!(state, Registration::Removed));
@@ -167,6 +184,42 @@ mod tests {
         unverified.remove(|_| Ok(()))?;
         assert!(matches!(unverified, Registration::Removed));
         Ok(())
+    }
+    #[test]
+    fn only_an_explicit_not_found_confirms_task_removal() -> Result<()> {
+        use windows_sys::Win32::System::Com::EXCEPINFO;
+        let _apt = Apartment::new()?;
+        let missing = 0x80070002u32 as i32;
+        for (hr, scode, absent) in [
+            (missing, 0, true),
+            (DISP_E_EXCEPTION, missing, true),
+            (E_ACCESSDENIED, 0, false),
+            (E_FAIL, missing, false),
+            (DISP_E_EXCEPTION, E_ACCESSDENIED, false),
+        ] {
+            let lookup = detailed(
+                hr,
+                EXCEPINFO {
+                    scode,
+                    ..Default::default()
+                },
+            )
+            .map(|()| Var::default())
+            .context("COM GetTask");
+            assert_eq!(confirm_absent(lookup).is_ok(), absent);
+        }
+        assert!(confirm_absent(Err(anyhow!("COM 0x80070002"))).is_err());
+        Ok(())
+    }
+    #[test]
+    #[ignore = "Read-only lookup in the local Windows Task Scheduler"]
+    fn scheduler_missing_task_preserves_the_native_error_code() -> Result<()> {
+        let _apt = Apartment::new()?;
+        let service = Obj::create("Schedule.Service")?;
+        service.call("Connect", &mut [])?;
+        let folder = service.call("GetFolder", &mut ["\\".into()])?.obj()?;
+        let name = format!("DesktopTwin-Test-Missing-{}", nonce());
+        confirm_absent(folder.call("GetTask", &mut [name.as_str().into()]))
     }
     #[test]
     fn cleanup_waits_for_the_last_registration_or_the_deadline() {
