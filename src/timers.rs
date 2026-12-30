@@ -18,6 +18,7 @@ pub enum Timer {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     Armed(usize),
+    Fallback(usize, Instant),
     Queued(usize),
 }
 
@@ -32,7 +33,7 @@ impl Schedule {
     fn cancel(&mut self, timer: Timer) -> Option<usize> {
         match self.slots.remove(&timer) {
             Some(State::Armed(key)) => Some(key),
-            Some(State::Queued(_)) | None => None,
+            Some(State::Queued(_) | State::Fallback(..)) | None => None,
         }
     }
     fn arm(&mut self, timer: Timer) -> usize {
@@ -43,13 +44,47 @@ impl Schedule {
             if !self
                 .slots
                 .values()
-                .any(|s| matches!(*s, State::Armed(k) | State::Queued(k) if k == self.next))
+                .any(|s| matches!(*s, State::Armed(k) | State::Fallback(k, _) | State::Queued(k) if k == self.next))
             {
                 break;
             }
         }
         self.slots.insert(timer, State::Armed(self.next));
         self.next
+    }
+    fn install(
+        &mut self,
+        timer: Timer,
+        delay: u32,
+        now: Instant,
+        native: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        let key = self.arm(timer);
+        if native(key) {
+            return true;
+        }
+        self.slots
+            .insert(timer, State::Fallback(key, now + ms(delay.into())));
+        false
+    }
+    // A failed SetTimer must not discard the only wake-up for connection,
+    // logoff or capture. Use the existing message loop, not a timer thread.
+    fn wait(&mut self, now: Instant, mut post: impl FnMut(usize)) -> u32 {
+        let mut delay = INFINITE;
+        for state in self.slots.values_mut() {
+            if let State::Fallback(key, deadline) = *state {
+                if deadline <= now {
+                    *state = State::Queued(key);
+                    post(key);
+                } else {
+                    let left = (deadline - now)
+                        .as_millis()
+                        .clamp(1, (INFINITE - 1) as u128);
+                    delay = delay.min(left as u32);
+                }
+            }
+        }
+        delay
     }
     fn queue(&mut self, key: usize) -> bool {
         let Some(slot) = self.slots.values_mut().find(|s| **s == State::Armed(key)) else {
@@ -116,14 +151,24 @@ pub fn set(h: HWND, timer: Timer, delay: u32) {
                 KillTimer(h, key);
             }
         }
-        if delay != 0 {
-            let key = s.arm(timer);
-            if unsafe { SetTimer(h, key, delay, None) } == 0 {
-                s.cancel(timer);
-                log(format!("无法安排计时器 {timer:?}"));
-            }
+        if delay != 0
+            && !s.install(timer, delay, Instant::now(), |key| unsafe {
+                SetTimer(h, key, delay, None) != 0
+            })
+        {
+            log(format!("无法安排计时器 {timer:?}，改由消息循环等待"));
         }
     });
+}
+
+pub fn wait(h: HWND) -> u32 {
+    HOST.with_borrow_mut(|slot| {
+        let Some(host) = slot.as_mut().filter(|host| host.h == h) else {
+            return INFINITE;
+        };
+        host.schedule
+            .wait(Instant::now(), |key| host.mail.post(Event::Timer(key)))
+    })
 }
 
 pub fn fired(h: HWND, key: usize) -> bool {
@@ -199,6 +244,40 @@ mod tests {
         assert_eq!(s.consume(logoff), Some(Timer::Logoff));
         assert!(s.queue(input));
         assert_eq!(s.consume(input), Some(Timer::Input));
+        assert!(s.slots.is_empty());
+    }
+    #[test]
+    fn failed_native_timers_still_expire_once_and_respect_rearm_and_cancel() {
+        let now = Instant::now();
+        for timer in ALL {
+            let mut s = Schedule::default();
+            assert!(!s.install(timer, 80, now, |_| false));
+            let old = s.next;
+            assert!(!s.queue(old));
+            assert_eq!(s.wait(now + ms(79), |_| panic!("too early")), 1);
+            assert_eq!(s.cancel(timer), None);
+            assert!(!s.install(timer, 90, now, |_| false));
+            assert_eq!(s.wait(now + ms(80), |_| panic!("cancelled")), 10);
+            let mut events = vec![];
+            assert_eq!(s.wait(now + ms(90), |k| events.push(k)), INFINITE);
+            assert_eq!(s.wait(now + ms(91), |_| panic!("duplicate")), INFINITE);
+            assert_eq!(events.len(), 1);
+            assert_ne!(events[0], old);
+            s.cancel(timer);
+            assert!(s.install(timer, 40, now, |_| true));
+            assert_eq!(s.consume(events[0]), None);
+            assert!(s.queue(s.next));
+            assert_eq!(s.consume(s.next), Some(timer));
+        }
+        let mut s = Schedule::default();
+        s.install(Timer::Logoff, 300, now, |_| false);
+        s.install(Timer::Input, 32, now, |_| false);
+        let mut events = vec![];
+        assert_eq!(s.wait(now, |_| panic!()), 32);
+        assert_eq!(s.wait(now + ms(33), |k| events.push(k)), 267);
+        assert_eq!(s.consume(events[0]), Some(Timer::Input));
+        s.wait(now + ms(300), |k| events.push(k));
+        assert_eq!(s.consume(events[1]), Some(Timer::Logoff));
         assert!(s.slots.is_empty());
     }
     #[test]

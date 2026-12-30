@@ -2000,8 +2000,13 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
         }
         let mut m: MSG = zeroed();
         while a.process == Process::Running {
-            let res =
-                MsgWaitForMultipleObjectsEx(1, &ev.0, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let res = MsgWaitForMultipleObjectsEx(
+                1,
+                &ev.0,
+                timers::wait(h),
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
             if res == WAIT_FAILED {
                 return Err(err());
             }
