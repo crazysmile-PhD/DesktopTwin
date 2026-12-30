@@ -170,6 +170,27 @@ pub fn receiver(mut p: Pipe, id: u32) -> Result<()> {
         }
     }
 }
+// Set under the queue mutex. A reply already in flight cannot resurrect a
+// channel once stop or failure has won the race.
+#[derive(Debug, PartialEq, Eq)]
+enum Channel {
+    Starting,
+    Ready,
+    Stopping,
+    Stopped,
+    Failed(String),
+}
+impl Channel {
+    fn accepts_reply(&self) -> bool {
+        matches!(self, Self::Starting | Self::Ready)
+    }
+    fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
 struct Queue {
     events: VecDeque<Packet>,
     until: Option<Instant>,
@@ -177,8 +198,7 @@ struct Queue {
     query: bool,
     reply: [u8; 36],
     seq: u64,
-    ready: bool,
-    stop: bool,
+    channel: Channel,
 }
 impl Default for Queue {
     fn default() -> Self {
@@ -189,12 +209,37 @@ impl Default for Queue {
             query: false,
             reply: [0; 36],
             seq: 0,
-            ready: false,
-            stop: false,
+            channel: Channel::Starting,
         }
     }
 }
 impl Queue {
+    fn reply(&mut self, bytes: [u8; 36]) {
+        if self.channel.accepts_reply() {
+            self.channel = Channel::Ready;
+            self.reply = bytes;
+            self.seq += 1;
+        }
+    }
+    fn stop(&mut self) {
+        self.revoke();
+        self.channel = Channel::Stopping;
+    }
+    fn finish(&mut self, result: Result<()>) -> Option<String> {
+        self.revoke();
+        match &self.channel {
+            Channel::Stopping | Channel::Stopped => self.channel = Channel::Stopped,
+            // A clean op 7 acknowledgement must not erase an overflow.
+            Channel::Failed(_) => {}
+            Channel::Ready | Channel::Starting => {
+                self.channel = Channel::Failed(match result {
+                    Ok(()) => "相对鼠标助手意外停止".into(),
+                    Err(e) => format!("相对鼠标 {e:#}"),
+                });
+            }
+        }
+        self.channel.failure().map(str::to_owned)
+    }
     fn push(&mut self, p: Packet) -> bool {
         if !p.valid() {
             return false;
@@ -238,7 +283,7 @@ fn pump(s: &Signal, mut pipe: Pipe, id: u32) -> Result<()> {
         let packet = {
             let mut q = s.q.lock().unwrap();
             loop {
-                if q.stop {
+                if !q.channel.accepts_reply() {
                     break Packet(7, 0, 0);
                 }
                 if q.expired() {
@@ -283,15 +328,52 @@ fn pump(s: &Signal, mut pipe: Pipe, id: u32) -> Result<()> {
             break;
         }
         beat = Instant::now() + ms(50);
-        let mut q = s.q.lock().unwrap();
-        q.reply.copy_from_slice(&bytes);
-        q.seq += 1;
-        q.ready = true;
+        s.q.lock().unwrap().reply(bytes);
     }
     Ok(())
 }
 
+// The UI owns this slot. Neither the worker nor a queued completion owns
+// the right to retire a replacement, even within the same RDP connection.
+#[derive(Default)]
+pub enum RelativeInput {
+    #[default]
+    Disabled,
+    Active(Box<Input>),
+    Failed(String),
+}
+impl RelativeInput {
+    pub fn as_ref(&self) -> Option<&Input> {
+        match self {
+            Self::Active(input) => Some(input),
+            _ => None,
+        }
+    }
+    pub fn as_mut(&mut self) -> Option<&mut Input> {
+        match self {
+            Self::Active(input) => Some(input),
+            _ => None,
+        }
+    }
+    pub fn fail(&mut self, id: InputId, reason: &str) -> bool {
+        if !self.as_ref().is_some_and(|input| input.id == id) {
+            return false;
+        }
+        *self = Self::Failed(reason.into());
+        true
+    }
+    pub fn status(&self) -> Json {
+        let failure = match self {
+            Self::Active(input) => return input.status(),
+            Self::Disabled => None,
+            Self::Failed(s) => Some(s),
+        };
+        json!({"ready":false, "captured":false, "capturePolling":false, "rawMoves":0,
+            "nativeClicks":0, "nativeKeys":0, "failure":failure, "status":null})
+    }
+}
 pub struct Input {
+    id: InputId,
     sig: Arc<Signal>,
     alive: Arc<AtomicBool>,
     pub captured: bool,
@@ -309,26 +391,30 @@ pub struct Input {
     buttons: u8,
 }
 impl Input {
-    pub fn start(id: u32, epoch: u64, mail: Mail) -> Self {
-        let sig = Arc::new(Signal::default());
-
-        let s = sig.clone();
-        let alive = Arc::new(AtomicBool::new(true));
-        let flag = alive.clone();
+    pub fn start(session: u32, epoch: u64, mail: Mail) -> RelativeInput {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = InputId {
+            epoch,
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+        };
+        let input = Self::new(id);
+        let s = input.sig.clone();
+        let flag = input.alive.clone();
         thread::spawn(move || {
-            let r = bridge::launch(id, "input", elevated(), &flag)
-                .and_then(|peer| pump(&s, peer.pipe, id));
-            let mut q = s.q.lock().unwrap();
-            q.ready = false;
-            if let Err(e) = r {
-                if !q.stop {
-                    mail.post(Event::Error(epoch, format!("相对鼠标 {e:#}")))
-                }
+            let r = bridge::launch(session, "input", elevated(), &flag)
+                .and_then(|peer| pump(&s, peer.pipe, session));
+            let failure = s.q.lock().unwrap().finish(r);
+            if let Some(reason) = failure {
+                mail.post(Event::InputFailed(id, reason))
             }
         });
+        RelativeInput::Active(Box::new(input))
+    }
+    fn new(id: InputId) -> Self {
         Self {
-            sig,
-            alive,
+            id,
+            sig: Arc::new(Signal::default()),
+            alive: Arc::new(AtomicBool::new(true)),
             captured: false,
             raw: 0,
             clicks: 0,
@@ -347,17 +433,20 @@ impl Input {
     pub fn status(&self) -> Json {
         let q = self.sig.q.lock().unwrap();
         let a = &q.reply;
-        json!({"ready":q.ready,"captured":self.captured,"rawMoves":self.raw,"nativeClicks":self.clicks,"nativeKeys":self.native_keys,"capturePolling":self.polling,"failure":null,"status":{"sessionId":get(a,0),"foregroundPid":get(a,4),"cursorVisible":get(a,8)==1,"cursorX":get(a,12),"cursorY":get(a,16),"injectedMoves":i64::from_le_bytes(a[20..28].try_into().unwrap()),"heldCount":get(a,32),"sequence":q.seq}})
+        json!({"ready":q.channel == Channel::Ready,"captured":self.captured,"rawMoves":self.raw,"nativeClicks":self.clicks,"nativeKeys":self.native_keys,"capturePolling":self.polling,"failure":q.channel.failure(),"status":{"sessionId":get(a,0),"foregroundPid":get(a,4),"cursorVisible":get(a,8)==1,"cursorX":get(a,12),"cursorY":get(a,16),"injectedMoves":i64::from_le_bytes(a[20..28].try_into().unwrap()),"heldCount":get(a,32),"sequence":q.seq}})
     }
-    pub fn send(&self, p: Packet) -> bool {
+    pub fn send(&mut self, p: Packet) -> bool {
         let mut q = self.sig.q.lock().unwrap();
-        if !q.ready || q.until.is_none() || q.expired() {
+        if q.channel != Channel::Ready || q.until.is_none() || q.expired() {
             return false;
         }
         let empty = q.events.is_empty();
         if !q.push(p) {
-            q.stop = true;
+            q.channel = Channel::Failed("相对鼠标输入队列已满或数据无效".into());
+            q.revoke();
+            drop(q);
             self.sig.wake.notify_one();
+            self.off();
             return false;
         }
         if empty {
@@ -371,7 +460,7 @@ impl Input {
             q.revoke()
         }
         let was = q.until.is_some();
-        if allow {
+        if allow && q.channel == Channel::Ready {
             q.until = Some(Instant::now() + ms(250))
         }
         if was != allow || q.revoke {
@@ -426,8 +515,14 @@ impl Input {
             let r = rect(view);
             let hidden = {
                 let mut q = self.sig.q.lock().unwrap();
-                if !q.ready {
-                    return 250;
+                match q.channel {
+                    Channel::Starting => return 250,
+                    Channel::Ready => {}
+                    _ => {
+                        drop(q);
+                        self.off();
+                        return 0;
+                    }
                 }
                 self.polling = true;
                 if !self.captured && self.last.is_none_or(|v| v.elapsed() >= ms(250)) {
@@ -587,13 +682,81 @@ impl Drop for Input {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         self.off();
-        self.sig.q.lock().unwrap().stop = true;
+        self.sig.q.lock().unwrap().stop();
         self.sig.wake.notify_one()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_failure_cannot_retire_a_replacement_in_the_same_connection() {
+        let id = InputId {
+            epoch: 7,
+            serial: 2,
+        };
+        let input = Input::new(id);
+        let alive = input.alive.clone();
+        let mut slot = RelativeInput::Active(Box::new(input));
+        for stale in [InputId { serial: 1, ..id }, InputId { epoch: 6, ..id }] {
+            assert!(!slot.fail(stale, "old"));
+            assert!(alive.load(Ordering::Acquire));
+            assert!(slot.status()["failure"].is_null());
+        }
+        assert!(slot.fail(id, "disconnected"));
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(!slot.fail(id, "duplicate"));
+        assert_eq!(slot.status()["failure"], "disconnected");
+        assert_eq!(slot.status()["ready"], false);
+        assert!(!RelativeInput::Disabled.fail(id, "already disabled"));
+    }
+    #[test]
+    fn first_reply_arms_channel_but_late_reply_cannot_revive_it() {
+        let mut q = Queue::default();
+        assert_eq!(q.channel, Channel::Starting);
+        q.reply([1; 36]);
+        assert_eq!(q.channel, Channel::Ready);
+        q.stop();
+        q.reply([2; 36]);
+        assert_eq!(q.channel, Channel::Stopping);
+        assert_eq!(q.seq, 1);
+        assert!(q.finish(Err(anyhow!("closed on purpose"))).is_none());
+        assert_eq!(q.channel, Channel::Stopped);
+        q.reply([3; 36]);
+        assert_eq!(q.channel, Channel::Stopped);
+        let mut failed = Queue::default();
+        assert!(
+            failed
+                .finish(Err(anyhow!("start failed")))
+                .unwrap()
+                .contains("start failed")
+        );
+        assert!(!failed.channel.accepts_reply());
+    }
+    #[test]
+    fn overflow_drops_capture_and_stays_failed_after_stop_ack() {
+        let mut input = Input::new(InputId {
+            epoch: 1,
+            serial: 1,
+        });
+        {
+            let mut q = input.sig.q.lock().unwrap();
+            q.reply([0; 36]);
+            q.until = Some(Instant::now() + ms(10000));
+            for _ in 0..128 {
+                assert!(q.push(Packet(2, 1, 1)));
+            }
+        }
+        input.captured = true;
+        input.polling = true;
+        assert!(!input.send(Packet(2, 1, 0)));
+        assert!(!input.captured && !input.polling && !input.diagnostic_ready());
+        let mut q = input.sig.q.lock().unwrap();
+        q.reply([1; 36]);
+        assert!(q.events.is_empty() && q.until.is_none());
+        assert!(q.finish(Ok(())).is_some());
+        assert!(matches!(q.channel, Channel::Failed(_)));
+    }
     #[test]
     fn camera_deltas_stay_relative_after_coalescing_and_transport() {
         let mut q = Queue::default();
@@ -637,10 +800,10 @@ mod tests {
 impl Input {
     pub fn visible_cursor(&self) -> bool {
         let q = self.sig.q.lock().unwrap();
-        q.ready && q.seq > 0 && get(&q.reply, 8) == 1
+        q.channel == Channel::Ready && q.seq > 0 && get(&q.reply, 8) == 1
     }
     pub fn diagnostic_ready(&self) -> bool {
-        self.sig.q.lock().unwrap().ready
+        self.sig.q.lock().unwrap().channel == Channel::Ready
     }
 }
 

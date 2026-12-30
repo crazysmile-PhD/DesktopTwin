@@ -2,7 +2,7 @@ use crate::{
     agent, bridge,
     common::*,
     fps, guard,
-    input::{Input, Packet},
+    input::{Input, Packet, RelativeInput},
     launch_watch::{LastLaunch, displayed},
     rdp::Rdp,
     settings::{Position, Session, Settings, tr},
@@ -41,7 +41,7 @@ struct App {
     session: Option<u32>,
     active: Arc<AtomicBool>,
     agent_peer: Arc<Mutex<Option<bridge::Peer>>>,
-    input: Option<Input>,
+    input: RelativeInput,
     token: String,
     reported: Option<u32>,
     error: Option<String>,
@@ -204,7 +204,7 @@ impl App {
         }
     }
     fn release(&mut self) {
-        if let Some(i) = &mut self.input {
+        if let Some(i) = self.input.as_mut() {
             i.off()
         }
         self.timer(4, 0)
@@ -214,7 +214,7 @@ impl App {
             self.release();
             return;
         }
-        if let Some(i) = &mut self.input {
+        if let Some(i) = self.input.as_mut() {
             let delay = i.tick(self.h, self.rdp.h);
             self.timer(4, delay)
         }
@@ -231,13 +231,13 @@ impl App {
     }
     fn mouse(&mut self) {
         self.release();
-        self.input = None;
+        self.input = RelativeInput::Disabled;
         if self.phase == Phase::Live
             && self.cfg.session.relative_mouse_mode
             && !self.agent
             && let Some(id) = self.session
         {
-            self.input = Some(Input::start(id, self.epoch, self.mail.clone()));
+            self.input = Input::start(id, self.epoch, self.mail.clone());
             self.poll()
         }
     }
@@ -247,7 +247,7 @@ impl App {
         self.active.store(false, Ordering::Release);
         self.meter.reset();
         self.release();
-        self.input = None;
+        self.input = RelativeInput::Disabled;
         self.ready = None;
         self.agent_peer = Arc::new(Mutex::new(None));
         self.epoch += 1;
@@ -1241,12 +1241,7 @@ impl App {
         state["relativeRequested"] = json!(self.cfg.session.relative_mouse_mode);
         state["nativeAbsoluteResetAccepted"] = json!(self.rdp.abs);
         state["ignoreServerGeneratedMouseMoves"] = json!(self.rdp.ignore_server_moves);
-        state["sessionInput"] = self.input.as_ref().map(Input::status).unwrap_or_else(|| {
-            json!({
-                "ready":false, "captured":false, "capturePolling":false, "rawMoves":0,
-                "nativeClicks":0, "nativeKeys":0, "failure":null, "status":null
-            })
-        });
+        state["sessionInput"] = self.input.status();
         state["inputFocused"] = json!(f == v || unsafe { IsChild(v, f) != 0 });
         state["cursor"] = agent::cursor_state();
         Ok(state)
@@ -1517,11 +1512,9 @@ impl App {
                     }
                     "mouse" => {
                         ensure!(x.unsigned_abs() <= 500 && y.unsigned_abs() <= 500);
-                        if !self
-                            .input
-                            .as_ref()
-                            .is_some_and(|i| i.captured && i.send(Packet(1, x, y)))
-                        {
+                        if let Some(i) = self.input.as_mut().filter(|i| i.captured) {
+                            ensure!(i.send(Packet(1, x, y)), "Input channel closed");
+                        } else {
                             let at = agent::cursor();
                             ensure!(unsafe { PtInRect(&r, at) != 0 });
                             send(&[agent::mouse(
@@ -1564,7 +1557,7 @@ impl App {
                     }
                     "click" => {
                         ensure!(x >= 0 && x < r.right - r.left && y >= 0 && y < r.bottom - r.top);
-                        if let Some(i) = self.input.as_ref().filter(|i| i.captured) {
+                        if let Some(i) = self.input.as_mut().filter(|i| i.captured) {
                             ensure!(
                                 i.send(Packet(2, 1, 1)) && i.send(Packet(2, 1, 0)),
                                 "Input channel closed"
@@ -1758,8 +1751,8 @@ impl App {
             {
                 self.launch_status(&state);
             }
-            Event::Error(n, s) if n == self.epoch => {
-                self.input = None;
+            Event::InputFailed(id, s) if id.epoch == self.epoch && self.input.fail(id, &s) => {
+                self.timer(4, 0);
                 self.remember(&s);
                 self.announce(s)
             }
@@ -2024,7 +2017,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             session: None,
             active: Arc::new(AtomicBool::new(false)),
             agent_peer: Arc::new(Mutex::new(None)),
-            input: None,
+            input: RelativeInput::Disabled,
             token: String::new(),
             reported: None,
             error: None,

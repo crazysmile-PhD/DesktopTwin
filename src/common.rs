@@ -373,6 +373,12 @@ pub fn numreg(key: &str, name: &str) -> Option<u32> {
         .ok()
 }
 pub const APP_EVENT: u32 = WM_APP + 22;
+// Toggling relative mode can create several input workers in one RDP epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputId {
+    pub epoch: u64,
+    pub serial: u64,
+}
 pub struct ListProgress {
     pub state: String,
     pub detail: String,
@@ -396,7 +402,7 @@ pub enum Event {
     DesktopOpen(u64, u32, String, String, String),
     NeedsApproval(u64, String, String, u32),
     Rdp(u64, i32, i32, i32),
-    Error(u64, String),
+    InputFailed(InputId, String),
     Logoff(u64, std::result::Result<(), String>),
     Report(String),
 }
