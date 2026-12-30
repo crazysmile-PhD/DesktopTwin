@@ -56,7 +56,7 @@ impl Store for Registry {
         }
         Ok(())
     }
-    fn sync(&self) -> Result<()> {
+    fn sync(&mut self) -> Result<()> {
         flush(&self.key)
     }
     fn clear(&mut self) -> Result<()> {
