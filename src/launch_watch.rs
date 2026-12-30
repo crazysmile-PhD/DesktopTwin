@@ -277,6 +277,10 @@ mod observation;
 use observation::{Core, Offer, Visibility};
 
 static LATEST: AtomicU64 = AtomicU64::new(0);
+// A retired worker may still report progress but no longer owns focus.
+pub fn retire() {
+    LATEST.fetch_add(1, Ordering::Relaxed);
+}
 pub struct Ticket {
     serial: u64,
     previous: Option<usize>,

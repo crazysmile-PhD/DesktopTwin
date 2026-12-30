@@ -730,7 +730,8 @@ pub fn target(id: u32, file: &str, args: &str, admin: bool, active: &AtomicBool)
         Started::Rejected(reason) => bail!("{reason}"),
     }
 }
-fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
+type Observer = Box<dyn FnOnce() + Send>;
+fn run_request(p: &mut Pipe, q: Json, parent: u32, watch: impl FnOnce(Observer)) -> Result<()> {
     let mut file = fstr(&q, "file");
     let interactive = q["interactive"] == true;
     let ticket = crate::launch_watch::begin(interactive);
@@ -795,11 +796,7 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
                     let _ =
                         crate::launch_watch::observe(&name, parent, &file, target, created, ticket);
                 };
-                if shared {
-                    thread::spawn(observe);
-                } else {
-                    observe();
-                }
+                watch(Box::new(observe));
             }
         }
         Err(e) => {
@@ -814,6 +811,34 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
     }
     Ok(())
 }
+// Losing the command pipe revokes shell input immediately, even on error.
+// Keep the process alive only for observations already accepted by the host.
+fn while_ready(
+    commands: impl FnOnce(&dyn Fn(Observer)) -> Result<()>,
+    listen: impl FnOnce(HANDLE) + Send,
+) -> Result<()> {
+    struct Stop<'a>(&'a Handle);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            crate::launch_watch::retire();
+            unsafe {
+                SetEvent(self.0.0);
+            }
+        }
+    }
+    let stop = Handle::wrap(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+    // The scoped listener cannot outlive the handle. Signal it before
+    // joining the observers so it no longer intercepts new desktop clicks.
+    let wait = stop.0 as usize;
+    thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(move || listen(wait as HANDLE));
+        commands(&|watch| {
+            scope.spawn(watch);
+        })
+    })
+}
+
 pub fn worker(args: &[String]) -> Result<()> {
     ensure!(args.len() == 5);
     let mode = &args[1];
@@ -836,7 +861,7 @@ pub fn worker(args: &[String]) -> Result<()> {
     match mode.as_str() {
         "launch" => {
             let q = p.recv(131072, Some(t))?;
-            run_request(&mut p, q, parent, false)
+            run_request(&mut p, q, parent, |observe| observe())
         }
         "ready" => {
             ensure!(!elevated());
@@ -844,15 +869,19 @@ pub fn worker(args: &[String]) -> Result<()> {
             let name = fstr(&cfg, "events");
             ensure!(valid(&name, "DesktopTwin.Notify."));
             let signals = Pipe::open(&name, parent)?;
-            thread::spawn(move || {
-                if let Err(e) = crate::quick_open::observe(signals, id) {
-                    log(format!("启动提示不可用 {e:#}"))
-                }
-            });
-            while let Ok(q) = p.recv(131072, None) {
-                run_request(&mut p, q, parent, true)?;
-            }
-            Ok(())
+            while_ready(
+                |watch| {
+                    while let Ok(q) = p.recv(131072, None) {
+                        run_request(&mut p, q, parent, watch)?;
+                    }
+                    Ok(())
+                },
+                move |stop| {
+                    if let Err(e) = crate::quick_open::observe(signals, id, stop) {
+                        log(format!("启动提示不可用 {e:#}"))
+                    }
+                },
+            )
         }
         "input" => crate::input::receiver(p, id),
         "agent" => {
@@ -964,6 +993,31 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(reader.0, 0) }, WAIT_TIMEOUT);
         Ok(())
     }
+    #[test]
+    fn watch_stops_listening_before_draining_the_accepted_observation() {
+        for fail in [false, true] {
+            let (stopped, wait) = mpsc::sync_channel(0);
+            let (report, reports) = mpsc::channel();
+            let result = while_ready(
+                |observe| {
+                    observe(Box::new(move || {
+                        wait.recv_timeout(ms(5000)).expect("listener left active");
+                        report.send(LaunchState::Visible).unwrap();
+                    }));
+                    ensure!(!fail, "pipe failed");
+                    Ok(())
+                },
+                move |stop| {
+                    assert_eq!(unsafe { WaitForSingleObject(stop, 5000) }, WAIT_OBJECT_0);
+                    stopped.send(()).unwrap();
+                },
+            );
+            assert_eq!(result.is_err(), fail);
+            // A detached thread would be killed by process exit at this point.
+            assert_eq!(reports.try_recv(), Ok(LaunchState::Visible));
+        }
+    }
+
     #[test]
     fn first_launch_waits_for_the_preparing_worker() -> Result<()> {
         let active = AtomicBool::new(true);
@@ -1109,7 +1163,7 @@ mod tests {
             let mut client = Pipe::open(&name, pid())?;
             for _ in 0..3 {
                 let q = client.recv(32768, Some(end))?;
-                run_request(&mut client, q, pid(), true)?;
+                run_request(&mut client, q, pid(), |_| panic!("no watch requested"))?;
             }
             let q = client.recv(32768, Some(end))?;
             // An ordinary same-session window can be reused even if Windows
@@ -1131,7 +1185,7 @@ mod tests {
                 )
             };
             ensure!(!h.is_null());
-            let result = run_request(&mut client, q, pid(), true);
+            let result = run_request(&mut client, q, pid(), |_| panic!("no watch requested"));
             unsafe {
                 DestroyWindow(h);
             }

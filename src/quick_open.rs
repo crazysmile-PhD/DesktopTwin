@@ -232,12 +232,15 @@ impl Dialogs {
         }
     }
 }
-pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
+pub fn observe(mut pipe: Pipe, id: u32, stop: HANDLE) -> Result<()> {
     ensure!(
         session(pid())? == id && !elevated(),
         "Not a standard child worker"
     );
     unsafe {
+        if WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 {
+            return Ok(());
+        }
         let mut msg: MSG = zeroed();
         PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -252,7 +255,15 @@ pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
         );
         let _click = shell_click::install(id).map_err(|e| log(format!("桌面双击识别不可用 {e:#}")));
         let mut seen = Dialogs::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        while MsgWaitForMultipleObjectsEx(1, &stop, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            == WAIT_OBJECT_0 + 1
+        {
+            if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                continue;
+            }
+            if msg.message == WM_QUIT {
+                break;
+            }
             let (request, timeout) = match msg.message {
                 shell_click::OPEN => (shell_click::take(), 1500),
                 INSPECT => {
