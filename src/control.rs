@@ -162,6 +162,19 @@ impl Control {
             (permit, ready)
         })
     }
+    #[cfg(test)]
+    pub fn simulated_owner(&mut self, epoch: u64, id: u32) -> Result<DesktopSource> {
+        self.reserve(Some(id), || {
+            let lock = Handle::wrap(unsafe { CreateEventW(null(), 0, 0, null()) })?;
+            Ok((lock, Some(id)))
+        })?;
+        let mut source = None;
+        self.transition(epoch, false, |key| {
+            source = Some(key);
+            (None, bridge::Ready::starting())
+        });
+        source.context("owner was not activated")
+    }
     fn transition(
         &mut self,
         epoch: u64,

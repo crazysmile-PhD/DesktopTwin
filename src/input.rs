@@ -324,6 +324,12 @@ pub enum RelativeInput {
     Failed(String),
 }
 impl RelativeInput {
+    #[cfg(test)]
+    pub fn simulated_ready(id: InputId) -> Self {
+        let input = Input::new(id);
+        input.sig.q.lock().unwrap().reply([0; 36]);
+        Self::Active(Box::new(input))
+    }
     pub fn as_ref(&self) -> Option<&Input> {
         match self {
             Self::Active(input) => Some(input),

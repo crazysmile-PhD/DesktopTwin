@@ -47,6 +47,12 @@ struct App {
     last_issue: crate::issue::History,
     diagnostics: crate::diag::Diagnostics,
 }
+struct SingleLaunch {
+    key: LaunchId,
+    active: Arc<AtomicBool>,
+    ready: Option<bridge::Ready>,
+    attached: Option<crate::control::AttachedLaunch>,
+}
 struct AltRelease;
 impl Drop for AltRelease {
     fn drop(&mut self) {
@@ -54,6 +60,39 @@ impl Drop for AltRelease {
     }
 }
 impl App {
+    fn new(h: HWND, bar: HWND, mail: Mail, cfg: Settings, role: Role) -> Result<Self> {
+        let rdp = Rdp::new(h, mail.clone(), 1)?;
+        Ok(Self {
+            h,
+            bar,
+            mail,
+            rdp,
+            slot: RdpSlot::Fresh,
+            frame: Frame::new(cfg.window.small_window_mode),
+            interaction: Interaction::default(),
+            cfg,
+            role,
+            control: Control::default(),
+            phase: Phase::Idle,
+            attempts: Attempts::new(false),
+            auto: AutoStart::Off,
+            work: Generation::default(),
+            guard: None,
+            agent_peer: Receiver::default(),
+            input: RelativeInput::Disabled,
+            snapshot: Snapshot::Unread,
+            error: None,
+            status: tr("Main.Status.NotStarted"),
+            persistence: Persistence::Clean,
+            process: Process::Running,
+            dispatch: Dispatch::Idle,
+            last_launch: LastLaunch::default(),
+            batch: None,
+            meter: fps::History::default(),
+            last_issue: crate::issue::History::default(),
+            diagnostics: crate::diag::Diagnostics::default(),
+        })
+    }
     fn timer(&self, timer: Timer, delay: u32) {
         timers::set(self.h, timer, delay)
     }
@@ -573,6 +612,35 @@ impl App {
     fn open_quick(&mut self, file: String) -> Result<()> {
         self.open_in(file, String::new(), false, true, true, None)
     }
+    // Capture authority and worker ownership in the same UI turn. Returning
+    // to Watch can then revoke future work without invalidating this request.
+    fn begin_single(&mut self, id: u32, file: &str, history: QuickHistory) -> Result<SingleLaunch> {
+        ensure!(self.phase == Phase::Live && !self.dispatch.busy(), "busy");
+        let active = self.work.active().context("No active connection")?;
+        let attached = self.control.authorize_launch(id)?;
+        self.batch = None;
+        let serial = self.last_launch.serial.wrapping_add(1);
+        self.last_launch = LastLaunch {
+            serial,
+            requested: Some(Instant::now()),
+            file: file.to_owned(),
+            history,
+            ..Default::default()
+        };
+        let key = LaunchId {
+            epoch: self.work.epoch(),
+            serial,
+        };
+        let ready = self.control.ready();
+        self.dispatch = Dispatch::Single(key);
+        self.launch_status(LaunchState::Starting);
+        Ok(SingleLaunch {
+            key,
+            active,
+            ready,
+            attached,
+        })
+    }
     fn open_in(
         &mut self,
         file: String,
@@ -600,26 +668,14 @@ impl App {
             Admission::Duplicate => bail!("该程序正在等待窗口出现，未重复启动"),
             Admission::Start => {}
         }
-        let active = self.work.active().context("No active connection")?;
-        let attached = self.control.authorize_launch(id)?;
-        self.batch = None;
-        let serial = self.last_launch.serial.wrapping_add(1);
-        self.last_launch = LastLaunch {
-            serial,
-            requested: Some(Instant::now()),
-            file: file.clone(),
-            history: QuickHistory::new(interactive, admin, &args),
-            ..Default::default()
-        };
-        let key = LaunchId {
-            epoch: self.work.epoch(),
-            serial,
-        };
+        let SingleLaunch {
+            key,
+            active,
+            ready,
+            attached,
+        } = self.begin_single(id, &file, QuickHistory::new(interactive, admin, &args))?;
         let m = self.mail.clone();
-        let ready = self.control.ready();
         let background = self.role.agent();
-        self.dispatch = Dispatch::Single(key);
-        self.launch_status(LaunchState::Starting);
         thread::spawn(move || {
             let start = Instant::now();
             let options = bridge::LaunchOptions {
@@ -1148,8 +1204,7 @@ impl App {
         let connected = if self.control.attached() {
             let live = self.control.observe_attachment(id, bridge::session_active);
             if !live && self.phase == Phase::Live {
-                self.work.cancel();
-                self.agent_peer = Receiver::default();
+                self.invalidate();
                 self.phase = self.phase.fail();
                 self.error = Some("分身已断开，请重新接入。".into());
             }
@@ -1552,6 +1607,9 @@ impl App {
             && self.dispatch.finish(Dispatch::Single(id))
     }
     fn event(&mut self, e: Event) -> Result<()> {
+        if self.process == Process::ExitRequested {
+            return Ok(());
+        }
         match e {
             Event::Timer(key) => {
                 if let Some(timer) = timers::consume(self.h, key) {
@@ -1925,37 +1983,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             send,
         };
         let timers = timers::bind(h, mail.clone());
-        let rdp = Rdp::new(h, mail.clone(), 1)?;
-        let mut a = App {
-            h,
-            bar,
-            mail: mail.clone(),
-            rdp,
-            slot: RdpSlot::Fresh,
-            frame: Frame::new(cfg.window.small_window_mode),
-            interaction: Interaction::default(),
-            cfg,
-            role,
-            control: Control::default(),
-            phase: Phase::Idle,
-            attempts: Attempts::new(false),
-            auto: AutoStart::Off,
-            work: Generation::default(),
-            guard: None,
-            agent_peer: Receiver::default(),
-            input: RelativeInput::Disabled,
-            snapshot: Snapshot::Unread,
-            error: None,
-            status: tr("Main.Status.NotStarted"),
-            persistence: Persistence::Clean,
-            process: Process::Running,
-            dispatch: Dispatch::Idle,
-            last_launch: LastLaunch::default(),
-            batch: None,
-            meter: fps::History::default(),
-            last_issue: crate::issue::History::default(),
-            diagnostics: crate::diag::Diagnostics::default(),
-        };
+        let mut a = App::new(h, bar, mail.clone(), cfg, role)?;
         reset(h, &a.cfg);
         a.pin_top();
         a.layout();
@@ -2020,6 +2048,126 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn queued_launch_timer(a: &mut App, events: &mpsc::Receiver<Event>) -> Result<Event> {
+        a.timer(Timer::Launch, 10);
+        let deadline = Instant::now() + ms(3000);
+        let mut msg: MSG = unsafe { zeroed() };
+        while Instant::now() < deadline {
+            if unsafe { PeekMessageW(&mut msg, a.h, WM_TIMER, WM_TIMER, PM_REMOVE) } != 0 {
+                a.msg(&msg)?;
+                for event in events.try_iter() {
+                    if matches!(event, Event::Timer(key) if key == msg.wParam) {
+                        return Ok(event);
+                    }
+                }
+            }
+            thread::sleep(ms(1));
+        }
+        bail!("host did not deliver WM_TIMER")
+    }
+
+    #[test]
+    #[ignore = "Creates the hidden Windows host and ActiveX control without connecting"]
+    fn host_dispatch_survives_rearm_watch_and_late_worker_events() -> Result<()> {
+        let _apt = crate::com::Apartment::new()?;
+        let (h, bar) = create()?;
+        let (send, events) = mpsc::channel();
+        let mail = Mail {
+            hwnd: h as usize,
+            send,
+        };
+        let binding = timers::bind(h, mail.clone());
+        let mut a = App::new(h, bar, mail, Settings::default(), Role::Gui)?;
+        a.work.invalidate();
+        a.work.start();
+        a.phase = Phase::Live;
+        a.cfg.session.watch_mode = false;
+        let epoch = a.work.epoch();
+        let source = a.control.simulated_owner(epoch, 17)?;
+        let input = InputId { epoch, serial: 4 };
+        a.input = RelativeInput::simulated_ready(input);
+        let single = a.begin_single(17, "first.exe", QuickHistory::Ineligible)?;
+        let key = single.key;
+        assert!(single.ready.is_some());
+        assert_eq!(a.last_launch.state, LaunchState::Starting);
+
+        // Simulate a nested loop delivering the timer before a rearm.
+        let stale = queued_launch_timer(&mut a, &events)?;
+        a.timer(Timer::Launch, 5000);
+        a.event(stale)?;
+        assert_eq!(a.last_launch.state, LaunchState::Starting);
+        let current = queued_launch_timer(&mut a, &events)?;
+        a.event(current)?;
+        assert_eq!(a.last_launch.state, LaunchState::Preparing);
+
+        a.action(WATCH, false)?;
+        assert!(a.watch_mode() && a.control.ready().is_none());
+        assert!(!a.control.accepts(source));
+        assert!(single.active.load(Ordering::Acquire));
+        assert_eq!(a.dispatch, Dispatch::Single(key));
+        a.event(Event::InputFailed(
+            InputId { serial: 3, ..input },
+            "late".into(),
+        ))?;
+        assert_eq!(a.input.status()["ready"], true);
+        a.event(Event::InputFailed(input, "broken".into()))?;
+        assert_eq!(a.input.status()["failure"], "broken");
+        a.event(Event::LaunchFailed(
+            LaunchId { serial: 0, ..key },
+            "stale".into(),
+        ))?;
+        assert_eq!(a.dispatch, Dispatch::Single(key));
+        a.event(Event::Launched(key, 42, 10, false))?;
+        a.event(Event::LaunchFailed(key, "duplicate".into()))?;
+        a.event(Event::LaunchUpdate(key, 43, LaunchState::Visible))?;
+        assert_eq!(a.last_launch.state, LaunchState::Waiting);
+        a.event(Event::LaunchUpdate(key, 42, LaunchState::Visible))?;
+        assert_eq!(a.last_launch.state, LaunchState::Visible);
+        assert_eq!(a.dispatch, Dispatch::Idle);
+        assert!(
+            a.begin_single(17, "blocked.exe", QuickHistory::Ineligible)
+                .is_err()
+        );
+        assert_eq!(a.last_launch.file, "first.exe");
+
+        // A 740 reply can report a need for approval, never grant it in Watch.
+        a.cfg.session.watch_mode = false;
+        a.control.simulated_owner(epoch, 17)?;
+        let second = a.begin_single(17, "second.exe", QuickHistory::Ineligible)?;
+        a.action(WATCH, false)?;
+        a.event(Event::NeedsApproval(
+            second.key,
+            "second.exe".into(),
+            String::new(),
+            740,
+        ))?;
+        assert_eq!(a.last_launch.state, LaunchState::ApprovalRequired);
+        assert_eq!(a.dispatch, Dispatch::Idle);
+        a.invalidate();
+        assert!(!single.active.load(Ordering::Acquire));
+        a.event(Event::Launched(second.key, 45, 12, false))?;
+        assert_eq!(a.last_launch.state, LaunchState::Idle);
+        a.process = Process::ExitRequested;
+        a.input = RelativeInput::simulated_ready(InputId {
+            epoch: a.work.epoch(),
+            ..input
+        });
+        a.event(Event::InputFailed(
+            InputId {
+                epoch: a.work.epoch(),
+                ..input
+            },
+            "too late".into(),
+        ))?;
+        assert_eq!(a.input.status()["ready"], true);
+        drop(a);
+        drop(binding);
+        unsafe {
+            yes(DestroyWindow(h))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn delay() {
         for (reconfigure, delays) in [(true, vec![2000, 4000, 8000]), (false, vec![4000])] {
