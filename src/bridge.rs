@@ -1,5 +1,5 @@
 use crate::{com::*, common::*, launch_watch::Watch};
-use std::sync::mpsc;
+use std::sync::{Condvar, mpsc};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::{
     Security::{Authorization::*, *},
@@ -247,6 +247,7 @@ pub struct Peer {
     pub process: Handle,
 }
 pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<Peer> {
+    let start = Instant::now();
     let _in_flight = InFlight::start();
     let _apt = Apartment::new()?;
     let check = || -> Result<()> {
@@ -273,6 +274,10 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     ] {
         st.set(k, b)?
     }
+    // Task Scheduler defaults to priority 7 (below normal). That also
+    // demotes the app launched by this worker during a busy desktop logon.
+    // 5 is the interactive, normal class. It does not change the run level.
+    st.set("Priority", 5i32)?;
     st.set("ExecutionTimeLimit", "PT0S")?;
     let user = sid()?;
     let expiry = d.obj("Triggers")?.call("Create", &mut [1.into()])?.obj()?;
@@ -308,6 +313,7 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     )?;
     let taskname = format!("DesktopTwin-SessionLaunch-{}", nonce());
     check()?;
+    let registering = Instant::now();
     let reg = root
         .call(
             "RegisterTaskDefinition",
@@ -322,19 +328,23 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
             ],
         )?
         .obj()?;
+    let registered = Instant::now();
     let mut task = Task {
         folder: root,
         name: taskname,
     };
     check()?;
+    let running = Instant::now();
     let run = reg
         .call(
             "RunEx",
             &mut [Var::default(), 4.into(), (id as i32).into(), Var::default()],
         )?
         .obj()?;
-    let t = Instant::now() + ms(15000);
+    let dispatched = Instant::now();
+    let t = dispatched + ms(15000);
     let who = pipe.accept(Some(t))?;
+    let arrived = Instant::now();
     let h = verify_peer(who, id)?;
     ensure!(sid_of(h.token()?.0)? == sid()?, "Worker account mismatch");
     let engine = run.get("EnginePID")?.int() as u32;
@@ -362,6 +372,15 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     );
     check()?;
     pipe.write(&[1], t)?;
+    log(format!(
+        "助手 {mode} · 准备 {} ms · 注册任务 {} ms · RunEx {} ms · 等待接入 {} ms · 验证与清理 {} ms · 总计 {} ms",
+        (registering - start).as_millis(),
+        (registered - registering).as_millis(),
+        (dispatched - running).as_millis(),
+        (arrived - dispatched).as_millis(),
+        arrived.elapsed().as_millis(),
+        start.elapsed().as_millis(),
+    ));
     Ok(Peer {
         pipe,
         session: id,
@@ -370,16 +389,69 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
 }
 // A GUI session owns at most one ready, ordinary-token worker. Dropping the
 // last handle closes its command pipe. Elevated launches stay one-shot.
-pub type Ready = Arc<Mutex<Option<Peer>>>;
+#[derive(Clone)]
+pub struct Ready(Arc<WorkerSlot<Peer>>);
+enum WorkerState<T> {
+    Starting,
+    Available(T),
+    InUse,
+    Failed,
+}
+struct WorkerSlot<T> {
+    state: Mutex<WorkerState<T>>,
+    changed: Condvar,
+}
+impl<T> WorkerSlot<T> {
+    fn starting() -> Self {
+        Self {
+            state: Mutex::new(WorkerState::Starting),
+            changed: Condvar::new(),
+        }
+    }
+    fn publish(&self, worker: Option<T>) {
+        *self.state.lock().unwrap() = worker.map_or(WorkerState::Failed, WorkerState::Available);
+        self.changed.notify_all();
+    }
+    // Only a confirmed failure allows a one-shot fallback. A timeout does not
+    // prove the scheduler stopped, and must not create a competing worker.
+    fn take(&self, active: &AtomicBool, timeout: Duration) -> Result<Option<T>> {
+        let end = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            ensure!(active.load(Ordering::Acquire), "分身已改变");
+            match *state {
+                WorkerState::Available(_) => {
+                    let WorkerState::Available(worker) =
+                        std::mem::replace(&mut *state, WorkerState::InUse)
+                    else {
+                        unreachable!()
+                    };
+                    return Ok(Some(worker));
+                }
+                WorkerState::Failed => return Ok(None),
+                WorkerState::Starting | WorkerState::InUse => {
+                    let left = end.saturating_duration_since(Instant::now());
+                    ensure!(
+                        !left.is_zero(),
+                        "启动助手尚未就绪，本次未发送启动请求，请稍后重试。"
+                    );
+                    // Session cancellation changes the atomic without signaling this condition.
+                    state = self
+                        .changed
+                        .wait_timeout(state, left.min(ms(200)))
+                        .unwrap()
+                        .0;
+                }
+            }
+        }
+    }
+}
 pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Ready {
-    let slot = Arc::new(Mutex::new(None));
+    // Publish Starting before spawning, even if the first launch wins the race.
+    let slot = Ready(Arc::new(WorkerSlot::starting()));
     let shared = slot.clone();
     thread::spawn(move || {
-        let result = (|| -> Result<()> {
-            let mut lock = shared.lock().unwrap();
-            if lock.is_some() {
-                return Ok(());
-            }
+        let result = (|| -> Result<(Peer, Pipe)> {
             let mut peer = launch(id, "ready", false, &active)?;
             let name = format!("DesktopTwin.Notify.{}", nonce());
             let mut notifications = Pipe::server(&name)?;
@@ -388,31 +460,35 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
             let sender = notifications.accept(Some(end))?;
             ensure!(unsafe { GetProcessId(peer.process.0) } == sender && peer.process.alive());
             ensure!(child()? == Some(id) && active.load(Ordering::Acquire));
-            *lock = Some(peer);
-            drop(lock);
-            // This thread must not keep the worker alive after the UI disconnects.
-            drop(shared);
-            while let Ok(hint) = notifications.recv(16384, None) {
-                if !active.load(Ordering::Acquire) || child()? != Some(id) {
-                    break;
-                }
-                let file = hint["file"]
-                    .as_str()
-                    .filter(|p| crate::quick_open::executable_name(p))
-                    .map(str::to_owned);
-                mail.post(Event::LaunchHint(
-                    epoch,
-                    id,
-                    file,
-                    hint["elevation"] == true,
-                ));
-            }
-            Ok(())
+            Ok((peer, notifications))
         })();
-        if let Err(e) = result {
-            if active.load(Ordering::Acquire) {
-                log(format!("普通启动助手未就绪，保留单次启动入口 {e:#}"));
+        let (peer, mut notifications) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                shared.0.publish(None);
+                if active.load(Ordering::Acquire) {
+                    log(format!("普通启动助手未就绪，保留单次启动入口 {e:#}"));
+                }
+                return;
             }
+        };
+        shared.0.publish(Some(peer));
+        // This thread must not keep the worker alive after the UI disconnects.
+        drop(shared);
+        while let Ok(hint) = notifications.recv(16384, None) {
+            if !active.load(Ordering::Acquire) || child().ok() != Some(Some(id)) {
+                break;
+            }
+            let file = hint["file"]
+                .as_str()
+                .filter(|p| crate::quick_open::executable_name(p))
+                .map(str::to_owned);
+            mail.post(Event::LaunchHint(
+                epoch,
+                id,
+                file,
+                hint["elevation"] == true,
+            ));
         }
     });
     slot
@@ -448,32 +524,18 @@ pub fn dispatch(
         "分身已改变"
     );
     crate::game_status::check_existing(id, file, admin)?;
-    if !admin && let Some(slot) = ready {
-        // Preparing the worker may still be waiting on the scheduler or on
-        // Explorer events. Only fall back before a command has been sent.
-        // A fresh logon often takes more than a second to start the first
-        // worker. Avoid scheduling two competing tasks during that interval.
-        let until = Instant::now() + ms(2000);
-        loop {
-            let Ok(mut lock) = slot.try_lock() else {
-                if Instant::now() >= until || !active.load(Ordering::Acquire) {
-                    break;
-                }
-                pause(15);
-                continue;
-            };
-            if let Some(p) = lock
-                .as_mut()
-                .filter(|p| p.session == id && p.process.alive())
-            {
-                let r = submit(p, id, file, args, active, options);
-                if r.is_err() {
-                    *lock = None
-                }
-                return r; // never replay an ambiguous request
-            }
-            break;
+    if !admin
+        && let Some(slot) = ready
+        && let Some(mut peer) = slot.0.take(active, ms(8000))?
+    {
+        if peer.session == id && peer.process.alive() {
+            let result = submit(&mut peer, id, file, args, active, options);
+            // A complete negative reply keeps the channel usable. Never replay
+            // a request after a transport failure, even on a different worker.
+            slot.0.publish(result.is_ok().then_some(peer));
+            return result;
         }
+        slot.0.publish(None);
     }
     let mut p = launch(id, "launch", admin, active)?;
     submit(&mut p, id, file, args, active, options)
@@ -566,6 +628,9 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
             return Ok((None, id, created, focused));
         }
         let mut cmd = Command::new(&file);
+        // Use the same priority as an ordinary interactive launch, even
+        // when policy has lowered the scheduler worker's priority.
+        cmd.creation_flags(NORMAL_PRIORITY_CLASS);
         cmd.current_dir(Path::new(&file).parent().context("invalid folder")?);
         let args = fstr(&q, "args");
         ensure!(!args.contains('\0'));
@@ -703,6 +768,42 @@ pub fn await_task_cleanup() {
 mod tests {
     use super::*;
     #[test]
+    fn first_launch_waits_for_the_preparing_worker() -> Result<()> {
+        let active = AtomicBool::new(true);
+        let slot = Arc::new(WorkerSlot::starting());
+        let preparing = slot.clone();
+        let worker = thread::spawn(move || {
+            pause(25);
+            preparing.publish(Some(42));
+        });
+        assert_eq!(slot.take(&active, ms(2000))?, Some(42));
+        worker.join().unwrap();
+        // A concurrent request cannot borrow the same worker or start a second one.
+        assert!(slot.take(&active, Duration::ZERO).is_err());
+        slot.publish(Some(42));
+        assert_eq!(slot.take(&active, Duration::ZERO)?, Some(42));
+        Ok(())
+    }
+    #[test]
+    fn only_confirmed_worker_failure_allows_fallback() -> Result<()> {
+        let active = AtomicBool::new(true);
+        let slot = WorkerSlot::<u32>::starting();
+        slot.publish(None);
+        assert_eq!(slot.take(&active, Duration::ZERO)?, None);
+        active.store(false, Ordering::Release);
+        assert!(slot.take(&active, Duration::ZERO).is_err());
+        Ok(())
+    }
+    #[test]
+    fn timeout_does_not_cancel_or_duplicate_slow_worker() -> Result<()> {
+        let active = AtomicBool::new(true);
+        let slot = WorkerSlot::starting();
+        assert!(slot.take(&active, ms(20)).is_err());
+        slot.publish(Some(7));
+        assert_eq!(slot.take(&active, Duration::ZERO)?, Some(7));
+        Ok(())
+    }
+    #[test]
     fn names() {
         assert!(valid(
             &format!("DesktopTwin.Control.{}", nonce()),
@@ -767,6 +868,7 @@ mod tests {
             let target = msg["pid"].as_u64().unwrap() as u32;
             let h = Handle::process(target)?;
             assert_eq!(h.creation()?, msg["created"].as_u64().unwrap());
+            assert_eq!(unsafe { GetPriorityClass(h.0) }, NORMAL_PRIORITY_CLASS);
             assert!(h.alive());
             server.write(&[1], end)?;
             println!(

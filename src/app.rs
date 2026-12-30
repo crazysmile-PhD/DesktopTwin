@@ -162,7 +162,15 @@ impl App {
             return;
         }
         self.last_launch.state = status.to_owned();
-        log(format!("启动状态 {status} · PID {}", self.last_launch.pid));
+        self.last_launch.elapsed_ms = self
+            .last_launch
+            .requested
+            .map(|t| t.elapsed().as_millis() as u64);
+        log(format!(
+            "启动状态 {status} · PID {} · 请求后 {} ms",
+            self.last_launch.pid,
+            self.last_launch.elapsed_ms.unwrap_or_default()
+        ));
         if self.agent {
             return;
         }
@@ -183,7 +191,8 @@ impl App {
         self.timer(
             9,
             match status {
-                "starting" | "waiting" | "slow" | "hung" => 0,
+                "starting" => 1500,
+                "preparing" | "waiting" | "slow" | "hung" => 0,
                 "visible" | "focused" => 4000,
                 _ => 14000,
             },
@@ -518,6 +527,7 @@ impl App {
         let serial = self.last_launch.serial.wrapping_add(1);
         self.last_launch = LastLaunch {
             serial,
+            requested: Some(Instant::now()),
             file: file.clone(),
             remember: interactive && !admin && args.is_empty(),
             ..Default::default()
@@ -536,6 +546,7 @@ impl App {
                 interactive,
             };
             let r = bridge::dispatch(id, &file, &args, admin, &active, ready.as_ref(), options);
+            drop(ready);
             let elapsed = start.elapsed().as_millis() as u64;
             m.post(match r {
                 Ok(bridge::Started::Focused(pid)) => Event::Launched(epoch, pid, elapsed, true),
@@ -1610,6 +1621,9 @@ impl App {
             5 => self.toolbar(),
             7 if self.phase == Phase::Closing => self.fail("注销超时，请检查分身会话状态。".into()),
             8 => self.position(),
+            9 if self.launching && self.last_launch.state == "starting" => {
+                self.launch_status("preparing")
+            }
             9 => ui::update_launch(self.bar, String::new()),
             _ => {}
         }

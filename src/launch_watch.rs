@@ -11,6 +11,8 @@ const PREFIX: &str = "DesktopTwin.Window.";
 #[derive(Default)]
 pub struct LastLaunch {
     pub serial: u64,
+    pub requested: Option<Instant>,
+    pub elapsed_ms: Option<u64>,
     pub file: String,
     pub pid: u32,
     pub state: String,
@@ -39,8 +41,11 @@ impl LastLaunch {
         } else {
             String::new()
         };
+        let timing = self
+            .elapsed_ms
+            .map_or_else(String::new, |ms| format!("\n收到该状态时距请求 {ms} ms"));
         format!(
-            "{}{pid}\n{}\n{}\n\n{}",
+            "{}{pid}{timing}\n{}\n{}\n\n{}",
             message(&self.state),
             self.file,
             self.detail,
@@ -212,6 +217,7 @@ pub fn observe(
 pub fn message(state: &str) -> &'static str {
     match state {
         "starting" => "正在启动",
+        "preparing" => "等待启动确认 · 点此查看",
         "waiting" => "等待窗口出现",
         "slow" => "仍未出现窗口 · 点此查看",
         "timeout" => "30 秒未见窗口 · 点此查看",
@@ -232,6 +238,9 @@ pub fn message(state: &str) -> &'static str {
 
 pub fn help(state: &str) -> &'static str {
     match state {
+        "starting" | "preparing" => {
+            "尚未收到助手的启动或切换结果。刚登录时分身可能仍在准备，请勿重复启动。"
+        }
         "slow" | "waiting" | "timeout" => {
             "程序仍在运行，但尚未检测到可用窗口。请查看分身的任务栏和托盘。部分程序只允许一个实例，也请检查主桌面是否已打开。请勿反复启动。"
         }
