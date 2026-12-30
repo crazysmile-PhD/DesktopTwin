@@ -67,22 +67,56 @@ struct Layout {
     h: HWND,
     bar: HWND,
     view: HWND,
-    full: bool,
-    show: bool,
+    placement: Placement,
     size: (i32, i32),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Docked,
+    Overlay,
+    Hidden,
+}
+impl Placement {
+    fn new(full: bool, show: bool) -> Self {
+        match (full, show) {
+            (false, _) => Self::Docked,
+            (true, true) => Self::Overlay,
+            (true, false) => Self::Hidden,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum LayoutState {
+    Detached,
+    Bound(Layout),
+}
+impl LayoutState {
+    fn current(self, h: HWND) -> Option<Layout> {
+        match self {
+            Self::Bound(layout) if layout.h == h => Some(layout),
+            _ => None,
+        }
+    }
+    fn detach(self, h: HWND) -> Self {
+        if self.current(h).is_some() {
+            Self::Detached
+        } else {
+            self
+        }
+    }
 }
 thread_local! {
     static PAINT:RefCell<Visual>=RefCell::new(Visual::default());
     // DefWindowProc runs its own loop while moving a maximized window. It can
     // dispatch posted messages before the outer application loop regains control.
-    static LAYOUT_STATE:std::cell::Cell<Option<Layout>>=const {std::cell::Cell::new(None)};
+    static LAYOUT_STATE:std::cell::Cell<LayoutState>=const {std::cell::Cell::new(LayoutState::Detached)};
     static DROPPED:RefCell<Option<String>>=const {RefCell::new(None)};
 }
 pub fn take_drop() -> Option<String> {
     DROPPED.with_borrow_mut(Option::take)
 }
 fn resize_now(h: HWND) {
-    if let Some(p) = LAYOUT_STATE.get().filter(|p| p.h == h) {
+    if let Some(p) = LAYOUT_STATE.get().current(h) {
         position_children(p);
     }
 }
@@ -846,7 +880,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
             PostMessageW(dest, ACTION, MAX as _, 0);
         }
         WM_DESTROY if !bar => {
-            LAYOUT_STATE.set(None);
+            LAYOUT_STATE.set(LAYOUT_STATE.get().detach(h));
             PostQuitMessage(0);
         }
         WM_TIMER if !bar && crate::timers::fired(h, wp) => {}
@@ -1000,11 +1034,10 @@ pub fn place(h: HWND, bar: HWND, view: HWND, full: bool, show: bool, sz: (i32, i
         h,
         bar,
         view,
-        full,
-        show,
+        placement: Placement::new(full, show),
         size: sz,
     };
-    LAYOUT_STATE.set(Some(layout));
+    LAYOUT_STATE.set(LayoutState::Bound(layout));
     position_children(layout)
 }
 fn position_children(
@@ -1012,8 +1045,7 @@ fn position_children(
         h,
         bar,
         view,
-        full,
-        show,
+        placement,
         size: sz,
     }: Layout,
 ) {
@@ -1023,7 +1055,11 @@ fn position_children(
             return;
         }
         let bh = dpi(h, 50);
-        let offset = if full { 0 } else { bh };
+        let offset = if placement == Placement::Docked {
+            bh
+        } else {
+            0
+        };
         let (x, y, width, height) = aspect(wi, he - offset, sz);
         SetWindowPos(
             view,
@@ -1042,7 +1078,7 @@ fn position_children(
             wi,
             bh,
             SWP_NOACTIVATE
-                | if !full || show {
+                | if placement != Placement::Hidden {
                     SWP_SHOWWINDOW
                 } else {
                     SWP_HIDEWINDOW
@@ -1510,6 +1546,23 @@ pub fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_binding_is_window_specific_and_never_hides_a_docked_bar() {
+        assert_eq!(Placement::new(false, false), Placement::Docked);
+        assert_eq!(Placement::new(true, false), Placement::Hidden);
+        assert_eq!(Placement::new(true, true), Placement::Overlay);
+        let h = std::ptr::dangling_mut();
+        let state = LayoutState::Bound(Layout {
+            h,
+            bar: null_mut(),
+            view: null_mut(),
+            placement: Placement::Overlay,
+            size: (1280, 720),
+        });
+        assert!(state.current(null_mut()).is_none());
+        assert!(state.detach(null_mut()).current(h).is_some());
+        assert!(state.detach(h).current(h).is_none());
+    }
     #[test]
     fn toolbar_only_offers_remote_input_in_control_mode() {
         let mut cfg = Settings::default();

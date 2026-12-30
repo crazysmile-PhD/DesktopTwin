@@ -151,6 +151,29 @@ impl Drop for Subscription {
         }
     }
 }
+/// Remote size belongs to this control. Replacement starts from the
+/// configured dimensions until the new subscription supplies a valid event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopSize {
+    #[default]
+    Configured,
+    Reported(i32, i32),
+}
+impl DesktopSize {
+    pub fn observe(&mut self, x: i32, y: i32) -> bool {
+        if !(1..=8192).contains(&x) || !(1..=8192).contains(&y) {
+            return false;
+        }
+        *self = Self::Reported(x, y);
+        true
+    }
+    pub fn current(self, configured: (i32, i32)) -> (i32, i32) {
+        match self {
+            Self::Configured => configured,
+            Self::Reported(x, y) => (x, y),
+        }
+    }
+}
 pub struct Rdp {
     pub h: HWND,
     pub c: Obj,
@@ -158,7 +181,7 @@ pub struct Rdp {
     pub epoch: u64,
     pub abs: bool,
     pub ignore_server_moves: Option<bool>,
-    pub reported: Option<(i32, i32)>,
+    pub desktop: DesktopSize,
 }
 impl Drop for Rdp {
     fn drop(&mut self) {
@@ -215,7 +238,7 @@ impl Rdp {
                     epoch,
                     abs: false,
                     ignore_server_moves: None,
-                    reported: None,
+                    desktop: DesktopSize::default(),
                 })
             })();
             if r.is_err() {
@@ -353,5 +376,21 @@ impl Rdp {
             let f = GetFocus();
             f == h || IsChild(h, f) != 0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn desktop_reports_override_only_the_current_control_and_ignore_invalid_sizes() {
+        let fallback = (1280, 720);
+        let mut size = DesktopSize::default();
+        assert_eq!(size.current(fallback), fallback);
+        assert!(size.observe(8192, 1));
+        assert!(!size.observe(0, 1080));
+        assert!(!size.observe(1024, 8193));
+        assert_eq!(size.current(fallback), (8192, 1));
+        assert_eq!(DesktopSize::default().current(fallback), fallback);
     }
 }

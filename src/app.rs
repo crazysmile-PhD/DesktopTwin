@@ -13,6 +13,7 @@ use crate::{
     settings::{Position, Session, Settings, tr},
     timers::{self, Timer},
     ui::{self, *},
+    window::{Frame, Request, Visibility},
 };
 use std::sync::mpsc;
 use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE};
@@ -35,10 +36,7 @@ struct App {
     snapshot: Snapshot,
     error: Option<String>,
     status: String,
-    full: bool,
-    prev: RECT,
-    shown: bool,
-    last_over: Instant,
+    frame: Frame,
     dirty: bool,
     process: Process,
     dispatch: Dispatch,
@@ -73,12 +71,10 @@ impl App {
         Ok(())
     }
     fn position(&mut self) {
-        if self.full
-            || self.role.agent()
-            || unsafe {
-                IsIconic(self.h) != 0 || IsZoomed(self.h) != 0 || IsWindowVisible(self.h) == 0
-            }
-        {
+        let Frame::Windowed(mode) = self.frame else {
+            return;
+        };
+        if !Visibility::read(self.h).save_position(self.role, unsafe { IsZoomed(self.h) != 0 }) {
             return;
         }
         let r = rect(self.h);
@@ -86,12 +82,7 @@ impl App {
             left: r.left,
             top: r.top,
         };
-        let w = &mut self.cfg.window;
-        let slot = if w.small_window_mode {
-            &mut w.small_position
-        } else {
-            &mut w.normal_position
-        };
+        let slot = mode.slot(&mut self.cfg.window);
         if !slot
             .as_ref()
             .is_some_and(|v| v.left == p.left && v.top == p.top)
@@ -105,9 +96,9 @@ impl App {
             self.h,
             self.bar,
             self.rdp.h,
-            self.full,
-            self.shown,
-            self.rdp.reported.unwrap_or(self.cfg.session.size()),
+            self.frame.full(),
+            self.frame.shown(),
+            self.rdp.desktop.current(self.cfg.session.size()),
         )
     }
     fn refresh(&self) {
@@ -133,7 +124,7 @@ impl App {
             &self.cfg,
             live,
             self.phase.can_start(),
-            self.full,
+            self.frame.full(),
             label,
         )
     }
@@ -162,14 +153,12 @@ impl App {
             }
         }
         ui::update_launch(self.bar, self.last_launch.label());
-        self.last_over = Instant::now();
+        self.frame.reveal(Instant::now());
         self.toolbar();
         self.timer(Timer::Launch, badge.timer());
     }
     fn focus(&self) -> bool {
-        unsafe {
-            GetForegroundWindow() == self.h && IsIconic(self.h) == 0 && IsWindowVisible(self.h) != 0
-        }
+        Visibility::read(self.h) == Visibility::Foreground
     }
     fn release(&mut self) {
         if let Some(i) = self.input.as_mut() {
@@ -509,7 +498,7 @@ impl App {
                 }
                 .timer(),
             );
-            self.last_over = Instant::now();
+            self.frame.reveal(Instant::now());
             self.toolbar();
         }
     }
@@ -736,28 +725,24 @@ impl App {
     }
     fn fullscreen(&mut self) {
         unsafe {
-            if !self.full {
-                self.position();
-                self.prev = rect(self.h);
-                self.full = true;
-                SetWindowLongPtrW(
-                    self.h,
-                    GWL_STYLE,
-                    (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as _,
-                );
-                position(self.h, monitor(self.h, true));
-                self.shown = true;
-                self.last_over = Instant::now();
-                self.toolbar()
-            } else {
-                self.full = false;
+            if let Some(previous) = self.frame.leave() {
                 self.timer(Timer::Toolbar, 0);
                 SetWindowLongPtrW(
                     self.h,
                     GWL_STYLE,
                     (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as _,
                 );
-                position(self.h, fit(self.prev))
+                position(self.h, fit(previous));
+            } else {
+                self.position();
+                self.frame.enter(rect(self.h), Instant::now());
+                SetWindowLongPtrW(
+                    self.h,
+                    GWL_STYLE,
+                    (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as _,
+                );
+                position(self.h, monitor(self.h, true));
+                self.toolbar();
             }
             SetWindowPos(
                 self.h,
@@ -773,49 +758,56 @@ impl App {
         }
     }
     fn toolbar(&mut self) {
-        self.timer(Timer::Toolbar, 0);
-        if !self.full {
+        let foreground = self.focus();
+        let Frame::Full { toolbar, .. } = &mut self.frame else {
             return;
-        }
-        let mut visible = self.focus();
-        if visible && !self.cfg.window.fullscreen_bar_pinned {
-            let p = agent::cursor();
-            let r = rect(self.h);
-            if p.x >= r.left
-                && p.x < r.right
-                && p.y >= r.top
-                && p.y - r.top
-                    <= if self.shown {
-                        dpi(self.h, 50)
-                    } else {
-                        dpi(self.h, 6)
-                    }
-            {
-                self.last_over = Instant::now()
-            }
-            visible = self.last_over.elapsed() < ms(6000);
-            self.timer(Timer::Toolbar, 150);
-        }
-        if self.shown != visible {
-            self.shown = visible;
+        };
+        let update = toolbar.sample(
+            Instant::now(),
+            foreground,
+            self.cfg.window.fullscreen_bar_pinned,
+            |height| {
+                let p = agent::cursor();
+                let r = rect(self.h);
+                p.x >= r.left && p.x < r.right && p.y >= r.top && p.y - r.top <= dpi(self.h, height)
+            },
+        );
+        self.timer(Timer::Toolbar, update.delay);
+        if update.changed {
             self.layout()
         }
     }
-    fn show(&mut self) {
-        unsafe {
-            ShowWindow(self.h, SW_RESTORE);
-            position(
-                self.h,
-                if self.full {
-                    monitor(self.h, true)
-                } else {
-                    fit(rect(self.h))
-                },
-            );
-            SetForegroundWindow(self.h);
-            self.layout();
-            self.toolbar();
+    fn present(&mut self, request: Request) {
+        match request {
+            Request::Hide | Request::Minimize => {
+                self.position();
+                self.release();
+                unsafe {
+                    ShowWindow(
+                        self.h,
+                        if matches!(request, Request::Minimize) {
+                            SW_MINIMIZE
+                        } else {
+                            SW_HIDE
+                        },
+                    );
+                }
+            }
+            Request::Activate => unsafe {
+                ShowWindow(self.h, SW_RESTORE);
+                position(
+                    self.h,
+                    if self.frame.full() {
+                        monitor(self.h, true)
+                    } else {
+                        fit(rect(self.h))
+                    },
+                );
+                SetForegroundWindow(self.h);
+                self.layout();
+            },
         }
+        self.toolbar();
     }
     fn pin_top(&self) {
         unsafe {
@@ -863,30 +855,24 @@ impl App {
                         &app.cfg,
                         tray,
                         app.phase == Phase::Live,
-                        app.full,
+                        app.frame.full(),
                     )
                 });
                 return self
                     .action(result, false)
                     .with_context(|| crate::issue::action(result));
             }
-            SHOW => self.show(),
+            SHOW => self.present(Request::Activate),
             START => {
                 if let Err(e) = self.connect(false, false) {
                     self.fail(format!("{e:#}"))
                 }
             }
-            HIDE | MIN => {
-                self.position();
-                self.release();
-                unsafe {
-                    ShowWindow(self.h, if id == MIN { SW_MINIMIZE } else { SW_HIDE });
-                }
-                self.toolbar()
-            }
+            HIDE => self.present(Request::Hide),
+            MIN => self.present(Request::Minimize),
             MAX => {
-                if !self.full {
-                    self.show()
+                if !self.frame.full() {
+                    self.present(Request::Activate)
                 }
                 self.fullscreen()
             }
@@ -896,11 +882,11 @@ impl App {
                 self.mark()
             }
             SMALL => {
-                if self.full {
+                if self.frame.full() {
                     self.fullscreen()
                 }
                 self.position();
-                self.cfg.window.small_window_mode ^= true;
+                self.cfg.window.small_window_mode = self.frame.toggle_size();
                 reset(self.h, &self.cfg);
                 self.mark()
             }
@@ -1201,7 +1187,7 @@ impl App {
         }
         let f = unsafe { GetFocus() };
         let v = self.rdp.h;
-        let (x, y) = self.rdp.reported.unwrap_or(self.cfg.session.size());
+        let (x, y) = self.rdp.desktop.current(self.cfg.session.size());
         state["exitToken"] = json!("");
         state["foreground"] = json!(self.focus());
         state["window"] = agent::bounds(rect(self.h));
@@ -1355,12 +1341,14 @@ impl App {
                 return Ok(None);
             }
             "focus" => {
-                self.show();
+                self.present(Request::Activate);
                 return Ok(Some(json!({"focused":self.focus()&&self.rdp.focus()})));
             }
             "resize" => {
                 let (wi, he) = (number(&q, "width", 0), number(&q, "height", 0));
-                ensure!(!self.full && (415..=7680).contains(&wi) && (120..=4320).contains(&he));
+                ensure!(
+                    !self.frame.full() && (415..=7680).contains(&wi) && (120..=4320).contains(&he)
+                );
                 let mut r = rect(self.h);
                 r.right = r.left + dpi(self.h, wi);
                 r.bottom = r.top + dpi(self.h, he);
@@ -1762,10 +1750,7 @@ impl App {
                         self.retry(text)
                     }
                 }
-                12 if (1..=8192).contains(&a) && (1..=8192).contains(&b) => {
-                    self.rdp.reported = Some((a, b));
-                    self.layout()
-                }
+                12 if self.rdp.desktop.observe(a, b) => self.layout(),
                 22 if ![-5, -4, -3, -2, 3].contains(&a) => self.retry(format!("登录错误 {a}")),
                 _ => {}
             },
@@ -1826,7 +1811,7 @@ impl App {
                         if m.wParam != 0 {
                             position(
                                 self.h,
-                                if self.full {
+                                if self.frame.full() {
                                     monitor(self.h, true)
                                 } else {
                                     fit(rect(self.h))
@@ -1875,11 +1860,11 @@ impl App {
         let detail = crate::issue::describe(
             cause,
             connected,
-            self.full,
+            self.frame.full(),
             size,
             bar,
             view,
-            self.rdp.reported.unwrap_or(self.cfg.session.size()),
+            self.rdp.desktop.current(self.cfg.session.size()),
         );
         crate::issue::save(&detail);
         self.last_issue = Some(detail);
@@ -1947,6 +1932,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             mail: mail.clone(),
             rdp,
             slot: RdpSlot::Fresh,
+            frame: Frame::new(cfg.window.small_window_mode),
             cfg,
             role,
             control: Control::default(),
@@ -1960,10 +1946,6 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             snapshot: Snapshot::Unread,
             error: None,
             status: tr("Main.Status.NotStarted"),
-            full: false,
-            prev: zeroed(),
-            shown: true,
-            last_over: Instant::now(),
             dirty: false,
             process: Process::Running,
             dispatch: Dispatch::Idle,
@@ -2000,7 +1982,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
                 return Err(err());
             }
             if res == WAIT_OBJECT_0 && !agent {
-                a.show()
+                a.present(Request::Activate)
             }
             while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if m.message == WM_QUIT {

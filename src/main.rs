@@ -78,6 +78,7 @@ mod shell_target;
 mod fps;
 mod timers;
 mod ui;
+mod window;
 
 fn request_elevation(args: &str) -> bool {
     let result = unsafe {
