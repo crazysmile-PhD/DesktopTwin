@@ -483,17 +483,17 @@ impl App {
             "分身或启动状态已改变，请重新确认。"
         );
         let serial = self.last_launch.serial.wrapping_add(1);
-        let batch =
-            crate::batch::Batch::start(&items, id, self.work.epoch(), serial, self.mail.clone())?;
+        let key = LaunchId {
+            epoch: self.work.epoch(),
+            serial,
+        };
+        let batch = crate::batch::Batch::start(&items, id, key, self.mail.clone())?;
         self.last_launch = LastLaunch {
             serial,
             ..Default::default()
         };
         self.batch = Some(batch);
-        self.dispatch = Dispatch::Batch(LaunchId {
-            epoch: self.work.epoch(),
-            serial,
-        });
+        self.dispatch = Dispatch::Batch(key);
         self.show_batch_progress();
         Ok(())
     }
@@ -1597,18 +1597,16 @@ impl App {
                     }
                 }
             }
-            Event::ListProgress(epoch, serial, i, progress) if epoch == self.work.epoch() => {
-                if let Some(batch) = self.batch.as_mut().filter(|b| b.serial == serial) {
+            Event::ListProgress(key, i, progress) if key.epoch == self.work.epoch() => {
+                if let Some(batch) = self.batch.as_mut().filter(|b| b.key == key) {
                     batch.update(i, progress);
                     self.show_batch_progress();
                 }
             }
-            Event::ListDispatched(epoch, serial)
-                if epoch == self.work.epoch()
-                    && self.batch.as_ref().is_some_and(|b| b.serial == serial)
-                    && self
-                        .dispatch
-                        .finish(Dispatch::Batch(LaunchId { epoch, serial })) =>
+            Event::ListDispatched(key)
+                if key.epoch == self.work.epoch()
+                    && self.batch.as_ref().is_some_and(|b| b.key == key)
+                    && self.dispatch.finish(Dispatch::Batch(key)) =>
             {
                 self.show_batch_progress();
             }

@@ -26,7 +26,7 @@ impl LastLaunch {
             return Json::Null;
         }
         let current_pid = (self.pid != 0 && !self.state.hides_pid()).then_some(self.pid);
-        let label = message(self.state.as_str()).trim_end_matches(" · 点此查看");
+        let label = message(self.state).trim_end_matches(" · 点此查看");
         if self.state == LaunchState::ApprovalRequired {
             return json!({"status":self.state.as_str(),"pid":null,"message":label,
                "program":Path::new(&self.file).file_name().and_then(|s|s.to_str())});
@@ -38,7 +38,7 @@ impl LastLaunch {
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy();
-        format!("{} · {}", message(self.state.as_str()), name)
+        format!("{} · {}", message(self.state), name)
     }
     pub fn details(&self) -> String {
         let pid = if self.pid != 0 {
@@ -51,10 +51,10 @@ impl LastLaunch {
             .map_or_else(String::new, |ms| format!("\n收到该状态时距请求 {ms} ms"));
         format!(
             "{}{pid}{timing}\n{}\n{}\n\n{}",
-            message(self.state.as_str()),
+            message(self.state),
             self.file,
             self.detail,
-            help(self.state.as_str())
+            help(self.state)
         )
     }
     pub fn pending(&self, path: &str) -> bool {
@@ -249,13 +249,6 @@ impl Watch {
     }
 }
 
-pub fn displayed(state: &str) -> bool {
-    matches!(
-        state,
-        "visible" | "background" | "focused" | "hypWindow" | "handoff"
-    )
-}
-
 mod observation;
 use observation::{Core, Offer, Visibility};
 
@@ -358,67 +351,64 @@ pub fn observe(
     }
 }
 
-pub fn message(state: &str) -> &'static str {
+pub fn message(state: LaunchState) -> &'static str {
     match state {
-        "starting" => "正在启动",
-        "approvalRequired" => "需要用户确认管理员权限，未启动",
-        "preparing" => "等待启动确认 · 点此查看",
-        "focused" => "已切换到原窗口",
-        "skipped" => "已跳过管理员目标 · 点此查看",
-        "failed" => "启动失败 · 点此查看",
-        _ => window_message(state).unwrap_or(UNKNOWN),
+        LaunchState::Starting => "正在启动",
+        LaunchState::ApprovalRequired => "需要用户确认管理员权限，未启动",
+        LaunchState::Preparing => "等待启动确认 · 点此查看",
+        LaunchState::Focused => "已切换到原窗口",
+        LaunchState::Skipped => "已跳过管理员目标 · 点此查看",
+        LaunchState::Failed => "启动失败 · 点此查看",
+        LaunchState::Idle => "",
+        LaunchState::HypWaiting => "等待 HoYoPlay 主窗口",
+        LaunchState::HypAdmin => "HoYoPlay 需要管理员 · 点此查看",
+        LaunchState::HypWindow => "已检测到 HoYoPlay 主窗口",
+        LaunchState::HypUnknown => "未确认 HoYoPlay 主窗口 · 点此查看",
+        LaunchState::Waiting => "等待窗口出现",
+        LaunchState::Slow => "仍未出现窗口 · 点此查看",
+        LaunchState::Timeout => "30 秒未见窗口 · 点此查看",
+        LaunchState::Visible => "已显示窗口",
+        LaunchState::Background => "窗口在后台",
+        LaunchState::Handoff => "检测到同程序窗口",
+        LaunchState::Minimized => "窗口已最小化",
+        LaunchState::Offscreen => "窗口在屏幕外 · 点此查看",
+        LaunchState::Hung => "窗口未响应 · 点此查看",
+        LaunchState::Unresponsive => "窗口仍未响应 · 点此查看",
+        LaunchState::Exited => "进程已退出 · 点此查看",
+        LaunchState::Unknown => "无法确认窗口 · 点此查看",
     }
 }
 
-const UNKNOWN: &str = "无法确认窗口 · 点此查看";
-
-// Only these states are valid reports from the worker. The host owns the rest.
-fn window_message(state: &str) -> Option<&'static str> {
-    Some(match state {
-        "hypWaiting" => "等待 HoYoPlay 主窗口",
-        "hypAdmin" => "HoYoPlay 需要管理员 · 点此查看",
-        "hypWindow" => "已检测到 HoYoPlay 主窗口",
-        "hypUnknown" => "未确认 HoYoPlay 主窗口 · 点此查看",
-        "waiting" => "等待窗口出现",
-        "slow" => "仍未出现窗口 · 点此查看",
-        "timeout" => "30 秒未见窗口 · 点此查看",
-        "visible" => "已显示窗口",
-        "background" => "窗口在后台",
-        "handoff" => "检测到同程序窗口",
-        "minimized" => "窗口已最小化",
-        "offscreen" => "窗口在屏幕外 · 点此查看",
-        "hung" => "窗口未响应 · 点此查看",
-        "unresponsive" => "窗口仍未响应 · 点此查看",
-        "exited" => "进程已退出 · 点此查看",
-        "unknown" => UNKNOWN,
-        _ => return None,
-    })
-}
-
-pub fn help(state: &str) -> &'static str {
+fn help(state: LaunchState) -> &'static str {
     match state {
-        "hypWaiting" => "启动器已运行，正在检查 HYP.exe 的实际窗口。",
-        "hypAdmin" => {
+        LaunchState::HypWaiting => "启动器已运行，正在检查 HYP.exe 的实际窗口。",
+        LaunchState::HypAdmin => {
             "启动器已退出。该版本的 HYP.exe 要求管理员权限，分身中没有检测到它的可见窗口。可使用 DesktopTwin-HoYoPlay.exe 单次启动，无需注销分身。"
         }
-        "hypUnknown" => "未检测到 HYP.exe 的可见窗口，请查看分身任务栏、托盘和 HoYoPlay 日志。",
-        "starting" | "preparing" => {
+        LaunchState::HypUnknown => {
+            "未检测到 HYP.exe 的可见窗口，请查看分身任务栏、托盘和 HoYoPlay 日志。"
+        }
+        LaunchState::Starting | LaunchState::Preparing => {
             "尚未收到助手的启动或切换结果。刚登录时分身可能仍在准备，请勿重复启动。"
         }
-        "slow" | "waiting" | "timeout" => {
+        LaunchState::Slow | LaunchState::Waiting | LaunchState::Timeout => {
             "程序仍在运行，但尚未检测到可用窗口。请查看分身的任务栏和托盘。部分程序只允许一个实例，也请检查主桌面是否已打开。请勿反复启动。"
         }
-        "exited" => {
+        LaunchState::Exited => {
             "启动的进程已经退出，未确认同一程序的窗口。它可能已转交给其他程序，或启动时出错。请检查主桌面和分身的任务栏。"
         }
-        "hung" | "unresponsive" => {
+        LaunchState::Hung | LaunchState::Unresponsive => {
             "Windows 报告窗口未响应。程序可能还在加载，请先等待恢复，避免重复启动。"
         }
-        "minimized" => "请从分身任务栏还原窗口。",
-        "background" => "请点击分身内的「切换到」按钮或任务栏上的程序图标。无需再次启动。",
-        "offscreen" => "窗口在分身显示区域之外。可再次从工具栏打开同一程序，尝试将原窗口移回屏幕。",
-        "handoff" => "启动进程已退出，分身中有相同路径的程序窗口。请检查该窗口。",
-        "unknown" => "无法确认程序的窗口状态。请检查分身的任务栏和托盘。",
+        LaunchState::Minimized => "请从分身任务栏还原窗口。",
+        LaunchState::Background => {
+            "请点击分身内的「切换到」按钮或任务栏上的程序图标。无需再次启动。"
+        }
+        LaunchState::Offscreen => {
+            "窗口在分身显示区域之外。可再次从工具栏打开同一程序，尝试将原窗口移回屏幕。"
+        }
+        LaunchState::Handoff => "启动进程已退出，分身中有相同路径的程序窗口。请检查该窗口。",
+        LaunchState::Unknown => "无法确认程序的窗口状态。请检查分身的任务栏和托盘。",
         _ => "",
     }
 }
@@ -508,8 +498,9 @@ mod tests {
             assert_eq!(feedback(state, ms(30000)), (state, true));
         }
         for s in ["slow", "hung", "exited", "timeout", "unknown"] {
+            let s = LaunchState::worker(s).unwrap();
             assert!(!help(s).is_empty());
-            assert_ne!(message(s), message("visible"));
+            assert_ne!(message(s), message(LaunchState::Visible));
         }
     }
 
@@ -667,7 +658,6 @@ mod tests {
             };
             assert_eq!(l.snapshot()["status"], s);
             assert!(!l.label().is_empty());
-            assert_eq!(l.state.displayed(), displayed(s));
             assert_eq!(
                 l.pending(r"c:\a.EXE"),
                 matches!(s, "waiting" | "slow" | "hung" | "hypWaiting")
@@ -678,7 +668,7 @@ mod tests {
                 s.starts_with("hyp") || s == "handoff" || s == "approvalRequired"
             );
             assert_eq!(
-                displayed(s),
+                l.state.displayed(),
                 matches!(
                     s,
                     "visible" | "background" | "focused" | "hypWindow" | "handoff"

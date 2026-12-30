@@ -399,11 +399,16 @@ pub struct DesktopSource {
     pub session: u32,
     pub revision: u64,
 }
-pub struct ListProgress {
-    pub state: String,
-    pub detail: String,
-    pub reused: bool,
-    pub pending: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListProgress {
+    Queued,
+    Starting,
+    Cancelled,
+    Duplicate,
+    Failed(String),
+    Waiting,
+    Observing { state: LaunchState, reused: bool },
+    Finished { state: LaunchState, reused: bool },
 }
 #[derive(Debug, Eq, PartialEq)]
 pub struct ExitIntent {
@@ -430,8 +435,8 @@ pub enum Event {
     Exit(ExitIntent),
     Launched(LaunchId, u32, u64, bool),
     LaunchUpdate(LaunchId, u32, LaunchState),
-    ListProgress(u64, u64, usize, ListProgress),
-    ListDispatched(u64, u64),
+    ListProgress(LaunchId, usize, ListProgress),
+    ListDispatched(LaunchId),
     Rate(u64, std::result::Result<(f64, f64), String>),
     LaunchFailed(LaunchId, String),
     LaunchHint(DesktopSource, Option<String>, bool),
