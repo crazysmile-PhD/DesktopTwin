@@ -749,7 +749,8 @@ impl App {
             return Err(e);
         }
         self.invalidate();
-        self.phase = Phase::Closing(Close { kind, session: id });
+        let close = Close { kind, session: id };
+        self.phase = Phase::Closing(close);
         self.rdp.disconnect();
         self.announce(id.map_or_else(
             || tr("Main.Status.Closing"),
@@ -757,27 +758,17 @@ impl App {
         ));
         let epoch = self.work.epoch();
         let m = self.mail.clone();
-        self.timer(Timer::Logoff, 15000);
+        let started = Instant::now();
+        self.timer(Timer::Logoff, crate::lifecycle::LOGOFF_TIMEOUT);
         thread::spawn(move || {
-            let r = (|| -> Result<()> {
-                if let Some(id) = id {
-                    ensure!(child()? == Some(id), "分身已改变");
-                    unsafe { yes(WTSLogoffSession(null_mut(), id, 0))? }
-                    if disable {
-                        let start = Instant::now();
-                        while child()? == Some(id) {
-                            ensure!(start.elapsed() < ms(12000), "注销未完成");
-                            pause(100)
-                        }
-                    }
-                }
-                if disable {
-                    ensure!(child()?.is_none());
-                    unsafe { yes(WTSEnableChildSessions(0))? }
-                }
-                Ok(())
-            })();
-            m.post(Event::Logoff(epoch, r.map_err(|e| e.to_string())))
+            let result = close.execute(
+                child,
+                |id| unsafe { yes(WTSLogoffSession(null_mut(), id, 0)) },
+                || unsafe { yes(WTSEnableChildSessions(0)) },
+                || started.elapsed(),
+                || pause(100),
+            );
+            m.post(Event::Logoff(epoch, result))
         });
         Ok(())
     }

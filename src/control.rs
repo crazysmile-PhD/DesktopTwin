@@ -75,7 +75,13 @@ impl Control {
         acquire: impl FnOnce() -> Result<(Handle, Option<u32>)>,
     ) -> Result<()> {
         match &mut self.link {
-            Link::Owned { session, .. } => *session = existing,
+            Link::Owned { session, .. } => {
+                ensure!(
+                    session.is_none() || *session == existing,
+                    "分身已改变，请重新确认"
+                );
+                *session = existing;
+            }
             Link::Unbound(_) => {
                 let (lock, current) = acquire()?;
                 ensure!(current == existing, "分身已改变，请重新确认");
@@ -275,6 +281,17 @@ mod tests {
         assert!(!c.can_logoff(Some(3)));
         c.clear();
         assert_eq!(c.session(), None);
+    }
+    #[test]
+    fn reconfigure_never_transfers_an_owned_session_to_a_replacement() -> Result<()> {
+        for current in [None, Some(18)] {
+            let mut c = Control::default();
+            c.reserve(Some(17), || Ok((test_lock(), Some(17))))?;
+            assert!(c.reserve(current, || panic!("already owns lock")).is_err());
+            assert_eq!(c.session(), Some(17));
+            assert!(!c.can_logoff(current));
+        }
+        Ok(())
     }
     #[test]
     fn attachment_loss_never_promotes_an_agent_or_silently_rebinds() {

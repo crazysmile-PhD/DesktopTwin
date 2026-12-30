@@ -438,6 +438,12 @@ pub struct Diagnostic {
     pub text: String,
     pub repair: Option<String>,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogoffError {
+    Failed(String),
+    // WTS accepted the request but has not confirmed that the session left.
+    Unconfirmed(String),
+}
 pub enum Event {
     Timer(usize),
     Reply(
@@ -457,7 +463,7 @@ pub enum Event {
     NeedsApproval(LaunchId, String, String, u32),
     Rdp(u64, i32, i32, i32),
     InputFailed(InputId, String),
-    Logoff(u64, std::result::Result<(), String>),
+    Logoff(u64, std::result::Result<(), LogoffError>),
     Report(Diagnostic),
 }
 #[derive(Clone)]

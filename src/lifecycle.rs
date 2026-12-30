@@ -1,6 +1,6 @@
 //! Process admission, connection attempts and shutdown policy. No Win32 work
 //! happens here. The UI performs the effects selected by these transitions.
-use crate::common::{Arc, AtomicBool, Instant, Ordering, ms};
+use crate::common::{Arc, AtomicBool, Duration, Instant, LogoffError, Ordering, ms};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -97,6 +97,47 @@ pub struct Close {
     pub kind: CloseKind,
     pub session: Option<u32>,
 }
+pub const LOGOFF_TIMEOUT: u32 = 15_000;
+impl Close {
+    // Once the asynchronous logoff has been submitted, a failed observation
+    // is not a rejection. Do not reconnect to that ID until it disappears.
+    pub fn execute(
+        self,
+        mut current: impl FnMut() -> anyhow::Result<Option<u32>>,
+        request: impl FnOnce(u32) -> anyhow::Result<()>,
+        disable: impl FnOnce() -> anyhow::Result<()>,
+        elapsed: impl Fn() -> Duration,
+        mut wait: impl FnMut(),
+    ) -> Result<(), LogoffError> {
+        use LogoffError::{Failed, Unconfirmed};
+        let expired = || elapsed() >= ms(LOGOFF_TIMEOUT.into());
+        let failed = |e: anyhow::Error| Failed(format!("{e:#}"));
+        if let Some(id) = self.session {
+            if current().map_err(failed)? != Some(id) || expired() {
+                return Err(Failed("分身已改变或注销请求已过期".into()));
+            }
+            request(id).map_err(failed)?;
+            if self.kind == CloseKind::Disable {
+                let start = elapsed();
+                while current().map_err(|e| Unconfirmed(format!("{e:#}")))? == Some(id) {
+                    if expired() || elapsed().saturating_sub(start) >= ms(12_000) {
+                        return Err(Unconfirmed("注销未完成".into()));
+                    }
+                    wait();
+                }
+            }
+        }
+        // Recheck after polling, including when another desktop appeared
+        // between the last observation and the system-wide disable request.
+        if self.kind == CloseKind::Disable {
+            if current().map_err(failed)?.is_some() || expired() {
+                return Err(Failed("分身已改变或停用请求已过期".into()));
+            }
+            disable().map_err(failed)?;
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Idle,
@@ -124,7 +165,7 @@ pub enum Logoff {
     Failed(String),
 }
 impl Phase {
-    pub fn logoff(&mut self, reply: Result<(), String>) -> Logoff {
+    pub fn logoff(&mut self, reply: Result<(), LogoffError>) -> Logoff {
         let Self::Closing(close) = *self else {
             return Logoff::Stale;
         };
@@ -134,8 +175,11 @@ impl Phase {
                 *self = Self::Idle;
                 Logoff::Disabled
             }
-            Err(message) => {
-                // A definite negative reply is different from a timeout.
+            Err(LogoffError::Unconfirmed(message)) => {
+                *self = self.fail();
+                Logoff::Failed(message)
+            }
+            Err(LogoffError::Failed(message)) => {
                 *self = Self::Failure { waiting_for: None };
                 Logoff::Failed(message)
             }
@@ -393,12 +437,94 @@ mod tests {
         assert_eq!(phase.logoff(Ok(())), Logoff::Stale);
         assert_eq!(closing(CloseKind::Exit).logoff(Ok(())), Logoff::Exit);
         let mut failed = closing(CloseKind::Exit);
-        assert_eq!(failed.logoff(Err("no".into())), Logoff::Failed("no".into()));
+        assert_eq!(
+            failed.logoff(Err(LogoffError::Failed("no".into()))),
+            Logoff::Failed("no".into())
+        );
         assert!(failed.failed() && failed.check_previous(Some(7)));
         let mut timeout = closing(CloseKind::Disable).fail();
         assert_eq!(timeout.logoff(Ok(())), Logoff::Stale);
         assert!(!timeout.check_previous(Some(7)));
-        assert_eq!(Phase::Live.logoff(Err("no".into())), Logoff::Stale);
+        assert_eq!(
+            Phase::Live.logoff(Err(LogoffError::Failed("no".into()))),
+            Logoff::Stale
+        );
+    }
+    #[test]
+    fn disable_poll_timeout_does_not_reopen_the_session_that_is_logging_off() {
+        let mut phase = Phase::Closing(Close {
+            kind: CloseKind::Disable,
+            session: Some(9),
+        });
+        let Phase::Closing(close) = phase else {
+            unreachable!()
+        };
+        let clock = std::cell::Cell::new(0);
+        let reply = close.execute(
+            || Ok(Some(9)),
+            |id| {
+                assert_eq!(id, 9);
+                Ok(())
+            },
+            || panic!("must not disable while logging off"),
+            || ms(clock.get()),
+            || clock.set(clock.get() + 100),
+        );
+        assert_eq!(clock.get(), 12_000);
+        assert!(matches!(reply, Err(LogoffError::Unconfirmed(_))));
+        assert!(matches!(phase.logoff(reply), Logoff::Failed(_)));
+        assert!(!phase.check_previous(Some(9)));
+        assert!(phase.check_previous(None));
+    }
+    #[test]
+    fn logoff_observation_failure_and_new_sessions_never_disable_the_wrong_desktop() {
+        let close = Close {
+            kind: CloseKind::Disable,
+            session: Some(9),
+        };
+        let mut sessions = [Ok(Some(9)), Err(anyhow::anyhow!("read failed"))].into_iter();
+        let result = close.execute(
+            || sessions.next().unwrap(),
+            |_| Ok(()),
+            || panic!(),
+            || ms(0),
+            || panic!(),
+        );
+        let mut p = Phase::Closing(close);
+        assert!(matches!(p.logoff(result), Logoff::Failed(_)));
+        assert!(!p.check_previous(Some(9)));
+        for ending in [Some(10), None] {
+            let mut sessions = [Some(9), None, ending].into_iter();
+            let result = close.execute(
+                || Ok(sessions.next().unwrap()),
+                |_| Ok(()),
+                || {
+                    assert_eq!(ending, None);
+                    Ok(())
+                },
+                || ms(0),
+                || panic!(),
+            );
+            assert_eq!(result.is_ok(), ending.is_none());
+        }
+        let late = close.execute(
+            || Ok(Some(9)),
+            |_| panic!(),
+            || panic!(),
+            || ms(15_000),
+            || panic!(),
+        );
+        assert!(matches!(late, Err(LogoffError::Failed(_))));
+        let mut p = Phase::Closing(close);
+        let denied = close.execute(
+            || Ok(Some(9)),
+            |_| anyhow::bail!("denied"),
+            || panic!(),
+            || ms(0),
+            || panic!(),
+        );
+        assert!(matches!(p.logoff(denied), Logoff::Failed(_)));
+        assert!(p.check_previous(Some(9)));
     }
     #[test]
     fn timed_out_logoff_blocks_only_the_same_session() {
