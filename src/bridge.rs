@@ -282,32 +282,10 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
     Ok(())
 }
 
-// A temporary interactive-token task starts only this executable. Send the requested
-// target after obtaining its exact process, checking the session and removing the task.
-struct Task {
-    folder: Obj,
-    name: String,
-}
-impl Task {
-    fn remove(&mut self) -> Result<()> {
-        if !self.name.is_empty() {
-            self.folder
-                .call("DeleteTask", &mut [self.name.as_str().into(), 0.into()])?;
-            self.name.clear()
-        }
-        Ok(())
-    }
-}
-impl Drop for Task {
-    fn drop(&mut self) {
-        for _ in 0..3 {
-            if self.remove().is_ok() {
-                break;
-            }
-            pause(100)
-        }
-    }
-}
+mod task;
+pub use task::await_task_cleanup;
+use task::{TASKS, Task};
+
 pub struct Peer {
     pub pipe: Pipe,
     pub session: u32,
@@ -315,7 +293,7 @@ pub struct Peer {
 }
 pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<Peer> {
     let start = Instant::now();
-    let _in_flight = InFlight::start();
+    let _in_flight = TASKS.start();
     let _apt = Apartment::new()?;
     let check = || -> Result<()> {
         ensure!(
@@ -396,10 +374,7 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
         )?
         .obj()?;
     let registered = Instant::now();
-    let mut task = Task {
-        folder: root,
-        name: taskname,
-    };
+    let mut task = Task::registered(root, taskname);
     check()?;
     let running = Instant::now();
     let run = reg
@@ -417,26 +392,7 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
     let engine = run.get("EnginePID")?.int() as u32;
     ensure!(engine == who, "Task owner mismatch");
     let hello = pipe.recv(512, Some(t))?;
-    ensure!(
-        hello["pid"] == who && hello["session"] == id && hello["mode"] == mode,
-        "Worker mismatch"
-    );
-    ensure!(
-        admin || hello["admin"] == false,
-        "Windows 未能以普通权限启动，已取消"
-    );
-    ensure!(
-        !admin || mode != "launch" || hello["admin"] == true,
-        "Windows 未授予本次启动所需的管理员权限"
-    );
-    let registered_name = task.name.clone();
-    task.remove()?;
-    ensure!(
-        task.folder
-            .call("GetTask", &mut [registered_name.as_str().into()])
-            .is_err(),
-        "Temporary task remains registered"
-    );
+    task.finish(&hello, who, id, mode, admin)?;
     check()?;
     pipe.write(&[1], t)?;
     log(format!(
@@ -464,7 +420,8 @@ impl Ready {
     }
 }
 enum WorkerState<T> {
-    Pending, // Starting up or handling another request.
+    Starting,
+    Borrowed,
     Available(T),
     Failed,
 }
@@ -475,13 +432,39 @@ struct WorkerSlot<T> {
 impl<T> WorkerSlot<T> {
     fn starting() -> Self {
         Self {
-            state: Mutex::new(WorkerState::Pending),
+            state: Mutex::new(WorkerState::Starting),
             changed: Condvar::new(),
         }
     }
     fn publish(&self, worker: Option<T>) {
-        *self.state.lock().unwrap() = worker.map_or(WorkerState::Failed, WorkerState::Available);
-        self.changed.notify_all();
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, WorkerState::Starting) {
+            *state = worker.map_or(WorkerState::Failed, WorkerState::Available);
+            self.changed.notify_all();
+        }
+    }
+    fn use_worker<R>(
+        &self,
+        active: &AtomicBool,
+        timeout: Duration,
+        live: impl FnOnce(&T) -> bool,
+        submit: impl FnOnce(&mut T) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let Some(mut worker) = self.take(active, timeout)? else {
+            return Ok(None);
+        };
+        let mut loan = Loan {
+            slot: self,
+            returned: None,
+        };
+        if !live(&worker) {
+            return Ok(None);
+        }
+        // An unconfirmed write may already have started a process. Propagate
+        // the failure, never replay the command on a replacement worker.
+        let result = submit(&mut worker)?;
+        loan.returned = Some(worker);
+        Ok(Some(result))
     }
     // Only a confirmed failure allows a one-shot fallback. A timeout does not
     // prove the scheduler stopped, and must not create a competing worker.
@@ -490,13 +473,16 @@ impl<T> WorkerSlot<T> {
         let mut state = self.state.lock().unwrap();
         loop {
             ensure!(active.load(Ordering::Acquire), "分身已改变");
-            if matches!(*state, WorkerState::Failed) {
-                return Ok(None);
-            }
-            if let WorkerState::Available(worker) =
-                std::mem::replace(&mut *state, WorkerState::Pending)
-            {
-                return Ok(Some(worker));
+            match *state {
+                WorkerState::Failed => return Ok(None),
+                WorkerState::Available(_) => {
+                    if let WorkerState::Available(worker) =
+                        std::mem::replace(&mut *state, WorkerState::Borrowed)
+                    {
+                        return Ok(Some(worker));
+                    }
+                }
+                WorkerState::Starting | WorkerState::Borrowed => {}
             }
             let left = end.saturating_duration_since(Instant::now());
             ensure!(
@@ -512,12 +498,63 @@ impl<T> WorkerSlot<T> {
         }
     }
 }
+struct Loan<'a, T> {
+    slot: &'a WorkerSlot<T>,
+    returned: Option<T>,
+}
+impl<T> Drop for Loan<'_, T> {
+    fn drop(&mut self) {
+        let mut state = self.slot.state.lock().unwrap();
+        *state = self
+            .returned
+            .take()
+            .map_or(WorkerState::Failed, WorkerState::Available);
+        self.slot.changed.notify_all();
+    }
+}
+
+enum Notifications {
+    Negotiating(DesktopSource),
+    Listening(DesktopSource),
+    Ended,
+}
+impl Notifications {
+    fn accept(
+        &mut self,
+        expected: u32,
+        sender: u32,
+        alive: bool,
+        active: bool,
+        current: Option<u32>,
+    ) -> Result<()> {
+        let Self::Negotiating(source) = std::mem::replace(self, Self::Ended) else {
+            bail!("Unexpected notification handshake")
+        };
+        ensure!(
+            expected == sender && alive && active && current == Some(source.session),
+            "Notification worker changed"
+        );
+        *self = Self::Listening(source);
+        Ok(())
+    }
+    fn next(&mut self, active: bool, current: Option<u32>) -> Option<DesktopSource> {
+        match *self {
+            Self::Listening(source) if active && Some(source.session) == current => Some(source),
+            _ => {
+                *self = Self::Ended;
+                None
+            }
+        }
+    }
+}
+
 pub fn prepare(source: DesktopSource, active: Arc<AtomicBool>, mail: Mail) -> Ready {
     let id = source.session;
     // Publish the pending slot before the first launch can race the worker.
     let slot = Ready::starting();
     let shared = slot.clone();
     thread::spawn(move || {
+        let mut stream = Notifications::Negotiating(source);
         let result = (|| -> Result<(Peer, Pipe)> {
             let mut peer = launch(id, "ready", false, &active)?;
             let name = format!("DesktopTwin.Notify.{}", nonce());
@@ -525,8 +562,13 @@ pub fn prepare(source: DesktopSource, active: Arc<AtomicBool>, mail: Mail) -> Re
             let end = Instant::now() + ms(4000);
             peer.pipe.send(&json!({"events":name}), end)?;
             let sender = notifications.accept(Some(end))?;
-            ensure!(unsafe { GetProcessId(peer.process.0) } == sender && peer.process.alive());
-            ensure!(child()? == Some(id) && active.load(Ordering::Acquire));
+            stream.accept(
+                unsafe { GetProcessId(peer.process.0) },
+                sender,
+                peer.process.alive(),
+                active.load(Ordering::Acquire),
+                child()?,
+            )?;
             Ok((peer, notifications))
         })();
         let (peer, mut notifications) = match result {
@@ -543,9 +585,10 @@ pub fn prepare(source: DesktopSource, active: Arc<AtomicBool>, mail: Mail) -> Re
         // This thread must not keep the worker alive after the UI disconnects.
         drop(shared);
         while let Ok(hint) = notifications.recv(65536, None) {
-            if !active.load(Ordering::Acquire) || child().ok() != Some(Some(id)) {
+            let Some(source) = stream.next(active.load(Ordering::Acquire), child().ok().flatten())
+            else {
                 break;
-            }
+            };
             if hint["desktopOpen"] == true {
                 if let Some(target) = crate::shell_click::validated(&hint) {
                     mail.post(Event::DesktopOpen(
@@ -601,16 +644,14 @@ pub fn dispatch(
     crate::game_status::check_existing(id, file, admin)?;
     if !admin
         && let Some(slot) = ready
-        && let Some(mut peer) = slot.0.take(active, ms(8000))?
+        && let Some(result) = slot.0.use_worker(
+            active,
+            ms(8000),
+            |peer| peer.session == id && peer.process.alive(),
+            |peer| submit(peer, id, file, args, active, options),
+        )?
     {
-        if peer.session == id && peer.process.alive() {
-            let result = submit(&mut peer, id, file, args, active, options);
-            // A complete negative reply keeps the channel usable. Never replay
-            // a request after a transport failure, even on a different worker.
-            slot.0.publish(result.is_ok().then_some(peer));
-            return result;
-        }
-        slot.0.publish(None);
+        return Ok(result);
     }
     let mut p = launch(id, "launch", admin, active)?;
     submit(&mut p, id, file, args, active, options)
@@ -855,25 +896,6 @@ pub fn worker(args: &[String]) -> Result<()> {
     }
 }
 
-static RUNNING: AtomicU64 = AtomicU64::new(0);
-struct InFlight;
-impl InFlight {
-    fn start() -> Self {
-        RUNNING.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-pub fn await_task_cleanup() {
-    let start = Instant::now();
-    while RUNNING.load(Ordering::SeqCst) != 0 && start.elapsed() < ms(18000) {
-        pause(25)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,12 +996,67 @@ mod tests {
             pause(25);
             preparing.publish(Some(42));
         });
-        assert_eq!(slot.take(&active, ms(2000))?, Some(42));
+        let result = slot.use_worker(
+            &active,
+            ms(2000),
+            |_| true,
+            |worker| {
+                assert!(matches!(*slot.state.lock().unwrap(), WorkerState::Borrowed));
+                assert!(slot.take(&active, Duration::ZERO).is_err());
+                Ok(*worker)
+            },
+        )?;
         worker.join().unwrap();
-        // A concurrent request cannot borrow the same worker or start a second one.
-        assert!(slot.take(&active, Duration::ZERO).is_err());
-        slot.publish(Some(42));
+        assert_eq!(result, Some(42));
         assert_eq!(slot.take(&active, Duration::ZERO)?, Some(42));
+        Ok(())
+    }
+    #[test]
+    fn a_negative_reply_returns_the_worker_but_uncertain_delivery_is_never_replayed() -> Result<()>
+    {
+        let slot = WorkerSlot::starting();
+        let active = AtomicBool::new(true);
+        assert!(slot.take(&active, Duration::ZERO).is_err());
+        assert!(matches!(*slot.state.lock().unwrap(), WorkerState::Starting));
+        slot.publish(Some(9));
+        let negative = slot.use_worker(&active, Duration::ZERO, |_| true, |_| Ok(false))?;
+        assert_eq!(negative, Some(false));
+        let mut sends = 0;
+        let lost: Result<Option<()>> = slot.use_worker(
+            &active,
+            Duration::ZERO,
+            |_| true,
+            |_| {
+                sends += 1;
+                bail!("lost reply")
+            },
+        );
+        assert!(lost.is_err());
+        assert_eq!(sends, 1);
+        slot.publish(Some(10));
+        assert_eq!(slot.take(&active, Duration::ZERO)?, None);
+        Ok(())
+    }
+    #[test]
+    fn notification_failure_does_not_poison_a_published_command_worker() -> Result<()> {
+        let source = DesktopSource {
+            epoch: 3,
+            revision: 9,
+            session: 8,
+        };
+        let mut wrong = Notifications::Negotiating(source);
+        assert!(wrong.accept(5, 6, true, true, Some(8)).is_err());
+        assert!(wrong.next(true, Some(8)).is_none());
+        for (active, id) in [(false, Some(8)), (true, None), (true, Some(9))] {
+            let mut stream = Notifications::Negotiating(source);
+            stream.accept(5, 5, true, true, Some(8))?;
+            let slot = WorkerSlot::starting();
+            slot.publish(Some(5));
+            assert_eq!(stream.next(true, Some(8)), Some(source));
+            assert_eq!(stream.next(active, id), None);
+            assert_eq!(stream.next(true, Some(8)), None);
+            assert_eq!(slot.take(&AtomicBool::new(true), Duration::ZERO)?, Some(5));
+        }
         Ok(())
     }
     #[test]
