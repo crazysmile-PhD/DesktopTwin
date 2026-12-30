@@ -1240,6 +1240,7 @@ impl App {
         state["desktop"] = json!({"width":x,"height":y});
         state["relativeRequested"] = json!(self.cfg.session.relative_mouse_mode);
         state["nativeAbsoluteResetAccepted"] = json!(self.rdp.abs);
+        state["ignoreServerGeneratedMouseMoves"] = json!(self.rdp.ignore_server_moves);
         state["sessionInput"] = self.input.as_ref().map(Input::status).unwrap_or_else(|| {
             json!({
                 "ready":false, "captured":false, "capturePolling":false, "rawMoves":0,

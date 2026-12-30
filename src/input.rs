@@ -30,10 +30,10 @@ impl Packet {
     fn parse(a: [u8; 9]) -> Self {
         Self(a[0], get(&a, 1), get(&a, 5))
     }
-    fn inject(self) -> Result<()> {
+    fn into_input(self) -> Result<INPUT> {
         let Self(op, x, y) = self;
-        let input = match op {
-            1 => mouse(x, y, 1, 0),
+        Ok(match op {
+            1 => mouse(x, y, MOUSEEVENTF_MOVE, 0),
             2 => button(x, y == 1),
             3 => key(
                 0,
@@ -42,8 +42,10 @@ impl Packet {
             ),
             4 => mouse(0, 0, 2048 << x, y as _),
             _ => bail!("bad transition"),
-        };
-        send(&[input])
+        })
+    }
+    fn inject(self) -> Result<()> {
+        send(&[self.into_input()?])
     }
 }
 fn get(a: &[u8], i: usize) -> i32 {
@@ -592,6 +594,19 @@ impl Drop for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn camera_deltas_stay_relative_after_coalescing_and_transport() {
+        let mut q = Queue::default();
+        assert!(q.push(Packet(1, -24, 7)));
+        assert!(q.push(Packet(1, 5, -3)));
+        assert_eq!(q.events.len(), 1);
+        let packet = Packet::parse(q.events[0].bytes());
+        let input = packet.into_input().unwrap();
+        assert_eq!(input.r#type, INPUT_MOUSE);
+        let movement = unsafe { input.Anonymous.mi };
+        assert_eq!((movement.dx, movement.dy), (-19, 4));
+        assert_eq!(movement.dwFlags, MOUSEEVENTF_MOVE);
+    }
     #[test]
     fn queue() {
         let mut q = Queue::default();
