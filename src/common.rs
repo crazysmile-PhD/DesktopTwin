@@ -425,8 +425,15 @@ impl ExitIntent {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanCoverage {
+    Quick,
+    Deep,
+    Incomplete,
+}
 pub struct Diagnostic {
     pub serial: u64,
+    pub coverage: ScanCoverage,
     pub issues: std::collections::BTreeSet<&'static str>,
     pub text: String,
     pub repair: Option<String>,

@@ -81,17 +81,28 @@ fn tasks(root: &Obj, depth: usize, deep: bool, hits: &mut Vec<String>) -> Result
     }
     Ok(())
 }
-fn scan(deep: bool) -> Vec<String> {
+fn scan(deep: bool) -> (Vec<String>, Vec<String>) {
     let mut hits = vec![];
+    let mut errors = vec![];
     for key in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for sub in ["Run", "RunOnce"] {
-            if let Ok(k) = RegKey::predef(key)
+            let k = match RegKey::predef(key)
                 .open_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\{sub}"))
             {
-                for (v, s) in k.enum_values().flatten() {
-                    if match_tool(&v) || match_tool(&s.to_string()) {
+                Ok(k) => k,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errors.push(format!("{sub} · {e}"));
+                    continue;
+                }
+            };
+            for value in k.enum_values() {
+                match value {
+                    Ok((v, s)) if match_tool(&v) || match_tool(&s.to_string()) => {
                         hits.push(format!("{sub} · {v}"))
                     }
+                    Ok(_) => (),
+                    Err(e) => errors.push(format!("{sub} · {e}")),
                 }
             }
         }
@@ -108,9 +119,9 @@ fn scan(deep: bool) -> Vec<String> {
         )
     })();
     if let Err(e) = r {
-        hits.push(format!("任务扫描不完整 {e:#}"))
+        errors.push(format!("任务扫描不完整 {e:#}"))
     }
-    hits
+    (hits, errors)
 }
 fn deviations() -> Vec<&'static str> {
     let mut v = vec![];
@@ -123,16 +134,14 @@ fn deviations() -> Vec<&'static str> {
     if !account.is_empty() && !account.contains("networkservice") {
         v.push("ObjectName")
     }
-    if let Ok(k) = reg(SERVICE) {
-        if let Ok(deps) = k.get_value::<Vec<String>, _>("DependOnService") {
-            if !deps.is_empty()
-                && dependencies()
-                    .iter()
-                    .any(|s| !deps.iter().any(|v| v.eq_ignore_ascii_case(s)))
-            {
-                v.push("DependOnService")
-            }
-        }
+    if let Ok(k) = reg(SERVICE)
+        && let Ok(deps) = k.get_value::<Vec<String>, _>("DependOnService")
+        && !deps.is_empty()
+        && dependencies()
+            .iter()
+            .any(|s| !deps.iter().any(|v| v.eq_ignore_ascii_case(s)))
+    {
+        v.push("DependOnService")
     }
     v
 }
@@ -204,18 +213,28 @@ fn verify() -> Result<String> {
     }
     let b = reader.join().unwrap_or_default();
     let out = String::from_utf16_lossy(
-        &b.chunks_exact(2)
-            .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        &b.as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect::<Vec<_>>(),
     );
     Ok(out.trim().to_string())
 }
 pub fn report(deep: bool) -> String {
-    collect(deep).1
+    History::default().present(collect(deep, 0, None))
 }
-fn collect(deep: bool) -> (BTreeSet<&'static str>, String) {
+fn collect(deep: bool, serial: u64, repair: Option<String>) -> Diagnostic {
     let mut issues = findings();
-    let hits = scan(deep);
+    let (hits, errors) = scan(deep);
+    let coverage = if !errors.is_empty() {
+        ScanCoverage::Incomplete
+    } else if deep {
+        ScanCoverage::Deep
+    } else {
+        ScanCoverage::Quick
+    };
     if !hits.is_empty() {
         issues.insert("Persistence");
     }
@@ -263,9 +282,6 @@ fn collect(deep: bool) -> (BTreeSet<&'static str>, String) {
             "仅在重新检测时校验".into()
         }
     );
-    if issues.is_empty() {
-        out += &tr("Check.NoIssues")
-    }
     for key in &issues {
         out += &format!(
             "\r\n\r\n• {}\r\n{}",
@@ -276,7 +292,16 @@ fn collect(deep: bool) -> (BTreeSet<&'static str>, String) {
     if !hits.is_empty() {
         out += &format!("\r\n{}\r\n只作提示，需人工核对。", hits.join("\r\n"))
     }
-    (issues, out)
+    for reason in errors {
+        out += &format!("\r\n{reason}");
+    }
+    Diagnostic {
+        serial,
+        coverage,
+        issues,
+        text: out,
+        repair,
+    }
 }
 fn no_remote() -> Result<()> {
     unsafe {
@@ -426,19 +451,66 @@ pub struct Diagnostics {
 #[derive(Default)]
 struct History {
     previous: BTreeSet<&'static str>,
-    deep_hit: bool,
+    persistence: Persistence,
+}
+#[derive(Default, Eq, PartialEq)]
+enum Persistence {
+    #[default]
+    Clear,
+    QuickHit,
+    NeedsFullScan,
 }
 impl History {
-    fn commit(&mut self, mut issues: BTreeSet<&'static str>, deep: bool) -> Vec<&'static str> {
-        // A shorter scan cannot establish that a deep-only finding went away.
-        if deep {
-            self.deep_hit = issues.contains("Persistence");
-        } else if self.deep_hit {
+    fn commit(
+        &mut self,
+        mut issues: BTreeSet<&'static str>,
+        scope: ScanCoverage,
+    ) -> Vec<&'static str> {
+        use Persistence::*;
+        use ScanCoverage::*;
+        // A failed read is not a finding. An incomplete scan cannot resolve
+        // previous findings, and neither can a quick scan of a narrower scope.
+        self.persistence = match (scope, issues.contains("Persistence"), &self.persistence) {
+            (Deep, false, _) => Clear,
+            (Quick, _, NeedsFullScan) | (Deep | Incomplete, true, _) => NeedsFullScan,
+            (Quick, true, _) => QuickHit,
+            (Incomplete, false, QuickHit | NeedsFullScan) => NeedsFullScan,
+            _ => Clear,
+        };
+        if self.persistence != Clear {
             issues.insert("Persistence");
         }
         let resolved = self.previous.difference(&issues).copied().collect();
         self.previous = issues;
         resolved
+    }
+    fn present(&mut self, report: Diagnostic) -> String {
+        let saw = report.issues.contains("Persistence");
+        let resolved = self.commit(report.issues, report.coverage);
+        let mut text = report.text;
+        if report.coverage == ScanCoverage::Incomplete {
+            text += &format!("\r\n{}", tr("Diag.Persistence.Incomplete"));
+        } else if self.previous.is_empty() {
+            text += &tr("Check.NoIssues");
+        }
+        if !saw && self.previous.contains("Persistence") {
+            text += &format!("\r\n{}", tr("Diag.Persistence.Pending"));
+        }
+        if let Some(message) = report.repair {
+            text = format!("{message}\r\n{text}")
+        }
+        if !resolved.is_empty() {
+            let titles: Vec<_> = resolved
+                .iter()
+                .map(|k| tr(&format!("Check.{k}.Title")))
+                .collect();
+            text += &format!(
+                "\r\n{} · {}",
+                tr("Diag.Section.Resolved"),
+                titles.join("，")
+            );
+        }
+        text
     }
 }
 impl Diagnostics {
@@ -467,13 +539,8 @@ impl Diagnostics {
                     Err(e) => format!("修复失败 {e:#}"),
                 }),
             };
-            let (issues, text) = collect(matches!(job, Job::Check(RECHECK)));
-            mail.post(Event::Report(Diagnostic {
-                serial,
-                issues,
-                text,
-                repair,
-            }))
+            let report = collect(matches!(job, Job::Check(RECHECK)), serial, repair);
+            mail.post(Event::Report(report))
         });
     }
     pub fn receive(&mut self, report: Diagnostic) -> Delivery {
@@ -495,22 +562,7 @@ impl Diagnostics {
             return stale();
         }
         self.request = Request::Idle;
-        let resolved = self.history.commit(report.issues, cmd == RECHECK);
-        let mut text = report.text;
-        if let Some(message) = report.repair {
-            text = format!("{message}\r\n{text}")
-        }
-        if !resolved.is_empty() {
-            let titles: Vec<_> = resolved
-                .iter()
-                .map(|k| tr(&format!("Check.{k}.Title")))
-                .collect();
-            text += &format!(
-                "\r\n{} · {}",
-                tr("Diag.Section.Resolved"),
-                titles.join("，")
-            );
-        }
+        let text = self.history.present(report);
         Delivery::Present { cmd, text }
     }
 }
@@ -609,6 +661,7 @@ mod tests {
     fn report_for(serial: u64, issue: &'static str) -> Diagnostic {
         Diagnostic {
             serial,
+            coverage: ScanCoverage::Quick,
             issues: [issue].into(),
             text: issue.into(),
             repair: None,
@@ -655,12 +708,81 @@ mod tests {
         let mut history = History::default();
         assert!(
             history
-                .commit(["Persistence", "Termsrv"].into(), true)
+                .commit(["Persistence", "Termsrv"].into(), ScanCoverage::Deep)
                 .is_empty()
         );
-        assert_eq!(history.commit(BTreeSet::new(), false), ["Termsrv"]);
-        assert!(history.commit(BTreeSet::new(), false).is_empty());
-        assert_eq!(history.commit(BTreeSet::new(), true), ["Persistence"]);
-        assert!(history.commit(BTreeSet::new(), true).is_empty());
+        assert_eq!(
+            history.commit(BTreeSet::new(), ScanCoverage::Quick),
+            ["Termsrv"]
+        );
+        assert!(
+            history
+                .commit(BTreeSet::new(), ScanCoverage::Quick)
+                .is_empty()
+        );
+        assert_eq!(
+            history.commit(BTreeSet::new(), ScanCoverage::Deep),
+            ["Persistence"]
+        );
+        assert!(
+            history
+                .commit(BTreeSet::new(), ScanCoverage::Deep)
+                .is_empty()
+        );
+    }
+    #[test]
+    fn pending_and_incomplete_checks_are_visible_without_a_false_all_clear() {
+        use ScanCoverage::*;
+        let mut history = History::default();
+        let empty = |coverage| Diagnostic {
+            serial: 1,
+            coverage,
+            issues: BTreeSet::new(),
+            text: String::new(),
+            repair: None,
+        };
+        let missing = history.present(empty(Incomplete));
+        assert!(missing.contains(&tr("Diag.Persistence.Incomplete")));
+        assert!(!missing.contains(&tr("Check.NoIssues")));
+        assert!(history.previous.is_empty());
+        history.present(Diagnostic {
+            coverage: Deep,
+            ..report_for(2, "Persistence")
+        });
+        for scope in [Quick, Incomplete, Quick] {
+            let text = history.present(empty(scope));
+            assert!(text.contains(&tr("Diag.Persistence.Pending")));
+            assert!(!text.contains(&tr("Check.NoIssues")));
+            assert!(!text.contains(&tr("Diag.Section.Resolved")));
+        }
+        let resolved = history.present(empty(Deep));
+        assert!(resolved.contains(&tr("Diag.Section.Resolved")));
+        assert!(resolved.contains(&tr("Check.Persistence.Title")));
+        assert!(!resolved.contains(&tr("Diag.Persistence.Pending")));
+        assert_eq!(history.present(empty(Quick)), tr("Check.NoIssues"));
+    }
+    #[test]
+    fn quick_findings_can_be_cleared_by_a_complete_quick_scan() {
+        let mut history = History::default();
+        history.present(report_for(1, "Persistence"));
+        assert_eq!(
+            history.commit(BTreeSet::new(), ScanCoverage::Quick),
+            ["Persistence"]
+        );
+        history.present(report_for(2, "Persistence"));
+        assert!(
+            history
+                .commit(BTreeSet::new(), ScanCoverage::Incomplete)
+                .is_empty()
+        );
+        assert!(
+            history
+                .commit(BTreeSet::new(), ScanCoverage::Quick)
+                .is_empty()
+        );
+        assert_eq!(
+            history.commit(BTreeSet::new(), ScanCoverage::Deep),
+            ["Persistence"]
+        );
     }
 }
