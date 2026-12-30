@@ -54,6 +54,10 @@ cargo test --locked --all-features
 
 [原生宿主整合測試](../src/app.rs#L2071) 使用實際視窗程序與計時器。它初始化 ActiveX，以測試資料提供登入、助手及程序回執。測試沒有連線、提權、送出真實輸入或變更系統功能。原生測試不能取代實機 RDP、實體滑鼠、跨工作階段授權和系統還原驗收。
 
+### H02　長路徑的原子寫入
+
+同一份設定可以位於很深的資料夾。建立目錄之後，先用 [Rust 的 canonicalize](https://doc.rust-lang.org/std/fs/fn.canonicalize.html) 取得 Windows 延伸路徑，再建立同目錄的暫存檔。傳給 [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) 的來源與目的檔名都直接編碼為 UTF-16，保留替換及寫入確認旗標。測試涵蓋首次建立、取代、受保護版本和替換失敗時的清理。
+
 ## 逐項索引
 
 型別連結指向實作位置。測試連結對應 `-Id` 可用的案例組合。
@@ -147,27 +151,27 @@ cargo test --locked --all-features
 | 編號 | 流程與型別 | 轉換規則 | 測試 |
 |---|---|---|---|
 | `H01` | 設定版本與唯讀保護<br>[`Origin`](../src/settings.rs#L300) [`Settings`](../src/settings.rs#L353) | 分清不存在、損壞、讀取失敗和較新的設定。受保護的文件禁止自動寫回。 | [2 項](../build/state-machine-tests.json#L202-L205) |
-| `H02` | 位置與設定的兩段延遲寫入<br>[`Persistence`](../src/settings.rs#L326) [`Timer`](../src/timers.rs#L8) | 位置與設定分段延遲。寫入成功才轉為乾淨，失敗保留待存狀態並清理暫存檔。 | [2 項](../build/state-machine-tests.json#L206-L209) |
-| `H03` | 管理員自動啟動同意<br>[`AutoChange`](../src/settings.rs#L165) [`Launch`](../src/settings.rs#L139) | 管理員自動啟動同意只對確認過的目標與參數有效。更換命令會撤回原本同意。 | [2 項](../build/state-machine-tests.json#L210-L213) |
-| `H04` | 目標歷史與快速開啟記憶<br>[`QuickHistory`](../src/launch_watch.rs#L13) [`Launch`](../src/settings.rs#L139) | 符合條件的視窗只記錄一次。清除歷史會取消尚未加入的項目，快速歷史不改動自動啟動。 | [2 項](../build/state-machine-tests.json#L214-L217) |
-| `H05` | 幀間隔守護程序的租期<br>[`Channel`](../src/guard.rs#L138) [`Lease`](../src/guard.rs#L119) | 握手成功才保留守護程序。父程序退出、管道關閉或租期屆滿都可觸發還原。 | [1 項](../build/state-machine-tests.json#L218-L220) |
-| `H06` | 跨程序、跨重啟的 DWM 還原<br>[`Interval`](../src/guard/journal.rs#L7) [`Journal`](../src/guard/journal.rs#L29) [`Store`](../src/guard/journal.rs#L34) | 暫改前持久保存並核對原值。寫回後須成功沖寫才能清除紀錄，期間偵測到外部改值便保留該改動。 | [4 項](../build/state-machine-tests.json#L221-L226) |
-| `H07` | 歷史問題與本次連線分離<br>[`History`](../src/issue.rs#L97) | 本次遇到的問題優先於舊檔案。清除即時連線錯誤不會抹除歷史問題。 | [1 項](../build/state-machine-tests.json#L227-L229) |
+| `H02` | 位置與設定的兩段延遲寫入<br>[`Persistence`](../src/settings.rs#L326) [`Timer`](../src/timers.rs#L8) | 位置與設定分段延遲。寫入成功才轉為乾淨，失敗保留待存狀態並清理暫存檔。 | [3 項](../build/state-machine-tests.json#L206-L210) |
+| `H03` | 管理員自動啟動同意<br>[`AutoChange`](../src/settings.rs#L165) [`Launch`](../src/settings.rs#L139) | 管理員自動啟動同意只對確認過的目標與參數有效。更換命令會撤回原本同意。 | [2 項](../build/state-machine-tests.json#L211-L214) |
+| `H04` | 目標歷史與快速開啟記憶<br>[`QuickHistory`](../src/launch_watch.rs#L13) [`Launch`](../src/settings.rs#L139) | 符合條件的視窗只記錄一次。清除歷史會取消尚未加入的項目，快速歷史不改動自動啟動。 | [2 項](../build/state-machine-tests.json#L215-L218) |
+| `H05` | 幀間隔守護程序的租期<br>[`Channel`](../src/guard.rs#L138) [`Lease`](../src/guard.rs#L119) | 握手成功才保留守護程序。父程序退出、管道關閉或租期屆滿都可觸發還原。 | [1 項](../build/state-machine-tests.json#L219-L221) |
+| `H06` | 跨程序、跨重啟的 DWM 還原<br>[`Interval`](../src/guard/journal.rs#L7) [`Journal`](../src/guard/journal.rs#L29) [`Store`](../src/guard/journal.rs#L34) | 暫改前持久保存並核對原值。寫回後須成功沖寫才能清除紀錄，期間偵測到外部改值便保留該改動。 | [4 項](../build/state-machine-tests.json#L222-L227) |
+| `H07` | 歷史問題與本次連線分離<br>[`History`](../src/issue.rs#L97) | 本次遇到的問題優先於舊檔案。清除即時連線錯誤不會抹除歷史問題。 | [1 項](../build/state-machine-tests.json#L228-L230) |
 
 ### I　幀率監測與錄製
 
 | 編號 | 流程與型別 | 轉換規則 | 測試 |
 |---|---|---|---|
-| `I01` | 工具列幀率取樣與取消<br>[`History`](../src/fps.rs#L274) [`Sampling`](../src/fps.rs#L279) [`Reading`](../src/fps.rs#L287) | 切換取樣世代即停止舊工作。收到零值、等待中、重試中和過期結果分別處理。 | [2 項](../build/state-machine-tests.json#L230-L233) |
-| `I02` | PDH 實例綁定與取樣有效性<br>[`Instance`](../src/fps.rs#L60) [`SampleClock`](../src/fps.rs#L90) | 查詢綁定同一分身與計數器實例。實例改變或取樣間隔無效時中止，不沿用錯誤基準。 | [1 項](../build/state-machine-tests.json#L234-L236) |
-| `I03` | 遊戲錄製與 PresentMon 存續<br>[`Identity`](../src/fps.rs#L571) [`Validity`](../src/fps.rs#L576) [`Collection`](../src/fps.rs#L589) [`Collector`](../src/fps.rs#L605) | 錄製期間程序身分一旦失效就不可復原。收集程序逾時或退出失敗不能當成有效錄製。 | [1 項](../build/state-machine-tests.json#L237-L239) |
-| `I04` | 事件串流解析與遺失記憶<br>[`Schema`](../src/fps.rs#L464) [`Frames`](../src/fps.rs#L476) [`Trace`](../src/fps.rs#L544) [`Readers`](../src/fps.rs#L624) | 先驗證欄位再逐列解析。等待資料與遺失紀錄兩個讀取端，拒絕不完整追蹤。 | [3 項](../build/state-machine-tests.json#L240-L244) |
+| `I01` | 工具列幀率取樣與取消<br>[`History`](../src/fps.rs#L274) [`Sampling`](../src/fps.rs#L279) [`Reading`](../src/fps.rs#L287) | 切換取樣世代即停止舊工作。收到零值、等待中、重試中和過期結果分別處理。 | [2 項](../build/state-machine-tests.json#L231-L234) |
+| `I02` | PDH 實例綁定與取樣有效性<br>[`Instance`](../src/fps.rs#L60) [`SampleClock`](../src/fps.rs#L90) | 查詢綁定同一分身與計數器實例。實例改變或取樣間隔無效時中止，不沿用錯誤基準。 | [1 項](../build/state-machine-tests.json#L235-L237) |
+| `I03` | 遊戲錄製與 PresentMon 存續<br>[`Identity`](../src/fps.rs#L571) [`Validity`](../src/fps.rs#L576) [`Collection`](../src/fps.rs#L589) [`Collector`](../src/fps.rs#L605) | 錄製期間程序身分一旦失效就不可復原。收集程序逾時或退出失敗不能當成有效錄製。 | [1 項](../build/state-machine-tests.json#L238-L240) |
+| `I04` | 事件串流解析與遺失記憶<br>[`Schema`](../src/fps.rs#L464) [`Frames`](../src/fps.rs#L476) [`Trace`](../src/fps.rs#L544) [`Readers`](../src/fps.rs#L624) | 先驗證欄位再逐列解析。等待資料與遺失紀錄兩個讀取端，拒絕不完整追蹤。 | [3 項](../build/state-machine-tests.json#L241-L245) |
 
 ### J　診斷與修復
 
 | 編號 | 流程與型別 | 轉換規則 | 測試 |
 |---|---|---|---|
-| `J01` | 環境診斷的最新請求與歷史差集<br>[`Diagnostics`](../src/diag.rs#L445) [`Request`](../src/diag.rs#L430) [`History`](../src/diag.rs#L452) [`Delivery`](../src/diag.rs#L439) [`ScanCoverage`](../src/common.rs#L429) | 只有最新報告能更新歷史。過時修復結果僅提示一次。快速或未完成的檢查不可清除需要完整複查的發現。 | [5 項](../build/state-machine-tests.json#L245-L251) |
+| `J01` | 環境診斷的最新請求與歷史差集<br>[`Diagnostics`](../src/diag.rs#L445) [`Request`](../src/diag.rs#L430) [`History`](../src/diag.rs#L452) [`Delivery`](../src/diag.rs#L439) [`ScanCoverage`](../src/common.rs#L429) | 只有最新報告能更新歷史。過時修復結果僅提示一次。快速或未完成的檢查不可清除需要完整複查的發現。 | [5 項](../build/state-machine-tests.json#L246-L252) |
 
 ## 相鄰流程與驗證界線
 

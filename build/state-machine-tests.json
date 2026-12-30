@@ -205,7 +205,8 @@
   ],
   "H02": [
     "settings::compatibility_tests::unsuccessful_flush_remains_pending_until_the_next_explicit_attempt",
-    "settings::compatibility_tests::atomic_save_preserves_the_destination_and_removes_failed_temporary_files"
+    "settings::compatibility_tests::atomic_save_preserves_the_destination_and_removes_failed_temporary_files",
+    "settings::compatibility_tests::long_unicode_paths_preserve_the_atomic_save_contract"
   ],
   "H03": [
     "settings::tests::auto_change_rechecks_the_exact_command_and_revokes_old_authorizations",

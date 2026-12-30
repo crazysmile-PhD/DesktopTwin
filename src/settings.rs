@@ -438,8 +438,12 @@ impl Settings {
         self.save_to(&data())
     }
     fn save_to(&self, dir: &Path) -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
         ensure!(!self.protected(), "设置文件已损坏或版本较新，保留原文件。");
         fs::create_dir_all(dir)?;
+        // Rust file creation accepts long paths. Use the same extended-length
+        // directory for both Win32 rename operands, including a new destination.
+        let dir = fs::canonicalize(dir)?;
         let dst = dir.join("settings.json");
         let tmp = dir.join(format!("{}.tmp", nonce()));
         let mut f = fs::File::create_new(&tmp)?;
@@ -447,10 +451,13 @@ impl Settings {
             f.write_all(&serde_json::to_vec_pretty(self)?)?;
             f.sync_all()?;
             drop(f);
+            let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+            let from = wide(&tmp);
+            let to = wide(&dst);
             unsafe {
                 yes(MoveFileExW(
-                    w(tmp.to_string_lossy()).as_ptr(),
-                    w(dst.to_string_lossy()).as_ptr(),
+                    from.as_ptr(),
+                    to.as_ptr(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                 ))
             }
@@ -806,22 +813,40 @@ mod compatibility_tests {
     #[test]
     fn atomic_save_preserves_the_destination_and_removes_failed_temporary_files() -> Result<()> {
         let dir = data().join(nonce());
+        verify_atomic_save(&dir)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn long_unicode_paths_preserve_the_atomic_save_contract() -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        let root = data().join(nonce());
+        let mut dir = root.clone();
+        while dir.as_os_str().encode_wide().count() < 280 {
+            dir.push("DesktopTwin 儲存測試");
+        }
+        verify_atomic_save(&dir)?;
+        for folder in dir.ancestors().take_while(|p| p.starts_with(&root)) {
+            fs::remove_dir(folder)?;
+        }
+        Ok(())
+    }
+    fn verify_atomic_save(dir: &Path) -> Result<()> {
         let dst = dir.join("settings.json");
         let mut cfg = Settings::decode("{}")?;
-        cfg.save_to(&dir)?;
+        cfg.save_to(dir)?;
         cfg.session.desktop_width = 1600;
-        cfg.save_to(&dir)?;
+        cfg.save_to(dir)?;
         let prior = fs::read_to_string(&dst)?;
         assert_eq!(Settings::decode(&prior)?.session.desktop_width, 1600);
         let future = Settings::decode(r#"{"SettingsVersion":9}"#)?;
-        assert!(future.save_to(&dir).is_err());
+        assert!(future.save_to(dir).is_err());
         assert_eq!(fs::read_to_string(&dst)?, prior);
         fs::remove_file(&dst)?;
         fs::create_dir(&dst)?;
-        assert!(cfg.save_to(&dir).is_err());
-        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert!(cfg.save_to(dir).is_err());
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
         fs::remove_dir(dst)?;
-        fs::remove_dir(dir)?;
         Ok(())
     }
     #[test]
