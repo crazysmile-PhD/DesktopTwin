@@ -79,6 +79,16 @@ impl LaunchState {
         .into_iter()
         .find(|state| state.as_str() == wire)
     }
+    pub fn valid_report(self, done: bool) -> bool {
+        use LaunchState::*;
+        match self {
+            Visible | Background | Offscreen | Unknown => true,
+            Waiting | Slow | Hung | HypWaiting => !done,
+            Timeout | Unresponsive | Exited | Handoff | Minimized | HypWindow | HypAdmin
+            | HypUnknown => done,
+            _ => false,
+        }
+    }
     pub fn displayed(self) -> bool {
         matches!(
             self,

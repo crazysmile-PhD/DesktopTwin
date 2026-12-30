@@ -677,10 +677,6 @@ fn submit(
     active: &AtomicBool,
     options: &LaunchOptions<'_>,
 ) -> Result<Started> {
-    ensure!(
-        active.load(Ordering::Acquire) && child()? == Some(id),
-        "分身已改变"
-    );
     let end = Instant::now() + ms(14000);
     let watch = options
         .watch
@@ -694,16 +690,20 @@ fn submit(
         "分身已断开或已改变"
     );
     let reuse = options.reuse && reusable(file, args, options.cwd);
-    p.pipe.send(
-        &json!({"file":file,"args":args,"cwd":options.cwd,"reuse":reuse,
-        "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive}),
-        end,
-    )?;
+    let command = json!({"file":file,"args":args,"cwd":options.cwd,"reuse":reuse,
+        "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive});
+    // Creating the watch pipe and querying WTS can outlast a cancellation.
+    // A batch owns a separate flag. A single launch keeps the connection's.
+    ensure!(
+        child()? == Some(id) && active.load(Ordering::Acquire),
+        "分身已改变"
+    );
+    p.pipe.send(&command, end)?;
     let msg = p.pipe.recv(16384, Some(end))?;
     Receipt::decode(&msg, reuse)?.confirm(
         watch,
         |target| {
-            Ok(session(target)? == id && active.load(Ordering::Acquire) && child()? == Some(id))
+            Ok(session(target)? == id && child()? == Some(id) && active.load(Ordering::Acquire))
         },
         |target| {
             let proc = Handle::process(target)

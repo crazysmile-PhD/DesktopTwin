@@ -215,6 +215,9 @@ impl WatchStream {
             .and_then(LaunchState::worker)
             .context("无效的窗口检查状态")?;
         let done = report["done"].as_bool().context("缺少窗口检查状态")?;
+        // Pending states have no badge expiry and suppress duplicate launches.
+        // A stream that ends there would make a retry impossible.
+        ensure!(state.valid_report(done), "窗口检查状态与结束标记不一致");
         if !done {
             *self = previous
         }
@@ -491,6 +494,36 @@ mod tests {
         let mut cancelled = initial();
         cancelled.connect(|_| Ok(7))?;
         assert!(cancelled.next(false).is_none() && cancelled.next(true).is_none());
+        Ok(())
+    }
+    #[test]
+    fn window_stream_cannot_finish_pending_or_reopen_a_terminal_state() -> Result<()> {
+        for (state, done) in [
+            ("waiting", true),
+            ("slow", true),
+            ("hung", true),
+            ("hypWaiting", true),
+            ("minimized", false),
+            ("timeout", false),
+            ("unresponsive", false),
+            ("handoff", false),
+            ("hypWindow", false),
+            ("hypAdmin", false),
+            ("hypUnknown", false),
+            ("exited", false),
+        ] {
+            let mut stream = WatchStream::Streaming {
+                until: Instant::now() + ms(1000),
+            };
+            let msg = json!({"state":state,"done":done});
+            assert!(stream.report(&msg).is_err(), "{msg}");
+            assert!(stream.next(true).is_none());
+            assert!(
+                stream
+                    .report(&json!({"state":"visible","done":true}))
+                    .is_err()
+            );
+        }
         Ok(())
     }
     #[test]

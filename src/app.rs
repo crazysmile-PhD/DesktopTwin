@@ -1623,8 +1623,9 @@ impl App {
                 }
             }
             Event::ListProgress(key, i, progress) if key.epoch == self.work.epoch() => {
-                if let Some(batch) = self.batch.as_mut().filter(|b| b.key == key) {
-                    batch.update(i, progress);
+                if let Some(batch) = self.batch.as_mut().filter(|b| b.key == key)
+                    && batch.update(i, progress)
+                {
                     self.show_batch_progress();
                 }
             }

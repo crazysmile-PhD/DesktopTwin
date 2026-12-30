@@ -42,7 +42,10 @@ impl Issued {
 pub(super) enum Receipt {
     Elevation(u32),
     Rejected(String),
-    Focused(u32),
+    Focused {
+        pid: u32,
+        created: u64,
+    },
     AwaitVerification {
         pid: u32,
         created: u64,
@@ -51,7 +54,7 @@ pub(super) enum Receipt {
 }
 impl Receipt {
     pub fn decode(msg: &Json, reuse: bool) -> Result<Self> {
-        if msg["ok"] != true {
+        if !msg["ok"].as_bool().context("Missing launch result")? {
             let code = number(msg, "code", 0);
             return Ok(match code {
                 740 => Self::Elevation(740),
@@ -66,17 +69,20 @@ impl Receipt {
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n != 0)
             .context("Missing process ID")?;
+        let created = msg["created"]
+            .as_u64()
+            .filter(|n| *n != 0)
+            .context("程序已创建，分身或进程已改变。")?;
+        let reused = msg["reused"] == true;
+        ensure!(!reused || reuse, "Unexpected window reuse");
         if msg["focused"] == true {
-            ensure!(reuse, "分身已改变");
-            Ok(Self::Focused(pid))
+            ensure!(reused, "分身已改变");
+            Ok(Self::Focused { pid, created })
         } else {
-            let created = msg["created"]
-                .as_u64()
-                .context("程序已创建，分身或进程已改变。")?;
             Ok(Self::AwaitVerification {
                 pid,
                 created,
-                reused: reuse && msg["reused"] == true,
+                reused,
             })
         }
     }
@@ -90,8 +96,9 @@ impl Receipt {
         Ok(match self {
             Self::Elevation(code) => Started::Elevation(code),
             Self::Rejected(msg) => Started::Rejected(msg),
-            Self::Focused(pid) => {
-                ensure!(current(pid)?, "分身已改变");
+            Self::Focused { pid, created } => {
+                let (_handle, actual) = open(pid)?;
+                ensure!(actual == created && current(pid)?, "分身或进程已改变");
                 Started::Focused(pid)
             }
             Self::AwaitVerification {
@@ -134,12 +141,12 @@ mod tests {
             assert_eq!(result.is_ok(), created == 5 && current);
             assert_eq!(sent, usize::from(result.is_ok()));
         }
-        let focus = json!({"ok":true,"pid":9,"focused":true});
+        let focus = json!({"ok":true,"pid":9,"created":5,"focused":true,"reused":true});
         assert!(Receipt::decode(&focus, false).is_err());
         let start = Receipt::decode(&focus, true)?.confirm::<()>(
             None,
             |_| Ok(true),
-            |_| panic!(),
+            |_| Ok(((), 5)),
             || panic!(),
         )?;
         assert!(matches!(start, Started::Focused(9)));
@@ -149,6 +156,28 @@ mod tests {
         ] {
             assert!(Receipt::decode(&bad, true).is_err());
         }
+        Ok(())
+    }
+    #[test]
+    fn focused_receipts_require_the_same_process_without_an_ack() -> Result<()> {
+        let reply = json!({"ok":true,"pid":9,"created":7,"reused":true,"focused":true});
+        for (created, current) in [(6, true), (7, false), (7, true)] {
+            let result = Receipt::decode(&reply, true)?.confirm(
+                None,
+                |_| Ok(current),
+                |_| Ok(((), created)),
+                || panic!("unexpected ACK"),
+            );
+            assert_eq!(
+                matches!(result, Ok(Started::Focused(9))),
+                created == 7 && current
+            );
+        }
+        assert!(Receipt::decode(&json!({"ok":true,"pid":9,"focused":true}), true).is_err());
+        assert!(
+            Receipt::decode(&json!({"ok":true,"created":7,"pid":9,"reused":true}), false).is_err()
+        );
+        assert!(Receipt::decode(&json!({"pid":9,"code":740}), false).is_err());
         Ok(())
     }
     #[test]

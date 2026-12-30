@@ -23,6 +23,26 @@ impl Progress {
             Self::Observing { state, reused }
         }
     }
+    fn accepts(&self, next: &Self) -> bool {
+        use Progress::*;
+        match (self, next) {
+            (Queued, Starting | Cancelled) => true,
+            (Starting, Duplicate | Failed(_) | Waiting) => true,
+            (
+                Starting,
+                Finished {
+                    state: LaunchState::Focused | LaunchState::Unknown,
+                    ..
+                },
+            ) => true,
+            (Waiting | Observing { .. }, Observing { state, .. } | Finished { state, .. }) => {
+                state.valid_report(matches!(next, Finished { .. }))
+                    && (!matches!(self, Observing { .. }) || self.reused() == next.reused())
+                    && self != next
+            }
+            _ => false,
+        }
+    }
     fn pending(&self) -> bool {
         match self {
             Self::Queued | Self::Starting | Self::Waiting => true,
@@ -213,10 +233,15 @@ impl Batch {
         Ok(Self { key, active, rows })
     }
 
-    pub fn update(&mut self, index: usize, progress: Progress) {
-        if let Some(row) = self.rows.get_mut(index) {
-            row.progress = progress;
+    pub fn update(&mut self, index: usize, progress: Progress) -> bool {
+        let Some(row) = self.rows.get_mut(index) else {
+            return false;
+        };
+        if !row.progress.accepts(&progress) {
+            return false;
         }
+        row.progress = progress;
+        true
     }
     pub fn pending(&self) -> bool {
         self.rows.iter().any(|r| r.progress.pending())
@@ -335,40 +360,82 @@ mod tests {
         assert!(checked(&[b]).is_empty());
     }
     #[test]
-    fn results_are_independent_and_process_creation_does_not_count_as_a_window() {
-        let active = Arc::new(AtomicBool::new(true));
+    fn late_reports_cannot_reopen_finished_failed_or_cancelled_rows() {
         let mut batch = Batch {
             key: LaunchId {
                 epoch: 1,
                 serial: 7,
             },
-            active: active.clone(),
-            rows: ["Item A", "Item B", "Item C"]
-                .map(|s| Row {
-                    source: s.to_owned(),
-                    progress: Progress::Queued,
-                })
-                .into(),
+            active: Arc::new(AtomicBool::new(true)),
+            rows: [
+                Progress::Failed("failure".into()),
+                Progress::Cancelled,
+                Progress::Duplicate,
+                Progress::window(LaunchState::Visible, true, false),
+            ]
+            .map(|progress| Row {
+                source: "item".into(),
+                progress,
+            })
+            .into(),
         };
-        batch.update(1, Progress::Failed("文件已移动".into()));
-        batch.update(2, Progress::Waiting);
-        assert!(batch.label().contains("0/3") && batch.pending());
-        batch.update(0, Progress::window(LaunchState::Background, false, true));
-        batch.update(2, Progress::window(LaunchState::HypWindow, true, false));
-        assert!(!batch.pending());
-        assert!(batch.label().contains("2/3"));
-        assert!(batch.details().contains("文件已移动"));
-        assert!(batch.details().contains("原窗口在后台"));
-        batch.update(1, Progress::window(LaunchState::Visible, true, false));
-        assert!(batch.label().contains("3/3 · 沿用 1 个原窗口"));
-        batch.update(1, Progress::window(LaunchState::Minimized, true, false));
-        assert!(batch.label().contains("2/3"));
-        assert!(batch.details().contains("还原"));
+        let stable = batch.details();
+        for i in 0..=batch.rows.len() {
+            batch.update(i, Progress::Starting);
+            batch.update(i, Progress::Waiting);
+            batch.update(i, Progress::window(LaunchState::Hung, false, false));
+            assert!(!batch.pending());
+            batch.update(i, Progress::window(LaunchState::Background, true, true));
+            assert_eq!(batch.details(), stable);
+        }
+    }
+    #[test]
+    fn results_are_independent_and_process_creation_does_not_count_as_a_window() {
+        let fresh = |serial| {
+            let mut batch = Batch {
+                key: LaunchId { epoch: 1, serial },
+                active: Arc::new(AtomicBool::new(true)),
+                rows: ["Item A", "Item B", "Item C"]
+                    .map(|s| Row {
+                        source: s.to_owned(),
+                        progress: Progress::Queued,
+                    })
+                    .into(),
+            };
+            for i in 0..3 {
+                assert!(!batch.update(i, Progress::Waiting));
+                assert!(batch.update(i, Progress::Starting));
+            }
+            assert!(batch.update(0, Progress::Waiting));
+            assert!(batch.update(2, Progress::Waiting));
+            assert!(batch.label().contains("0/3") && batch.pending());
+            assert!(batch.update(0, Progress::window(LaunchState::Background, false, true)));
+            assert!(batch.update(2, Progress::window(LaunchState::HypWindow, true, false)));
+            batch
+        };
+        let mut failed = fresh(7);
+        assert!(failed.update(1, Progress::Failed("文件已移动".into())));
+        assert!(!failed.pending());
+        assert!(failed.label().contains("2/3"));
+        assert!(failed.details().contains("文件已移动"));
+        assert!(failed.details().contains("原窗口在后台"));
+
+        let mut minimized = fresh(8);
+        assert!(minimized.update(1, Progress::Waiting));
+        assert!(minimized.update(1, Progress::window(LaunchState::Visible, false, false)));
+        assert!(minimized.label().contains("3/3 · 沿用 1 个原窗口"));
+        assert!(minimized.update(1, Progress::window(LaunchState::Minimized, true, false)));
+        assert!(minimized.label().contains("2/3"));
+        assert!(minimized.details().contains("还原"));
+
+        let mut batch = fresh(9);
+        let active = batch.active.clone();
+        assert!(batch.update(1, Progress::Waiting));
         for state in ["hung", "unknown", "offscreen", "slow", "hypWaiting"] {
-            batch.update(
+            assert!(batch.update(
                 1,
                 Progress::window(LaunchState::worker(state).unwrap(), false, false),
-            );
+            ));
             assert!(batch.pending() && batch.label().contains("正在启动"));
         }
         batch.update(1, Progress::window(LaunchState::Unknown, true, false));
