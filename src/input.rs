@@ -269,7 +269,9 @@ impl Queue {
     }
     fn stop(&mut self) {
         self.revoke();
-        self.channel = Channel::Stopping;
+        if self.channel.accepts_reply() {
+            self.channel = Channel::Stopping;
+        }
     }
     fn finish(&mut self, result: Result<()>) -> Option<String> {
         self.revoke();
@@ -290,15 +292,15 @@ impl Queue {
         if !p.valid() {
             return false;
         }
-        if p.0 == 1 {
-            if let Some(t) = self.events.back_mut().filter(|t| t.0 == 1) {
-                let q = Packet(1, t.1 + p.1, t.2 + p.2);
-                if !q.valid() {
-                    return false;
-                }
-                *t = q;
-                return true;
+        if p.0 == 1
+            && let Some(t) = self.events.back_mut().filter(|t| t.0 == 1)
+        {
+            let q = Packet(1, t.1 + p.1, t.2 + p.2);
+            if !q.valid() {
+                return false;
             }
+            *t = q;
+            return true;
         }
         if self.events.len() >= 128 {
             return false;
@@ -365,6 +367,16 @@ pub struct Input {
 }
 impl Input {
     pub fn start(session: u32, epoch: u64, mail: Mail) -> RelativeInput {
+        Self::start_with(epoch, mail, move |s, flag| {
+            let peer = bridge::launch(session, "input", elevated(), flag)?;
+            pump(s, peer.pipe, session)
+        })
+    }
+    fn start_with(
+        epoch: u64,
+        mail: Mail,
+        worker: impl FnOnce(&Signal, &AtomicBool) -> Result<()> + Send + 'static,
+    ) -> RelativeInput {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = InputId {
             epoch,
@@ -374,8 +386,7 @@ impl Input {
         let s = input.sig.clone();
         let flag = input.alive.clone();
         thread::spawn(move || {
-            let r = bridge::launch(session, "input", elevated(), &flag)
-                .and_then(|peer| pump(&s, peer.pipe, session));
+            let r = worker(&s, &flag);
             let failure = s.q.lock().unwrap().finish(r);
             if let Some(reason) = failure {
                 mail.post(Event::InputFailed(id, reason))
@@ -585,6 +596,116 @@ impl Drop for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn wrong_pipe_reply_retires_only_the_original_worker() -> Result<()> {
+        // Use the production worker, framing and failure mailbox. This end of
+        // the pipe supplies replies only, never actual input injection.
+        let name = format!("DesktopTwin.Test.{}", nonce());
+        let mut server = Pipe::server(&name)?;
+        let mut client = Pipe::open(&name, pid())?;
+        assert_eq!(server.accept(Some(Instant::now() + ms(3000)))?, pid());
+        let (send, rx) = mpsc::channel();
+        let mail = Mail { hwnd: 0, send };
+        let mut original = Input::start_with(7, mail.clone(), move |s, _| pump(s, server, 17));
+        let mut hello = [0; 9];
+        client.read(&mut hello, Some(Instant::now() + ms(3000)))?;
+        assert_eq!(Packet::parse(hello), Packet(0, 0, 0));
+        let mut reply = [0; 36];
+        reply[..4].copy_from_slice(&18_u32.to_le_bytes());
+        client.write(&reply, Instant::now() + ms(3000))?;
+        let Event::InputFailed(id, reason) = rx.recv_timeout(ms(3000))? else {
+            bail!("expected a failed input worker")
+        };
+        assert!(reason.contains("wrong input peer"));
+        assert_eq!(original.status()["ready"], false);
+        assert_eq!(original.status()["status"]["sequence"], 0);
+
+        let (started, ready) = mpsc::channel();
+        let (done, stop) = mpsc::channel();
+        let (observed, running) = mpsc::channel();
+        let mut next = Input::start_with(7, mail, move |s, active| {
+            s.q.lock().unwrap().reply([0; 36]);
+            started.send(())?;
+            stop.recv_timeout(ms(3000))?;
+            observed.send(active.load(Ordering::Acquire))?;
+            bail!("closed intentionally")
+        });
+        ready.recv_timeout(ms(3000))?;
+        assert!(!next.fail(id, &reason));
+        assert_eq!(next.status()["ready"], true);
+        assert!(original.fail(id, &reason));
+        assert_eq!(original.status()["failure"], reason);
+        drop(next);
+        done.send(())?;
+        assert!(!running.recv_timeout(ms(3000))?);
+        assert!(matches!(
+            rx.recv_timeout(ms(3000)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Uses a private message window and process-local mouse registration"]
+    fn overflow_restores_raw_mouse_registration_without_moving_cursor() -> Result<()> {
+        fn registered() -> Result<Option<(u32, HWND)>> {
+            let mut n = 0;
+            let len = size_of::<RAWINPUTDEVICE>() as u32;
+            unsafe {
+                ensure!(GetRegisteredRawInputDevices(null_mut(), &mut n, len) != u32::MAX);
+                let mut devices = vec![RAWINPUTDEVICE::default(); n as usize];
+                if n > 0 {
+                    ensure!(
+                        GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut n, len) != u32::MAX
+                    );
+                }
+                Ok(devices
+                    .into_iter()
+                    .find(|v| v.usUsagePage == 1 && v.usUsage == 2)
+                    .map(|v| (v.dwFlags, v.hwndTarget)))
+            }
+        }
+        let h = unsafe {
+            CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        ensure!(!h.is_null());
+        let before = registered()?;
+        let mut input = Input::new(InputId {
+            epoch: 5,
+            serial: 1,
+        });
+        input.capture = Capture::Captured(RawDevice::acquire(h).context("register mouse")?);
+        assert_eq!(registered()?, Some((0, h)));
+        {
+            let mut q = input.sig.q.lock().unwrap();
+            q.reply([0; 36]);
+            q.lease = Lease::Active(Instant::now() + ms(10000));
+            q.events.resize(128, Packet(2, 1, 1));
+        }
+        assert!(!input.send(Packet(2, 1, 0)));
+        assert!(!input.captured());
+        assert_eq!(registered()?, before);
+        unsafe {
+            yes(DestroyWindow(h))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn stale_failure_cannot_retire_a_replacement_in_the_same_connection() {
         let id = InputId {
@@ -618,6 +739,7 @@ mod tests {
         assert_eq!(q.seq, 1);
         assert!(q.finish(Err(anyhow!("closed on purpose"))).is_none());
         assert_eq!(q.channel, Channel::Stopped);
+        q.stop();
         q.reply([3; 36]);
         assert_eq!(q.channel, Channel::Stopped);
         let mut failed = Queue::default();
@@ -627,6 +749,8 @@ mod tests {
                 .unwrap()
                 .contains("start failed")
         );
+        failed.stop();
+        assert!(matches!(failed.channel, Channel::Failed(_)));
         assert!(!failed.channel.accepts_reply());
     }
     #[test]
@@ -863,8 +987,10 @@ mod lease_tests {
     }
     #[test]
     fn full_queue_never_drops_a_release_silently() {
-        let mut q = Queue::default();
-        q.lease = Lease::Active(Instant::now() + ms(1500));
+        let mut q = Queue {
+            lease: Lease::Active(Instant::now() + ms(1500)),
+            ..Queue::default()
+        };
         for _ in 0..128 {
             assert!(q.push(Packet(2, 1, 1)))
         }
