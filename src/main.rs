@@ -62,6 +62,9 @@ mod maintenance;
 #[cfg(feature = "bench")]
 mod pattern;
 mod quick_open;
+mod shell_click;
+mod shell_selection;
+mod shell_target;
 
 mod fps;
 mod ui;
@@ -126,9 +129,9 @@ fn start(a: &[String]) -> Result<i32> {
             if let Some(p) = a.get(1) {
                 ensure!(bridge::valid(p, "DesktopTwin.Control."))
             }
-            // An ordinary interactive session only requires elevation at initial
-            // system setup. Keep the existing permission contract for control.
-            if !elevated() && (!a.is_empty() || !enabled()?) {
+            // Acquire the host token at interactive startup. Standard workers,
+            // diagnostics and the agent never enter this arm.
+            if !elevated() {
                 let args = a.join(" ");
                 let result = unsafe {
                     windows_sys::Win32::UI::Shell::ShellExecuteW(
@@ -140,7 +143,7 @@ fn start(a: &[String]) -> Result<i32> {
                         SW_SHOWNORMAL,
                     )
                 };
-                ensure!(result as usize > 32, "管理员权限请求已取消");
+                ensure!(result as usize > 32, "未获得管理员权限，未打开桌面分身。");
                 return Ok(0);
             }
             return app::run(a.get(1).map(String::as_str), false);

@@ -6,6 +6,56 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{IO::*, Pipes::*},
 };
+
+// The connection owner publishes its live control mode to attached clients.
+// A client never sets the event or keeps it open between requests.
+pub struct InputPermit(Handle);
+impl InputPermit {
+    fn name(id: u32) -> Vec<u16> {
+        w(format!(r"Local\DesktopTwin.InputEnabled.{id}"))
+    }
+    pub fn publish(id: u32) -> Result<Self> {
+        unsafe {
+            let event = Handle::wrap(CreateEventW(null(), 1, 0, Self::name(id).as_ptr()))?;
+            yes(SetEvent(event.0))?;
+            Ok(Self(event))
+        }
+    }
+    pub fn allowed(id: u32) -> bool {
+        unsafe {
+            Handle::wrap(OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                0,
+                Self::name(id).as_ptr(),
+            ))
+            .is_ok_and(|event| WaitForSingleObject(event.0, 0) == WAIT_OBJECT_0)
+        }
+    }
+}
+impl Drop for InputPermit {
+    fn drop(&mut self) {
+        unsafe {
+            ResetEvent(self.0.0);
+        }
+    }
+}
+
+pub fn session_active(id: u32) -> bool {
+    let mut data = null_mut();
+    let mut bytes = 0;
+    unsafe {
+        if WTSQuerySessionInformationW(null_mut(), id, WTSConnectState, &mut data, &mut bytes) == 0
+            || data.is_null()
+        {
+            return false;
+        }
+        let active = bytes as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
+            && data.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() == WTSActive;
+        WTSFreeMemory(data.cast());
+        active
+    }
+}
+
 pub struct Pipe {
     file: Handle,
     ready: Handle,
@@ -475,9 +525,21 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
         shared.0.publish(Some(peer));
         // This thread must not keep the worker alive after the UI disconnects.
         drop(shared);
-        while let Ok(hint) = notifications.recv(16384, None) {
+        while let Ok(hint) = notifications.recv(65536, None) {
             if !active.load(Ordering::Acquire) || child().ok() != Some(Some(id)) {
                 break;
+            }
+            if hint["desktopOpen"] == true {
+                if let Some(target) = crate::shell_click::validated(&hint) {
+                    mail.post(Event::DesktopOpen(
+                        epoch,
+                        id,
+                        target.file,
+                        target.args,
+                        target.cwd,
+                    ));
+                }
+                continue;
             }
             let file = hint["file"]
                 .as_str()
@@ -500,10 +562,12 @@ pub enum Started {
     Rejected(String),
 }
 #[derive(Clone, Copy, Default)]
-pub struct LaunchOptions {
+pub struct LaunchOptions<'a> {
     pub watch: bool,
     pub reuse: bool,
     pub interactive: bool,
+    pub cwd: Option<&'a str>,
+    pub attached: bool,
 }
 pub fn dispatch(
     id: u32,
@@ -512,7 +576,7 @@ pub fn dispatch(
     admin: bool,
     active: &AtomicBool,
     ready: Option<&Ready>,
-    options: LaunchOptions,
+    options: LaunchOptions<'_>,
 ) -> Result<Started> {
     crate::quick_open::check(file)?;
     ensure!(
@@ -546,7 +610,7 @@ fn submit(
     file: &str,
     args: &str,
     active: &AtomicBool,
-    options: LaunchOptions,
+    options: LaunchOptions<'_>,
 ) -> Result<Started> {
     ensure!(
         active.load(Ordering::Acquire) && child()? == Some(id),
@@ -557,8 +621,12 @@ fn submit(
         .watch
         .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
         .transpose()?;
+    ensure!(
+        !options.attached || (session_active(id) && InputPermit::allowed(id)),
+        "分身已断开或切换至观看模式"
+    );
     p.pipe.send(
-        &json!({"file":file,"args":args,"reuse":options.reuse && args.is_empty(),
+        &json!({"file":file,"args":args,"cwd":options.cwd,"reuse":options.reuse && args.is_empty(),
         "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive}),
         end,
     )?;
@@ -616,23 +684,38 @@ pub fn target(id: u32, file: &str, args: &str, admin: bool, active: &AtomicBool)
     }
 }
 fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
-    let file = fstr(&q, "file");
-    let ticket = crate::launch_watch::begin(q["interactive"] == true);
+    let mut file = fstr(&q, "file");
+    let interactive = q["interactive"] == true;
+    let ticket = crate::launch_watch::begin(interactive);
     let result = (|| -> Result<(Option<std::process::Child>, u32, u64, bool)> {
         crate::quick_open::check(&file)?;
-        if q["reuse"] == true
-            && fstr(&q, "args").is_empty()
-            && !elevated()
-            && let Some((id, created, focused)) = crate::launch_window::existing(&file)?
-        {
-            return Ok((None, id, created, focused));
+        let args = fstr(&q, "args");
+        if q["reuse"] == true && args.is_empty() && (interactive || !elevated()) {
+            let core = crate::hoyoplay::core_for(&file);
+            if let Some((id, created, focused)) =
+                crate::launch_window::existing(core.as_deref().unwrap_or(&file))?
+            {
+                // If activation was refused, watch the existing window's executable.
+                // A fresh launch must still start the original bootstrapper.
+                if let Some(core) = core {
+                    file = core;
+                }
+                return Ok((None, id, created, focused));
+            }
         }
         let mut cmd = Command::new(&file);
         // Use the same priority as an ordinary interactive launch, even
         // when policy has lowered the scheduler worker's priority.
         cmd.creation_flags(NORMAL_PRIORITY_CLASS);
-        cmd.current_dir(Path::new(&file).parent().context("invalid folder")?);
-        let args = fstr(&q, "args");
+        let cwd = q["cwd"]
+            .as_str()
+            .map(Path::new)
+            .unwrap_or(Path::new(&file).parent().context("invalid folder")?);
+        ensure!(
+            cwd.is_absolute() && cwd.is_dir(),
+            "快捷方式的工作目录不可用"
+        );
+        cmd.current_dir(cwd);
         ensure!(!args.contains('\0'));
         if !args.is_empty() {
             cmd.raw_arg(args);
@@ -767,6 +850,25 @@ pub fn await_task_cleanup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attached_input_stops_when_the_owner_returns_to_watch_mode() -> Result<()> {
+        let test_id = 0x8000_0000 | pid();
+        assert!(!InputPermit::allowed(test_id));
+        let permit = InputPermit::publish(test_id)?;
+        assert!(InputPermit::allowed(test_id));
+        assert!(InputPermit::allowed(test_id));
+        let reader = Handle::wrap(unsafe {
+            OpenEventW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                0,
+                InputPermit::name(test_id).as_ptr(),
+            )
+        })?;
+        drop(permit);
+        assert!(!InputPermit::allowed(test_id));
+        assert_eq!(unsafe { WaitForSingleObject(reader.0, 0) }, WAIT_TIMEOUT);
+        Ok(())
+    }
     #[test]
     fn first_launch_waits_for_the_preparing_worker() -> Result<()> {
         let active = AtomicBool::new(true);

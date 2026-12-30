@@ -2,6 +2,10 @@
 use crate::{agent::owner, common::*};
 use windows_sys::Win32::{
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TokenElevation, TokenIntegrityLevel,
+    },
     UI::Input::KeyboardAndMouse::IsWindowEnabled,
 };
 
@@ -163,7 +167,42 @@ impl Match {
     }
 }
 
+// Same user does not imply the same permissions. Compare both elevation and
+// mandatory integrity, and never treat an unreadable token as an ordinary one.
+fn level(process: &Handle) -> Result<(bool, u32)> {
+    let token = process.token()?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut label = [0u64; 96];
+    let mut n = 0;
+    unsafe {
+        yes(GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        ))?;
+        yes(GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            label.as_mut_ptr().cast(),
+            size_of::<[u64; 96]>() as u32,
+            &mut n,
+        ))?;
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        ensure!(!sid.is_null() && IsValidSid(sid) != 0);
+        let count = *GetSidSubAuthorityCount(sid);
+        ensure!(count != 0);
+        Ok((
+            elevation.TokenIsElevated != 0,
+            *GetSidSubAuthority(sid, u32::from(count - 1)),
+        ))
+    }
+}
 fn find(file: &str) -> Result<Option<Match>> {
+    find_at_level(file, level(&Handle::process(pid())?)?)
+}
+fn find_at_level(file: &str, expected: (bool, u32)) -> Result<Option<Match>> {
     let (session_id, user) = (session(pid())?, sid()?);
     let mut best = State::Unknown;
     let mut found = None;
@@ -180,6 +219,7 @@ fn find(file: &str) -> Result<Option<Match>> {
             .path()
             .is_ok_and(|p| p.as_os_str().eq_ignore_ascii_case(file))
             || !same_user_session(&process, id, session_id, &user)
+            || level(&process).ok() != Some(expected)
         {
             continue;
         }
@@ -365,6 +405,14 @@ mod tests {
     }
 
     #[test]
+    fn worker_level_uses_the_actual_process_token() -> Result<()> {
+        let (admin, integrity) = level(&Handle::process(pid())?)?;
+        assert_eq!(admin, elevated());
+        assert!(integrity > 0);
+        Ok(())
+    }
+
+    #[test]
     fn exited_process_is_not_waiting_for_a_window() -> Result<()> {
         use std::os::windows::io::AsRawHandle;
         let mut child = run_hidden(exe())
@@ -419,6 +467,9 @@ mod tests {
             SetWindowLongW(h, GWL_EXSTYLE, 0);
             assert!(matches!(inspect(pid(), created), "background" | "visible"));
             assert_eq!(visible_for_file(&file), Some(pid()));
+            let (admin, integrity) = level(&p)?;
+            assert!(find_at_level(&file, (!admin, integrity))?.is_none());
+            assert!(find_at_level(&file, (admin, integrity + 1))?.is_none());
             assert_eq!(visible_for_file(&format!("{file}.other")), None);
             let outside = GetSystemMetrics(SM_XVIRTUALSCREEN) - 300;
             yes(SetWindowPos(

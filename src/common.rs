@@ -347,6 +347,7 @@ pub enum Event {
     Rate(u64, std::result::Result<(f64, f64), String>),
     LaunchFailed(u64, String),
     LaunchHint(u64, u32, Option<String>, bool),
+    DesktopOpen(u64, u32, String, String, String),
     NeedsApproval(u64, String, String, u32),
     Rdp(u64, i32, i32, i32),
     Error(u64, String),

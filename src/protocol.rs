@@ -1,9 +1,50 @@
 //! Requests from the original agent.ps1 and the interactive control client.
 //! Validate before a request can create a worker or touch window state.
 use crate::{agent, common::*};
+
+// Check syntax only. The child must also resolve the selected file and check
+// the actual drive and reparse points in its own session before using it.
+pub fn valid_item(item: &str) -> bool {
+    let bytes = item.as_bytes();
+    let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
+        &item[3..]
+    } else if !item.contains('\\') {
+        item
+    } else {
+        return false;
+    };
+    if item.encode_utf16().count() > 1000
+        || tail.contains([':', '/', '"', '<', '>', '|', '?', '*'])
+        || tail.chars().any(|c| c.is_control() || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return false;
+    }
+    let Some((stem, ext)) = tail
+        .rsplit('\\')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+    else {
+        return false;
+    };
+    !stem.trim().is_empty()
+        && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+        && tail.split('\\').all(|part| {
+            !part.is_empty() && !part.ends_with([' ', '.']) && part.encode_utf16().count() <= 255
+        })
+}
+
 pub fn validate(q: &Json, agent_mode: bool) -> Result<()> {
     let map = q.as_object().context("Expected an object")?;
     let cmd = q["command"].as_str().context("Missing command")?;
+    if matches!(cmd, "inspect_item" | "open_item") {
+        ensure!(agent_mode, "Unknown control command");
+        ensure!(
+            map.len() == 2 && q["item"].as_str().is_some_and(valid_item),
+            "Supply only item, a desktop filename or absolute local .exe or .lnk path"
+        );
+        return Ok(());
+    }
     for (k, value) in map {
         let valid = match k.as_str() {
             "command" => true,
@@ -19,7 +60,7 @@ pub fn validate(q: &Json, agent_mode: bool) -> Result<()> {
         };
         ensure!(valid, "Invalid field {k}");
     }
-    if cmd == "game_status" {
+    if cmd == "game_status" || (agent_mode && cmd == "attach") {
         ensure!(map.len() == 1, "No additional parameters");
         return Ok(());
     }
@@ -105,6 +146,67 @@ fn int(v: &Json) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attachment_is_agent_only_and_takes_no_options() {
+        let attach = json!({"command":"attach"});
+        validate(&attach, true).unwrap();
+        assert!(validate(&attach, false).is_err());
+        for extra in ["x", "item", "enablechildsessions", "logoff"] {
+            assert!(validate(&json!({"command":"attach",(extra):false}), true).is_err());
+        }
+        validate(&json!({"command":"exit","exittoken":"valid"}), true).unwrap();
+    }
+
+    #[test]
+    fn item_commands_are_agent_only_with_one_exact_selection() {
+        for cmd in ["inspect_item", "open_item"] {
+            for item in [
+                "HoYoPlay.lnk",
+                "遊戲.EXE",
+                r"C:\Program Files\Example\遊戲.exe",
+                r"D:\連結.LnK",
+            ] {
+                let q = json!({"command":cmd,"item":item});
+                validate(&q, true).unwrap();
+                assert!(validate(&q, false).is_err());
+            }
+            for item in [
+                "",
+                "HoYoPlay",
+                ".exe",
+                "bad.txt",
+                "app.exe /arg",
+                "test.exe:stream.exe",
+                "a\nb.lnk",
+                "a\u{202e}b.exe",
+                "*.lnk",
+                "C:app.exe",
+                "dir/app.exe",
+                r"dir\app.exe",
+                r"\\server\share\app.exe",
+                r"\\?\C:\app.exe",
+                r"C:\dir\..\app.exe",
+                r"C:\\app.exe",
+                r"C:\bad. \app.lnk",
+            ] {
+                assert!(
+                    validate(&json!({"command":cmd,"item":item}), true).is_err(),
+                    "{item:?}"
+                );
+            }
+            for q in [
+                json!({"command":cmd}),
+                json!({"command":cmd,"item":["app.exe"]}),
+                json!({"command":cmd,"item":"app.exe","args":""}),
+                json!({"command":cmd,"item":"app.exe","admin":true}),
+                json!({"command":cmd,"item":"app.exe","logoff":false}),
+                json!({"command":cmd,"item":"app.exe","x":0}),
+            ] {
+                assert!(validate(&q, true).is_err(), "{q}");
+            }
+        }
+        assert!(validate(&json!({"command":"connect","item":"app.exe"}), true).is_err());
+    }
     #[test]
     fn rejects_ambiguous_or_malformed_requests() {
         for q in [

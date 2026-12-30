@@ -28,6 +28,10 @@ impl LastLaunch {
             (self.pid != 0 && self.state != "handoff" && !self.state.starts_with("hyp"))
                 .then_some(self.pid);
         let label = message(&self.state).trim_end_matches(" · 点此查看");
+        if self.state == "approvalRequired" {
+            return json!({"status":self.state,"pid":null,"message":label,
+               "program":Path::new(&self.file).file_name().and_then(|s|s.to_str())});
+        }
         json!({"status":self.state,"pid":current_pid,"message":label})
     }
     pub fn label(&self) -> String {
@@ -266,6 +270,7 @@ fn hyp_feedback(
 pub fn message(state: &str) -> &'static str {
     match state {
         "starting" => "正在启动",
+        "approvalRequired" => "需要用户确认管理员权限，未启动",
         "hypWaiting" => "等待 HoYoPlay 主窗口",
         "hypAdmin" => "HoYoPlay 需要管理员 · 点此查看",
         "hypWindow" => "已检测到 HoYoPlay 主窗口",

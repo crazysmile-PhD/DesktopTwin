@@ -105,6 +105,8 @@ fn run(id: u32, created: u64) -> Result<()> {
             watch: true,
             reuse: false,
             interactive: true,
+            cwd: None,
+            attached: false,
         },
     )?;
     match start {

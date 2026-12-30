@@ -45,6 +45,8 @@ fn shell_error(body: &str) -> Option<ShellError> {
                 normalized(line).as_str(),
                 "请求的操作需要提升"
                     | "要求的作業需要提高權限"
+                    | "要求的作業需要提升的權限"
+                    | "要求的作業需要提升權限"
                     | "therequestedoperationrequireselevation"
             )
         })
@@ -90,7 +92,7 @@ fn candidate(title: &str, body: &str) -> Option<(ShellError, Option<String>)> {
     }
     Some((error, path.map(str::to_owned)))
 }
-fn class(h: HWND) -> String {
+pub(crate) fn class(h: HWND) -> String {
     let mut b = [0u16; 80];
     unsafe {
         GetClassNameW(h, b.as_mut_ptr(), b.len() as _);
@@ -208,9 +210,17 @@ pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
             hooks.iter().any(|h| !h.is_null()),
             "Shell notifications unavailable"
         );
+        let _click =
+            crate::shell_click::install(id).map_err(|e| log(format!("桌面双击识别不可用 {e:#}")));
         let mut seen = HashSet::new();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if msg.message == INSPECT {
+            if msg.message == crate::shell_click::OPEN {
+                if let Some(request) = crate::shell_click::take()
+                    && pipe.send(&request, Instant::now() + ms(1500)).is_err()
+                {
+                    break;
+                }
+            } else if msg.message == INSPECT {
                 // Prune stale handles if a dialog did not emit a matching end event.
                 seen.retain(|&h| IsWindow(h as HWND) != 0);
                 if let Some((error, file)) =
@@ -277,6 +287,7 @@ mod tests {
         for s in [
             "请求的操作需要提升。",
             "要求的作業需要提高權限。",
+            "要求的作業需要提升的權限。",
             "The requested operation requires elevation.",
         ] {
             assert_eq!(

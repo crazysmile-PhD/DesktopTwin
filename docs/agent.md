@@ -79,7 +79,27 @@ $frame.path
 
 `-EnableChildSessions` 表示同意本次启动按需启用 Windows Child Sessions。这个系统功能在程序退出后仍可保持启用。分身与主桌面共用账户可以访问的文件。普通版已完成说明确认时可省略该参数。AI 专用版以当前权限运行。若系统不允许普通用户启用该功能，应先由有权限的用户在普通版完成启用。程序不会自动提权或输入凭据。
 
-脚本在 `start` 时等待登录成功。`open` 只启动宿主，之后可调用 `connect`。若已有分身，确认属于本次任务后才给 `start` 或 `connect` 传 `-AttachExisting`。普通启动的主程序不会被自动接管。每条命令可以加 `-Json` 供外部调用。启动出错时保留报错中的管道名，用 `state` 检查状态，再决定重连或退出。状态包括 `idle`、`connecting`、`ready`、`closing` 和 `error`。
+脚本在 `start` 时等待登录成功。`open` 只启动宿主，之后可调用 `connect`。每条命令可以加 `-Json` 供外部调用。启动出错时如有管道名，可用 `state` 检查状态。状态包括 `idle`、`connecting`、`ready`、`closing` 和 `error`。
+
+### 在后台操作已连接的分身
+
+使用普通权限的 PowerShell 7。已有分身时用 `attach`，宿主窗口和主桌面的鼠标不需要移动。也可向 `open` 创建的空闲宿主发送 `attach -PipeName`。这两种方式都保留原来的 RDP 连接。旧参数 `connect -AttachExisting` 用于主动建立 RDP 连接，不用于旁接。
+
+```powershell
+$client = .\agent.ps1 attach
+$p = @{ PipeName = $client.pipeName }
+try {
+    $info = .\agent.ps1 inspect_item @p -Item 'HoYoPlay.lnk'
+    if (!$info.requiresApproval -and !$client.watchMode) {
+        .\agent.ps1 open_item @p -Item 'HoYoPlay.lnk'
+        (.\agent.ps1 state @p).launch
+    }
+} finally {
+    .\agent.ps1 exit @p -ExitToken $client.exitToken
+}
+```
+
+`attached=true` 的控制端不允许注销分身。观看模式下可以检查项目，不能启动或操作程序。无法确认控制模式的旧版分身只提供读取功能。授权请求由用户在图形界面处理，后台命令不会代答或在主桌面弹出授权窗口。
 
 ### 分身内的窗口和输入
 
@@ -88,6 +108,8 @@ $frame.path
 | 命令 | 用途 |
 | --- | --- |
 | `windows` | 查看最多 128 个可见普通权限窗口，按 `ownerId` 寻找应用对话框 |
+| `inspect_item -Item '程序.lnk'` | 按桌面文件名或本机绝对路径检查单个 .exe 或 .lnk。返回程序名和 requiresApproval，不执行 |
+| `open_item -Item 'C:\Windows\System32\charmap.exe'` | 打开普通程序。需要授权时返回 accepted=false 和 requiresApproval=true。已受理时用 state.launch 或 windows 确认实际窗口 |
 | `activate -WindowId 123 -ProcessId 456` | 使用列表中同一条记录的 `id` 和 `pid`，核对身份后尝试还原和聚焦。检查 `foreground`，Windows 可能拒绝切换 |
 | `tap -X 400 -Y 300` | 单击。可加 `-Button right`、`-Button middle` 或 `-Count 2` |
 | `move -X 400 -Y 300` | 移动分身指针 |
