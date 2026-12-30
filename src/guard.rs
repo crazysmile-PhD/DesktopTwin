@@ -61,6 +61,9 @@ impl Store for Registry {
     }
     fn clear(&mut self) -> Result<()> {
         self.log.delete_value(SAVED)?;
+        Ok(())
+    }
+    fn flush_clear(&mut self) -> Result<()> {
         flush(&self.log)
     }
 }
@@ -70,13 +73,15 @@ pub fn recover() -> Result<()> {
     }
     let _lock = take()?;
     let root = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(j) = root.open_subkey_with_flags(LOG, KEY_READ | KEY_WRITE) {
-        journal::restore(&mut Registry {
-            key: root.open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE)?,
-            log: j,
-        })?
-    }
-    Ok(())
+    let log = match root.open_subkey_with_flags(LOG, KEY_READ | KEY_WRITE) {
+        Ok(log) => log,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    journal::restore(&mut Registry {
+        key: root.open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE)?,
+        log,
+    })
 }
 pub fn serve(args: &[String]) -> Result<()> {
     ensure!(args.len() == 3 && elevated());

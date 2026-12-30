@@ -38,27 +38,54 @@ pub(super) trait Store {
     fn write(&mut self, value: Interval) -> Result<()>;
     fn sync(&mut self) -> Result<()>;
     fn clear(&mut self) -> Result<()>;
+    fn flush_clear(&mut self) -> Result<()>;
 }
 
+// Deletion and its flush are separate steps. A retry after deletion must
+// still flush the log, even though the marker is already absent in memory.
+enum Restore {
+    Inspect,
+    Clear,
+    Flush,
+    Done,
+}
+impl Restore {
+    fn run(&mut self, store: &mut impl Store) -> Result<()> {
+        if matches!(self, Self::Inspect) {
+            let Journal::Pending(original) = store.pending()? else {
+                *self = Self::Done;
+                return Ok(());
+            };
+            let current = store.read()?;
+            let expected = if current == TEMPORARY {
+                store.write(original)?;
+                original
+            } else {
+                // Preserve another writer's edit, including a deleted value.
+                current
+            };
+            // The value and the journal are in different registry hives.
+            // A visible value (ours or external) might not be durable yet.
+            store.sync()?;
+            ensure!(
+                store.read()? == expected,
+                "frame interval verification failed"
+            );
+            *self = Self::Clear;
+        }
+        if matches!(self, Self::Clear) {
+            store.clear()?;
+            *self = Self::Flush;
+        }
+        if matches!(self, Self::Flush) {
+            store.flush_clear()?;
+            *self = Self::Done;
+        }
+        Ok(())
+    }
+}
 pub(super) fn restore(store: &mut impl Store) -> Result<()> {
-    let Journal::Pending(original) = store.pending()? else {
-        return Ok(());
-    };
-    // Never overwrite a value that another program has already changed.
-    let current = store.read()?;
-    if current == TEMPORARY {
-        store.write(original)?;
-    }
-    // A previous write may have succeeded while its flush failed. Seeing
-    // the original in memory is insufficient to retire a durable backup.
-    if current == TEMPORARY || current == original {
-        store.sync()?;
-        ensure!(
-            store.read()? == original,
-            "frame interval verification failed"
-        );
-    }
-    store.clear()
+    Restore::Inspect.run(store)
 }
 
 pub(super) fn with_interval(
@@ -84,28 +111,29 @@ pub(super) fn with_interval(
         );
         Ok(())
     });
-    if let Err(reason) = eligible {
-        // We have not installed anything. Even a new value of 15 belongs to
-        // whoever changed it while the backup was being persisted.
-        store.clear()?;
-        return Err(reason);
-    }
-    let result = (|| {
-        store.write(TEMPORARY)?;
-        ensure!(
-            store.read()? == TEMPORARY,
-            "Frame interval verification failed"
-        );
-        hold()
-    })();
+    // Before installation even a new value of 15 belongs to the other
+    // writer. Only retire our backup, including on a failed flush.
+    let (result, mut cleanup) = if let Err(reason) = eligible {
+        (Err(reason), Restore::Clear)
+    } else {
+        let result = (|| {
+            store.write(TEMPORARY)?;
+            ensure!(
+                store.read()? == TEMPORARY,
+                "Frame interval verification failed"
+            );
+            hold()
+        })();
+        (result, Restore::Inspect)
+    };
     // Exit paths, including broken stdout or cancelled startup, all restore.
     for _ in 0..3 {
-        if restore(store).is_ok() {
+        if cleanup.run(store).is_ok() {
             return result;
         }
         retry();
     }
-    restore(store)?;
+    cleanup.run(store)?;
     result
 }
 
@@ -118,6 +146,8 @@ mod tests {
         record: Journal,
         failures: u32,
         sync_failures: u32,
+        clear_flush_failures: u32,
+        clear_flushes: usize,
         external: Option<Interval>,
         corrupt_backup: bool,
         writes: Vec<Interval>,
@@ -129,6 +159,8 @@ mod tests {
                 record: Journal::Clean,
                 failures: 0,
                 sync_failures: 0,
+                clear_flush_failures: 0,
+                clear_flushes: 0,
                 external: None,
                 corrupt_backup: false,
                 writes: vec![],
@@ -173,6 +205,42 @@ mod tests {
             self.record = Journal::Clean;
             Ok(())
         }
+        fn flush_clear(&mut self) -> Result<()> {
+            self.clear_flushes += 1;
+            if self.clear_flush_failures > 0 {
+                self.clear_flush_failures -= 1;
+                bail!("cannot flush deleted record")
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn clearing_the_journal_retries_its_own_flush_without_writing_the_interval_again() {
+        for failures in [1, 4] {
+            let original = Interval::Value(24);
+            let mut s = Memory::new(original);
+            s.clear_flush_failures = failures;
+            let mut retries = 0;
+            let outcome = with_interval(&mut s, || Ok(true), || Ok(()), || retries += 1);
+            assert_eq!(outcome.is_ok(), failures < 4);
+            assert_eq!(s.clear_flushes, (failures + 1).min(4) as usize);
+            assert_eq!(retries, failures.min(3));
+            assert_eq!(s.writes, [TEMPORARY, original]);
+        }
+    }
+    #[test]
+    fn an_external_edit_must_be_durable_before_clearing_the_backup() -> Result<()> {
+        let mut s = Memory::new(Interval::Value(32));
+        let original = Journal::Pending(Interval::Absent);
+        s.record = original;
+        s.sync_failures = 1;
+        assert!(restore(&mut s).is_err());
+        assert_eq!(s.record, original);
+        restore(&mut s)?;
+        assert_eq!(s.record, Journal::Clean);
+        assert_eq!(s.current, Interval::Value(32));
+        assert!(s.writes.is_empty());
+        Ok(())
     }
     #[test]
     fn unsuccessful_flush_keeps_the_record_until_the_restored_value_is_durable() -> Result<()> {
