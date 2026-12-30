@@ -256,21 +256,19 @@ pub fn displayed(state: &str) -> bool {
     )
 }
 
-fn feedback(state: &'static str, elapsed: Duration) -> (&'static str, bool) {
-    let expired = elapsed >= WINDOW_TIMEOUT;
-    match state {
-        "waiting" if expired => ("timeout", true),
-        "waiting" if elapsed >= ms(3000) => ("slow", false),
-        "hung" if expired => ("unresponsive", true),
-        "minimized" | "exited" | "handoff" => (state, true),
-        _ => (state, expired),
-    }
-}
+mod observation;
+use observation::{Core, Offer, Visibility};
 
 static LATEST: AtomicU64 = AtomicU64::new(0);
 pub struct Ticket {
     serial: u64,
     previous: Option<usize>,
+}
+impl Ticket {
+    fn focus(&self, latest: u64, searching: bool, elapsed: Duration) -> Option<usize> {
+        self.previous
+            .filter(|_| self.serial == latest && searching && elapsed < ms(3000))
+    }
 }
 pub fn begin(interactive: bool) -> Ticket {
     Ticket {
@@ -291,110 +289,72 @@ pub fn observe(
     let mut pipe = Pipe::open(name, parent)?;
     let start = Instant::now();
     let hyp = crate::hoyoplay::core_for(file);
-    let mut hyp_since = None;
-    let mut visible_since = None;
-    let mut offered = false;
-    let mut button = None;
-    let mut last = "";
+    let mut core = Core::default();
+    let mut visibility = Visibility::default();
+    let mut button = Offer::Available;
+    let mut last = None;
     loop {
-        // Only the first window of a recent interactive request may ask for focus.
-        // Never pull a window back after the user switches to something else.
-        let latest = ticket.serial == LATEST.load(Ordering::Relaxed);
-        let focus = ticket
-            .previous
-            .filter(|_| latest && visible_since.is_none() && start.elapsed() < ms(3000));
-        let mut state = launch_window::inspect_with_focus(target, created, focus).as_str();
+        let latest = LATEST.load(Ordering::Relaxed);
+        let focus = ticket.focus(latest, visibility.searching(), start.elapsed());
+        let mut state = launch_window::inspect_with_focus(target, created, focus);
         let mut delay = 250;
-        let (status, done) = if let Some(core) = &hyp {
-            // The bootstrapper can display an error dialog and then exit.
-            // Only the actual versioned HYP.exe counts as a confirmed window.
-            hyp_feedback(
-                &mut hyp_since,
-                launch_window::visible_for_file(core),
-                state == "exited",
+        let report = if let Some(path) = &hyp {
+            core.sample(
+                launch_window::visible_for_file(path),
+                state == LaunchState::Exited,
                 elevated(),
                 start.elapsed(),
             )
-        } else if state == "background" && last == "visible" {
-            ("visible", true)
         } else {
-            if state != "background" || !latest {
-                button = None;
-            } else if ticket.previous.is_some() && !offered && !elevated() {
-                button = launch_window::SwitchButton::new(file, target, created);
-                offered = button.is_some();
-            }
-            if state == "exited" {
-                // A short-lived bootstrapper can hand off to a different PID.
-                // Never report an unrelated window or automatically run it twice.
+            button.update(
+                state == LaunchState::Background
+                    && !visibility.switched_away(state)
+                    && latest == ticket.serial
+                    && ticket.previous.is_some(),
+                || {
+                    if elevated() {
+                        None
+                    } else {
+                        launch_window::SwitchButton::new(file, target, created)
+                    }
+                },
+            );
+            if state == LaunchState::Exited {
+                // A short-lived bootstrapper may have handed off to a different PID.
                 for _ in 0..5 {
                     if launch_window::visible_for_file(file).is_some() {
-                        state = "handoff";
+                        state = LaunchState::Handoff;
                         break;
                     }
                     pause(180);
                 }
             }
             let elapsed = start.elapsed();
-            delay = if elapsed < ms(2000) && state != "visible" {
+            delay = if elapsed < ms(2000) && state != LaunchState::Visible {
                 100
             } else {
                 500
             };
-            if matches!(state, "visible" | "background") {
-                // Keep checking briefly after first paint to catch a stalled UI.
-                let since = visible_since.get_or_insert_with(Instant::now);
-                let duration = ms(if button.is_some() { 12000 } else { 7500 });
-                (
-                    state,
-                    since.elapsed() >= duration || elapsed >= WINDOW_TIMEOUT,
-                )
-            } else {
-                visible_since = None;
-                feedback(state, elapsed)
-            }
+            visibility.sample(state, elapsed, button.showing())
         };
-        if status != last || done {
+        let (status, done) = report.parts();
+        if Some(status) != last || done {
             pipe.send(
-                &json!({"state":status,"done":done}),
+                &json!({"state":status.as_str(),"done":done}),
                 Instant::now() + ms(1500),
             )?;
-            last = status;
+            last = Some(status);
         }
         if done {
             return Ok(());
         }
-        if let Some(switch) = button.as_ref() {
+        if let Offer::Showing(switch) = &button {
             if !switch.wait(120) {
-                button = None;
+                button = Offer::Spent
             }
         } else {
             pause(delay);
         }
-    }
-}
-
-fn hyp_feedback(
-    since: &mut Option<(u32, Duration)>,
-    visible: Option<u32>,
-    exited: bool,
-    admin: bool,
-    elapsed: Duration,
-) -> (&'static str, bool) {
-    // A disappearing splash or a replacement process starts a fresh interval.
-    // Keep the deadline relative to the original request, not the latest PID.
-    if since.map(|(pid, _)| pid) != visible {
-        *since = visible.map(|pid| (pid, elapsed));
-    }
-    if since.is_some_and(|(_, start)| elapsed.min(WINDOW_TIMEOUT).saturating_sub(start) >= ms(500))
-    {
-        ("hypWindow", true)
-    } else if visible.is_none() && exited && !admin && elapsed >= ms(1500) {
-        ("hypAdmin", true)
-    } else if elapsed >= WINDOW_TIMEOUT {
-        ("hypUnknown", true)
-    } else {
-        ("hypWaiting", false)
     }
 }
 
@@ -466,6 +426,22 @@ pub fn help(state: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn feedback(state: &str, elapsed: Duration) -> (&'static str, bool) {
+        let (state, done) = Visibility::default()
+            .sample(LaunchState::worker(state).unwrap(), elapsed, false)
+            .parts();
+        (state.as_str(), done)
+    }
+    fn hyp_feedback(
+        core: &mut Core,
+        visible: Option<u32>,
+        exited: bool,
+        admin: bool,
+        elapsed: Duration,
+    ) -> (&'static str, bool) {
+        let (state, done) = core.sample(visible, exited, admin, elapsed).parts();
+        (state.as_str(), done)
+    }
     #[test]
     fn window_stream_requires_the_right_worker_and_an_explicit_done_bit() -> Result<()> {
         let begin = Instant::now();
@@ -554,7 +530,7 @@ mod tests {
 
     #[test]
     fn hoyoplay_checks_the_core_and_never_assumes_elevation_will_fix_every_exit() {
-        let mut since = None;
+        let mut since = Core::default();
         let mut check = |pid, exited, admin, t| hyp_feedback(&mut since, pid, exited, admin, ms(t));
         let waiting = ("hypWaiting", false);
         assert_eq!(check(None, false, false, 2500), waiting);
@@ -567,7 +543,7 @@ mod tests {
 
     #[test]
     fn hoyoplay_needs_one_continuously_visible_pid_within_the_original_deadline() {
-        let mut since = None;
+        let mut since = Core::default();
         let mut check = |pid, t| hyp_feedback(&mut since, pid, true, true, ms(t));
         for (pid, t) in [
             (Some(3), 0),
