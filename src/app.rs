@@ -8,7 +8,7 @@ use crate::{
     control::{Control, Dispatch, Receiver, Snapshot},
     fps, guard,
     input::{Input, Packet, RelativeInput},
-    launch_watch::{Admission, Approval, Badge, LastLaunch},
+    launch_watch::{Admission, Approval, Badge, LastLaunch, QuickHistory},
     rdp::Rdp,
     settings::{Persistence, Position, Session, Settings, tr},
     timers::{self, Timer},
@@ -44,7 +44,7 @@ struct App {
     last_launch: LastLaunch,
     batch: Option<crate::batch::Batch>,
     meter: fps::History,
-    last_issue: Option<String>,
+    last_issue: crate::issue::History,
 }
 struct AltRelease;
 impl Drop for AltRelease {
@@ -143,12 +143,11 @@ impl App {
         if self.role.agent() {
             return;
         }
-        if self.last_launch.remember && (status.displayed() || status == LaunchState::Minimized) {
-            self.last_launch.remember = false;
-            if self.cfg.launch.remember_quick(&self.last_launch.file) {
-                self.mark();
-                self.refresh();
-            }
+        if self.last_launch.history.observe(status)
+            && self.cfg.launch.remember_quick(&self.last_launch.file)
+        {
+            self.mark();
+            self.refresh();
         }
         ui::update_launch(self.bar, self.last_launch.label());
         self.frame.reveal(Instant::now());
@@ -607,7 +606,7 @@ impl App {
             serial,
             requested: Some(Instant::now()),
             file: file.clone(),
-            remember: interactive && !admin && args.is_empty(),
+            history: QuickHistory::new(interactive, admin, &args),
             ..Default::default()
         };
         let key = LaunchId {
@@ -1013,38 +1012,26 @@ impl App {
                 }
             }
             ADMIN => {
-                let l = &mut self.cfg.launch;
-                l.run_as_administrator ^= true;
-                l.elevated_auto_launch_consent = None;
-                if l.run_as_administrator {
-                    l.auto_launch_on_connect = false
-                }
+                self.cfg.launch.toggle_admin();
                 self.mark()
             }
             AUTO => {
-                let l = &mut self.cfg.launch;
-                if !l.auto_launch_on_connect && l.run_as_administrator {
-                    if l.target_path.is_none() {
-                        info(self.h, &tr("Startup.NeedTarget.Message"));
+                use crate::settings::AutoChange;
+                let change = self.cfg.launch.auto_change();
+                let confirmed = match &change {
+                    AutoChange::ChooseTarget => {
+                        self.dialog(|app| info(app.h, &tr("Startup.NeedTarget.Message")));
                         return Ok(());
                     }
-                    if !confirm(
-                        self.h,
-                        &format!(
-                            "允许以管理员权限自动启动？\n{}\n{}",
-                            l.target_path.as_deref().unwrap_or(""),
-                            l.target_arguments
-                        ),
-                    ) {
-                        return Ok(());
+                    AutoChange::Confirm { path, args } => {
+                        self.ask(&format!("允许以管理员权限自动启动？\n{path}\n{args}"))
                     }
-                    l.authorize()?
-                } else {
-                    l.elevated_auto_launch_consent = None
+                    AutoChange::EnableStandard | AutoChange::Disable => false,
+                };
+                if self.cfg.launch.apply_auto(change, confirmed)? {
+                    self.mark();
+                    self.save()?
                 }
-                l.auto_launch_on_connect ^= true;
-                self.mark();
-                self.save()?
             }
             LAUNCH_LIST => self.show_launch_list()?,
             QUICK | QUICK_ADMIN => self.select_once(id == QUICK_ADMIN)?,
@@ -1055,7 +1042,7 @@ impl App {
             }
             CLEAR_RECENTS => {
                 self.cfg.launch.quick_targets.clear();
-                self.last_launch.remember = false;
+                self.last_launch.history = QuickHistory::Cleared;
                 self.mark();
             }
             QUICK_FIRST..=QUICK_LAST => {
@@ -1118,11 +1105,7 @@ impl App {
                 })?;
             }
             LAST_ISSUE => {
-                let report = self
-                    .last_issue
-                    .clone()
-                    .or_else(crate::issue::previous)
-                    .unwrap_or_else(|| "暂无错误记录。".to_owned());
+                let report = self.last_issue.report();
                 if self.ask(&format!("{report}\n\n要复制这份错误信息吗？")) {
                     clipboard(self.h, &report)?
                 }
@@ -1872,8 +1855,7 @@ impl App {
             view,
             self.rdp.desktop.current(self.cfg.session.size()),
         );
-        crate::issue::save(&detail);
-        self.last_issue = Some(detail);
+        self.last_issue.remember(detail);
     }
     fn report(&mut self, e: anyhow::Error) {
         let msg = format!("{e:#}");
@@ -1883,7 +1865,7 @@ impl App {
             self.error = Some(msg);
             self.phase = self.phase.fail()
         } else {
-            self.dialog(|app| info(app.h, app.last_issue.as_deref().unwrap_or(&msg)))
+            self.dialog(|app| info(app.h, app.last_issue.latest().unwrap_or(&msg)))
         }
     }
 }
@@ -1957,7 +1939,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             last_launch: LastLaunch::default(),
             batch: None,
             meter: fps::History::default(),
-            last_issue: None,
+            last_issue: crate::issue::History::default(),
         };
         reset(h, &a.cfg);
         a.pin_top();

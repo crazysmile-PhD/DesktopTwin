@@ -141,7 +141,7 @@ pub struct Launch {
     pub target_arguments: String,
     pub auto_launch_on_connect: bool,
     pub run_as_administrator: bool,
-    pub elevated_auto_launch_consent: Option<String>,
+    elevated_auto_launch_consent: Option<String>,
     pub recent_targets: Vec<String>,
     pub quick_targets: Vec<String>,
     #[serde(skip_serializing_if = "LaunchList::unconfigured")]
@@ -161,7 +161,55 @@ impl Default for Launch {
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoChange {
+    Disable,
+    EnableStandard,
+    ChooseTarget,
+    Confirm { path: String, args: String },
+}
 impl Launch {
+    fn invalidate_consent(&mut self) {
+        self.elevated_auto_launch_consent = None;
+        if self.run_as_administrator {
+            self.auto_launch_on_connect = false
+        }
+    }
+    pub fn toggle_admin(&mut self) {
+        self.run_as_administrator = !self.run_as_administrator;
+        self.invalidate_consent();
+    }
+    pub fn auto_change(&self) -> AutoChange {
+        match (
+            self.auto_launch_on_connect,
+            self.run_as_administrator,
+            &self.target_path,
+        ) {
+            (true, _, _) => AutoChange::Disable,
+            (false, false, _) => AutoChange::EnableStandard,
+            (false, true, None) => AutoChange::ChooseTarget,
+            (false, true, Some(path)) => AutoChange::Confirm {
+                path: path.clone(),
+                args: self.target_arguments.clone(),
+            },
+        }
+    }
+    pub fn apply_auto(&mut self, change: AutoChange, confirmed: bool) -> Result<bool> {
+        ensure!(change == self.auto_change(), "启动目标已改变，请重新确认。");
+        match change {
+            AutoChange::ChooseTarget => return Ok(false),
+            AutoChange::Confirm { .. } if !confirmed => return Ok(false),
+            AutoChange::Confirm { .. } => {
+                self.authorize()?;
+                self.auto_launch_on_connect = true;
+            }
+            AutoChange::EnableStandard | AutoChange::Disable => {
+                self.elevated_auto_launch_consent = None;
+                self.auto_launch_on_connect = change == AutoChange::EnableStandard
+            }
+        }
+        Ok(true)
+    }
     // Manual selections never inherit arguments or automatic launch authorization.
     pub fn items(&self) -> Vec<LaunchItem> {
         if let LaunchList::Saved(items) = &self.launch_list {
@@ -196,10 +244,7 @@ impl Launch {
     }
     pub fn select(&mut self, p: String, args: String) {
         if self.target_path.as_ref() != Some(&p) || self.target_arguments != args {
-            self.elevated_auto_launch_consent = None;
-            if self.run_as_administrator {
-                self.auto_launch_on_connect = false
-            }
+            self.invalidate_consent();
         }
         self.recent_targets
             .retain(|a| a.to_lowercase() != p.to_lowercase());
@@ -218,7 +263,7 @@ impl Launch {
         );
         Ok(format!("{}\0{}", p.to_lowercase(), self.target_arguments).into_bytes())
     }
-    pub fn authorize(&mut self) -> Result<()> {
+    fn authorize(&mut self) -> Result<()> {
         self.elevated_auto_launch_consent = Some(B64.encode(protect(&self.payload()?, true)?));
         Ok(())
     }
@@ -483,6 +528,31 @@ mod tests {
             serde_json::to_value(v).unwrap()["Automation"]["Secret"],
             "unchanged"
         );
+    }
+    #[test]
+    fn auto_change_rechecks_the_exact_command_and_revokes_old_authorizations() -> Result<()> {
+        let mut launch = Launch::default();
+        launch.toggle_admin();
+        assert_eq!(launch.auto_change(), AutoChange::ChooseTarget);
+        assert!(!launch.apply_auto(AutoChange::ChooseTarget, true)?);
+        launch.select(r"C:\a.exe".into(), "first".into());
+        let old = launch.auto_change();
+        launch.select(r"C:\a.exe".into(), "second".into());
+        assert!(launch.apply_auto(old, true).is_err());
+        assert!(!launch.apply_auto(launch.auto_change(), false)?);
+        assert!(!launch.permitted() && !launch.auto_launch_on_connect);
+        assert!(launch.apply_auto(launch.auto_change(), true)?);
+        assert!(launch.permitted() && launch.auto_launch_on_connect);
+        launch.select(r"C:\a.exe".into(), "second".into());
+        assert!(launch.permitted());
+        launch.select(r"C:\b.exe".into(), "second".into());
+        assert!(!launch.permitted() && !launch.auto_launch_on_connect);
+        launch.toggle_admin();
+        assert!(launch.apply_auto(AutoChange::EnableStandard, false)?);
+        assert!(launch.auto_launch_on_connect);
+        launch.toggle_admin();
+        assert!(!launch.auto_launch_on_connect && !launch.permitted());
+        Ok(())
     }
     #[test]
     fn consent() {

@@ -9,6 +9,30 @@ use crate::{
 const PREFIX: &str = "DesktopTwin.Window.";
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum QuickHistory {
+    #[default]
+    Ineligible,
+    AwaitingWindow,
+    Consumed,
+    Cleared,
+}
+impl QuickHistory {
+    pub fn new(interactive: bool, admin: bool, args: &str) -> Self {
+        if interactive && !admin && args.is_empty() {
+            Self::AwaitingWindow
+        } else {
+            Self::Ineligible
+        }
+    }
+    pub fn observe(&mut self, state: LaunchState) -> bool {
+        if *self == Self::AwaitingWindow && (state.displayed() || state == LaunchState::Minimized) {
+            *self = Self::Consumed;
+            return true;
+        }
+        false
+    }
+}
 #[derive(Default)]
 pub struct LastLaunch {
     pub serial: u64,
@@ -18,7 +42,7 @@ pub struct LastLaunch {
     pub pid: u32,
     pub state: LaunchState,
     pub detail: String,
-    pub remember: bool,
+    pub history: QuickHistory,
 }
 impl LastLaunch {
     pub fn snapshot(&self) -> Json {
@@ -548,6 +572,23 @@ mod tests {
         assert_eq!(check(Some(7), 1250), ("hypWindow", true));
         assert_eq!(check(Some(9), 29750), ("hypWaiting", false));
         assert_eq!(check(Some(9), 30000), ("hypUnknown", true));
+    }
+    #[test]
+    fn quick_history_is_once_only_and_clear_cancels_a_pending_add() {
+        use LaunchState::*;
+        for (interactive, admin, args) in
+            [(false, false, ""), (true, true, ""), (true, false, "--x")]
+        {
+            assert!(!QuickHistory::new(interactive, admin, args).observe(Visible))
+        }
+        let mut h = QuickHistory::new(true, false, "");
+        assert!(!h.observe(Waiting));
+        assert!(h.observe(Minimized));
+        assert!(!h.observe(Visible));
+        let mut h = QuickHistory::new(true, false, "");
+        assert!(!h.observe(Slow));
+        h = QuickHistory::Cleared;
+        assert!(!h.observe(Background));
     }
     #[test]
     fn single_receipts_are_serialized_and_badges_do_not_erase_the_result() {
