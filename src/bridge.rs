@@ -440,6 +440,11 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
 // last handle closes its command pipe. Elevated launches stay one-shot.
 #[derive(Clone)]
 pub struct Ready(Arc<WorkerSlot<Peer>>);
+impl Ready {
+    pub fn starting() -> Self {
+        Self(Arc::new(WorkerSlot::starting()))
+    }
+}
 enum WorkerState<T> {
     Pending, // Starting up or handling another request.
     Available(T),
@@ -489,9 +494,10 @@ impl<T> WorkerSlot<T> {
         }
     }
 }
-pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Ready {
+pub fn prepare(source: DesktopSource, active: Arc<AtomicBool>, mail: Mail) -> Ready {
+    let id = source.session;
     // Publish the pending slot before the first launch can race the worker.
-    let slot = Ready(Arc::new(WorkerSlot::starting()));
+    let slot = Ready::starting();
     let shared = slot.clone();
     thread::spawn(move || {
         let result = (|| -> Result<(Peer, Pipe)> {
@@ -525,8 +531,7 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
             if hint["desktopOpen"] == true {
                 if let Some(target) = crate::shell_click::validated(&hint) {
                     mail.post(Event::DesktopOpen(
-                        epoch,
-                        id,
+                        source,
                         target.file,
                         target.args,
                         target.cwd,
@@ -538,12 +543,7 @@ pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Read
                 .as_str()
                 .filter(|p| crate::quick_open::executable_name(p))
                 .map(str::to_owned);
-            mail.post(Event::LaunchHint(
-                epoch,
-                id,
-                file,
-                hint["elevation"] == true,
-            ));
+            mail.post(Event::LaunchHint(source, file, hint["elevation"] == true));
         }
     });
     slot

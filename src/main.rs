@@ -55,6 +55,7 @@ fn probe(session: &settings::Session, agent: bool) -> Result<Json> {
 }
 mod app;
 mod batch;
+mod control;
 mod diag;
 mod game_status;
 mod hoyoplay;

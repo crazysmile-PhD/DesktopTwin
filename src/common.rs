@@ -379,6 +379,17 @@ pub struct InputId {
     pub epoch: u64,
     pub serial: u64,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LaunchId {
+    pub epoch: u64,
+    pub serial: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesktopSource {
+    pub epoch: u64,
+    pub session: u32,
+    pub revision: u64,
+}
 pub struct ListProgress {
     pub state: String,
     pub detail: String,
@@ -393,15 +404,15 @@ pub enum Event {
         Instant,
     ),
     Exit(String, Option<u32>),
-    Launched(u64, u32, u64, bool),
-    LaunchUpdate(u64, u64, u32, String),
+    Launched(LaunchId, u32, u64, bool),
+    LaunchUpdate(LaunchId, u32, String),
     ListProgress(u64, u64, usize, ListProgress),
     ListDispatched(u64, u64),
     Rate(u64, std::result::Result<(f64, f64), String>),
-    LaunchFailed(u64, String),
-    LaunchHint(u64, u32, Option<String>, bool),
-    DesktopOpen(u64, u32, String, String, String),
-    NeedsApproval(u64, String, String, u32),
+    LaunchFailed(LaunchId, String),
+    LaunchHint(DesktopSource, Option<String>, bool),
+    DesktopOpen(DesktopSource, String, String, String),
+    NeedsApproval(LaunchId, String, String, u32),
     Rdp(u64, i32, i32, i32),
     InputFailed(InputId, String),
     Logoff(u64, std::result::Result<(), String>),
