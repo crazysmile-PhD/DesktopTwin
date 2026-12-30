@@ -182,6 +182,7 @@ struct Visual {
     show_fps: bool,
     ready: bool,
     live: bool,
+    watch: bool,
     actions: Vec<(u32, String, bool)>,
     quick_paths: Vec<String>,
     pressed: Press,
@@ -800,10 +801,19 @@ pub fn update(
                 });
             }
         }
-        if v.quick_paths != s.launch.quick_targets || v.live != live {
+        let access_changed = v.live != live || v.watch != s.session.watch_mode;
+        if access_changed {
+            v.watch = s.session.watch_mode;
+            // A posted drop cannot authorize an action in a later control interval.
+            take_drop(h);
+        }
+        if access_changed || v.quick_paths != s.launch.quick_targets {
             v.quick_paths.clone_from(&s.launch.quick_targets);
             v.quick_revision = v.quick_revision.wrapping_add(1);
             v.hits.clear();
+        }
+        if access_changed || v.ready != ready {
+            v.pressed = Press::Up;
         }
         if v.actions != items {
             v.hits.clear();
@@ -840,15 +850,18 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 y: dpi(h, 300),
             }
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE if bar => {
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
             PAINT.with_borrow_mut(|v| v.pressed = Press::Up);
             return DefWindowProcW(h, msg, wp, lp);
         }
-        WM_LBUTTONDOWN if bar => {
-            let press = hit(true, lp);
-            PAINT.with_borrow_mut(|v| v.pressed.begin(press));
+        WM_LBUTTONDOWN => {
+            let press = hit(bar, lp);
             if press.is_some() {
                 SetCapture(h);
+            }
+            PAINT.with_borrow_mut(|v| v.pressed.begin(press));
+            if !bar && press.is_none() {
+                return DefWindowProcW(h, msg, wp, lp);
             }
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -857,14 +870,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
             if msg == WM_LBUTTONUP {
-                if bar {
-                    let confirmed = PAINT.with_borrow_mut(|v| v.pressed.release(button));
-                    if GetCapture() == h {
-                        ReleaseCapture();
-                    }
-                    if !confirmed {
-                        return 0;
-                    }
+                let confirmed = PAINT.with_borrow_mut(|v| v.pressed.release(button));
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                if !confirmed {
+                    return 0;
                 }
                 if let Some(button) = button {
                     let revision = if shortcut(button.id) {
@@ -1762,6 +1773,55 @@ mod tests {
         assert_eq!(drops.take(h).as_deref(), Some("two"));
         assert!(drops.take(h).is_none());
         assert!(!drops.current(drops.revision));
+    }
+    #[test]
+    #[ignore = "Drives the hidden Win32 window procedure without launching a command"]
+    fn host_buttons_and_queued_actions_cannot_outlive_their_press_or_control_interval() -> Result<()>
+    {
+        unsafe {
+            let (h, bar) = create()?;
+            PAINT.with_borrow_mut(|v| {
+                v.ready = true;
+                v.live = false;
+                v.start = rect4(1, 1, 32, 32);
+                v.copy = rect4(40, 1, 32, 32);
+            });
+            let at = 2 | (2 << 16);
+            let next = || {
+                let mut m = MSG::default();
+                (PeekMessageW(&mut m, h, ACTION, ACTION, PM_REMOVE) != 0).then_some(m.wParam as u32)
+            };
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            assert_eq!(next(), None);
+            SendMessageW(h, WM_LBUTTONDOWN, 0, at);
+            SendMessageW(h, WM_CANCELMODE, 0, 0);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            assert_eq!(next(), None);
+            SendMessageW(h, WM_LBUTTONDOWN, 0, at);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+            assert_eq!(next(), Some(START));
+            assert_eq!(next(), None);
+
+            let mut cfg = Settings::default();
+            cfg.session.watch_mode = false;
+            cfg.launch.quick_targets = vec![r"C:\Apps\A.exe".into()];
+            update(h, bar, &cfg, true, false, false, String::new());
+            let before = PAINT.with_borrow(|v| v.quick_revision);
+            let drop = DROPPED.with_borrow_mut(|d| {
+                d.offer(h, "old.exe".into(), |_| true);
+                d.revision
+            });
+            for watch in [true, false] {
+                cfg.session.watch_mode = watch;
+                update(h, bar, &cfg, true, false, false, String::new());
+            }
+            assert!(!action_current(QUICK_FIRST, before));
+            assert!(!action_current(DROP_EXE, drop));
+            assert!(take_drop(h).is_none());
+            yes(DestroyWindow(h))?;
+        }
+        Ok(())
     }
     #[test]
     fn a_quick_launch_never_retargets_a_pending_click() {
