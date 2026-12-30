@@ -206,9 +206,10 @@ fn find_at_level(file: &str, expected: (bool, u32)) -> Result<Option<Match>> {
     Ok(found)
 }
 
-pub fn visible_for_file(file: &str) -> Option<u32> {
+pub fn visible_for_file(file: &str) -> Option<(u32, u64)> {
     let app = find(file).ok()??;
-    (state(app.window) == State::Visible && app.current()).then_some(app.id)
+    let created = app.process.creation().ok()?;
+    (state(app.window) == State::Visible && app.current()).then_some((app.id, created))
 }
 
 fn bring_onscreen(h: HWND) -> Result<()> {
@@ -469,7 +470,7 @@ mod tests {
             assert_eq!(inspect(pid(), created), "waiting");
             SetWindowLongW(h, GWL_EXSTYLE, 0);
             assert!(matches!(inspect(pid(), created), "background" | "visible"));
-            assert_eq!(visible_for_file(&file), Some(pid()));
+            assert_eq!(visible_for_file(&file), Some((pid(), created)));
             let (admin, integrity) = level(&p)?;
             assert!(find_at_level(&file, (!admin, integrity))?.is_none());
             assert!(find_at_level(&file, (admin, integrity + 1))?.is_none());

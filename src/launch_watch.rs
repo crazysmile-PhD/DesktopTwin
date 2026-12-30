@@ -460,7 +460,9 @@ mod tests {
         admin: bool,
         elapsed: Duration,
     ) -> (&'static str, bool) {
-        let (state, done) = core.sample(visible, exited, admin, elapsed).parts();
+        let (state, done) = core
+            .sample(visible.map(|pid| (pid, 42)), exited, admin, elapsed)
+            .parts();
         (state.as_str(), done)
     }
     #[test]
@@ -587,8 +589,14 @@ mod tests {
         let waiting = ("hypWaiting", false);
         assert_eq!(check(None, false, false, 2500), waiting);
         assert_eq!(check(None, true, false, 2500), ("hypAdmin", true));
+        let mut window = Core::default();
+        let mut check =
+            |pid, exited, admin, t| hyp_feedback(&mut window, pid, exited, admin, ms(t));
         assert_eq!(check(Some(3), true, false, 2500), waiting);
         assert_eq!(check(Some(3), true, false, 3000), ("hypWindow", true));
+        let mut expired = Core::default();
+        let mut check =
+            |pid, exited, admin, t| hyp_feedback(&mut expired, pid, exited, admin, ms(t));
         assert_eq!(check(None, true, true, 3500), waiting);
         assert_eq!(check(None, true, true, 30000), ("hypUnknown", true));
     }
@@ -607,6 +615,8 @@ mod tests {
             assert_eq!(check(pid, t), ("hypWaiting", false));
         }
         assert_eq!(check(Some(7), 1250), ("hypWindow", true));
+        let mut late = Core::default();
+        let mut check = |pid, t| hyp_feedback(&mut late, pid, true, true, ms(t));
         assert_eq!(check(Some(9), 29750), ("hypWaiting", false));
         assert_eq!(check(Some(9), 30000), ("hypUnknown", true));
     }

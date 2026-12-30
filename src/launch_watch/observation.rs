@@ -74,38 +74,44 @@ pub(super) enum Core {
     #[default]
     Missing,
     Candidate {
-        pid: u32,
+        process: (u32, u64),
         since: Duration,
     },
+    Finished(LaunchState),
 }
 impl Core {
     pub fn sample(
         &mut self,
-        visible: Option<u32>,
+        visible: Option<(u32, u64)>,
         exited: bool,
         admin: bool,
         elapsed: Duration,
     ) -> Report {
+        if let Self::Finished(result) = *self {
+            return Done(result);
+        }
         match visible {
-            Some(id) if matches!(*self, Self::Candidate{pid,..} if pid==id) => {}
-            Some(pid) => {
+            Some(id) if matches!(*self, Self::Candidate{process,..} if process==id) => {}
+            Some(process) => {
                 *self = Self::Candidate {
-                    pid,
+                    process,
                     since: elapsed,
                 }
             }
             None => *self = Self::Missing,
         }
-        match *self {
+        let result = match *self {
             Self::Candidate { since, .. }
                 if elapsed.min(WINDOW_TIMEOUT).saturating_sub(since) >= ms(500) =>
             {
-                Done(HypWindow)
+                HypWindow
             }
-            Self::Missing if exited && !admin && elapsed >= ms(1500) => Done(HypAdmin),
-            _ if elapsed >= WINDOW_TIMEOUT => Done(HypUnknown),
-            _ => Observing(HypWaiting),
-        }
+            Self::Missing if exited && !admin && elapsed >= ms(1500) => HypAdmin,
+            _ if elapsed >= WINDOW_TIMEOUT => HypUnknown,
+            _ => return Observing(HypWaiting),
+        };
+        *self = Self::Finished(result);
+        Done(result)
     }
 }
 
@@ -187,6 +193,27 @@ mod tests {
         assert!(!button.showing());
     }
     #[test]
+    fn the_same_pid_with_a_different_creation_time_resets_core_stability() {
+        let mut core = Core::default();
+        for (created, elapsed) in [(11, 0), (12, 490), (12, 500), (12, 989)] {
+            assert_eq!(
+                core.sample(Some((5, created)), false, true, ms(elapsed)),
+                Observing(HypWaiting)
+            );
+        }
+        assert_eq!(
+            core.sample(Some((5, 12)), false, true, ms(990)),
+            Done(HypWindow)
+        );
+        assert_eq!(core.sample(None, true, false, ms(4000)), Done(HypWindow));
+        let mut missing = Core::default();
+        assert_eq!(missing.sample(None, true, false, ms(1500)), Done(HypAdmin));
+        assert_eq!(
+            missing.sample(Some((5, 12)), false, true, ms(2000)),
+            Done(HypAdmin)
+        );
+    }
+    #[test]
     fn the_core_must_stabilize_before_the_original_deadline() {
         let mut core = Core::default();
         assert_eq!(
@@ -194,16 +221,17 @@ mod tests {
             Observing(HypWaiting)
         );
         assert_eq!(core.sample(None, true, false, ms(1500)), Done(HypAdmin));
+        let mut core = Core::default();
         assert_eq!(
-            core.sample(Some(5), true, false, ms(29500)),
+            core.sample(Some((5, 12)), true, false, ms(29500)),
             Observing(HypWaiting)
         );
         assert_eq!(
-            core.sample(Some(5), true, false, ms(30001)),
+            core.sample(Some((5, 12)), true, false, ms(30001)),
             Done(HypWindow)
         );
         assert_eq!(
-            core.sample(Some(6), true, false, ms(30002)),
+            Core::default().sample(Some((6, 13)), true, false, ms(30002)),
             Done(HypUnknown)
         );
     }
