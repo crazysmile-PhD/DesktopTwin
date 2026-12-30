@@ -895,10 +895,18 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
         WM_EXITSIZEMOVE if !bar => {
             resize_now(h);
             PostMessageW(h, LAYOUT, 0, 0);
-            crate::timers::set(h, crate::timers::Timer::Position, 380);
+            crate::timers::set(
+                h,
+                crate::timers::Timer::Position,
+                crate::settings::POSITION_DELAY,
+            );
         }
         WM_MOVE if !bar => {
-            crate::timers::set(h, crate::timers::Timer::Position, 380);
+            crate::timers::set(
+                h,
+                crate::timers::Timer::Position,
+                crate::settings::POSITION_DELAY,
+            );
         }
         WM_DROPFILES => {
             let drop = wp as HDROP;

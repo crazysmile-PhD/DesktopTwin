@@ -10,7 +10,7 @@ use crate::{
     input::{Input, Packet, RelativeInput},
     launch_watch::{Admission, Approval, Badge, LastLaunch},
     rdp::Rdp,
-    settings::{Position, Session, Settings, tr},
+    settings::{Persistence, Position, Session, Settings, tr},
     timers::{self, Timer},
     ui::{self, *},
     window::{Frame, Interaction, Request, Visibility},
@@ -38,7 +38,7 @@ struct App {
     status: String,
     frame: Frame,
     interaction: Interaction,
-    dirty: bool,
+    persistence: Persistence,
     process: Process,
     dispatch: Dispatch,
     last_launch: LastLaunch,
@@ -57,19 +57,16 @@ impl App {
         timers::set(self.h, timer, delay)
     }
     fn mark(&mut self) {
-        // Protected settings are read-only for this entire run. Retrying on
-        // every window move or again on exit would only repeat the warning.
-        if !self.role.agent() && !self.cfg.protected {
-            self.dirty = true;
-            self.timer(Timer::Save, 800)
+        if let Some(delay) = self
+            .persistence
+            .mark(!self.role.agent() && !self.cfg.protected())
+        {
+            self.timer(Timer::Save, delay)
         }
     }
     fn save(&mut self) -> Result<()> {
-        if self.dirty {
-            self.cfg.save()?;
-            self.dirty = false
-        }
-        Ok(())
+        self.timer(Timer::Save, 0);
+        self.persistence.flush(|| self.cfg.save())
     }
     fn position(&mut self) {
         let Frame::Windowed(mode) = self.frame else {
@@ -465,7 +462,8 @@ impl App {
                 next.launch.launch_list = LaunchList::Saved(items.to_vec());
                 next.save()?;
                 self.cfg = next;
-                self.dirty = false;
+                self.persistence = Persistence::Clean;
+                self.timer(Timer::Save, 0);
                 self.refresh();
             }
             Ok(())
@@ -1183,7 +1181,7 @@ impl App {
         let mut state = json!({
             "processId":pid(), "status":status, "error":self.error, "sessionId":id,
             "connected":connected, "loggedIn":logged, "watchMode":self.watch_mode(),
-            "settingsProtected":self.cfg.protected, "receiverReady":ready,
+            "settingsProtected":self.cfg.protected(), "receiverReady":ready,
             "launch":self.last_launch.snapshot()
         });
         if self.role.agent() {
@@ -1953,7 +1951,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             snapshot: Snapshot::Unread,
             error: None,
             status: tr("Main.Status.NotStarted"),
-            dirty: false,
+            persistence: Persistence::Clean,
             process: Process::Running,
             dispatch: Dispatch::Idle,
             last_launch: LastLaunch::default(),
@@ -1973,7 +1971,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             tray(h, NIM_ADD);
             ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
-            if a.cfg.protected {
+            if a.cfg.protected() {
                 let path = data().join("settings.json");
                 info(
                     h,

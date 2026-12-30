@@ -250,6 +250,59 @@ fn protect(buf: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         Ok(bytes)
     }
 }
+const VERSION: u32 = 2;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Origin {
+    #[default]
+    New,
+    Migrated,
+    Current,
+    Future,
+    Corrupt,
+    Unreadable,
+}
+impl Origin {
+    fn version(v: u32) -> Self {
+        match v.cmp(&VERSION) {
+            std::cmp::Ordering::Less => Self::Migrated,
+            std::cmp::Ordering::Equal => Self::Current,
+            std::cmp::Ordering::Greater => Self::Future,
+        }
+    }
+    fn protected(self) -> bool {
+        matches!(self, Self::Future | Self::Corrupt | Self::Unreadable)
+    }
+}
+
+/// Position sampling and file persistence have distinct debounce intervals.
+/// A failed write stays pending without scheduling a retry loop.
+pub const POSITION_DELAY: u32 = 380;
+#[derive(Debug, Default, Eq, PartialEq)]
+pub enum Persistence {
+    #[default]
+    Clean,
+    Scheduled,
+    RetryPending,
+}
+impl Persistence {
+    pub fn mark(&mut self, writable: bool) -> Option<u32> {
+        if !writable {
+            return None;
+        }
+        *self = Self::Scheduled;
+        Some(800)
+    }
+    pub fn flush(&mut self, save: impl FnOnce() -> Result<()>) -> Result<()> {
+        if *self == Self::Clean {
+            return Ok(());
+        }
+        *self = Self::RetryPending;
+        save()?;
+        *self = Self::Clean;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
@@ -262,24 +315,32 @@ pub struct Settings {
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Json>,
     #[serde(skip)]
-    pub protected: bool,
+    origin: Origin,
 }
 impl Settings {
     pub fn load() -> Self {
         let file = data().join("settings.json");
-        match fs::read_to_string(file) {
-            Ok(s) => Self::decode(&s).unwrap_or_else(|e| {
-                log(format!("设置保护 {e}"));
-                Self {
-                    protected: true,
-                    ..Default::default()
+        Self::from_read(fs::read_to_string(file))
+    }
+    pub fn protected(&self) -> bool {
+        self.origin.protected() || self.settings_version > VERSION
+    }
+    fn from_read(input: io::Result<String>) -> Self {
+        let origin = match input {
+            Ok(s) => match Self::decode(&s) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    log(format!("设置保护 {e}"));
+                    Origin::Corrupt
                 }
-            }),
-            Err(e) => Self {
-                settings_version: 2,
-                protected: e.kind() != io::ErrorKind::NotFound,
-                ..Default::default()
             },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Origin::New,
+            Err(_) => Origin::Unreadable,
+        };
+        Self {
+            origin,
+            settings_version: VERSION,
+            ..Default::default()
         }
     }
     pub fn decode(s: &str) -> Result<Self> {
@@ -301,14 +362,14 @@ impl Settings {
             }
         }
         let mut c: Self = serde_json::from_value(v)?;
-        if c.settings_version < 2 || smart {
+        c.origin = Origin::version(c.settings_version);
+        if c.origin == Origin::Migrated || smart {
             c.session.smart_sizing = true
         }
-        if c.settings_version < 2 {
-            c.window.small_window_mode = false
+        if c.origin == Origin::Migrated {
+            c.window.small_window_mode = false;
+            c.settings_version = VERSION;
         }
-        c.protected = c.settings_version > 2;
-        c.settings_version = c.settings_version.max(2);
         if !Session::valid(c.session.size()) {
             c.session.desktop_width = 1920;
             c.session.desktop_height = 1080
@@ -329,22 +390,26 @@ impl Settings {
         Ok(c)
     }
     pub fn save(&self) -> Result<()> {
-        ensure!(!self.protected, "设置文件已损坏或版本较新，保留原文件。");
-        let dir = data();
-        fs::create_dir_all(&dir)?;
+        self.save_to(&data())
+    }
+    fn save_to(&self, dir: &Path) -> Result<()> {
+        ensure!(!self.protected(), "设置文件已损坏或版本较新，保留原文件。");
+        fs::create_dir_all(dir)?;
         let dst = dir.join("settings.json");
         let tmp = dir.join(format!("{}.tmp", nonce()));
         let mut f = fs::File::create_new(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(self)?)?;
-        f.sync_all()?;
-        drop(f);
-        let res = unsafe {
-            yes(MoveFileExW(
-                w(tmp.to_string_lossy()).as_ptr(),
-                w(dst.to_string_lossy()).as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            ))
-        };
+        let res = (|| -> Result<()> {
+            f.write_all(&serde_json::to_vec_pretty(self)?)?;
+            f.sync_all()?;
+            drop(f);
+            unsafe {
+                yes(MoveFileExW(
+                    w(tmp.to_string_lossy()).as_ptr(),
+                    w(dst.to_string_lossy()).as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                ))
+            }
+        })();
         if res.is_err() {
             let _ = fs::remove_file(tmp);
         }
@@ -558,7 +623,7 @@ mod compatibility_tests {
         let mut doc = json!({"Session":{"AudioMuted":true},"Launch":{
             "TargetPath":"C:\\Game.exe","RunAsAdministrator":true,"LaunchList":entries}});
         let cfg = Settings::decode(&doc.to_string())?;
-        assert!(!cfg.protected && cfg.session.audio_muted);
+        assert!(!cfg.protected() && cfg.session.audio_muted);
         let rows = cfg.launch.items();
         assert_eq!(rows.len(), LIST_LIMIT);
         assert_eq!(rows[0], item(r"C:\First.LnK", false));
@@ -618,9 +683,70 @@ mod compatibility_tests {
             r#"{"Launch":{"RecentTargets":null}}"#,
         ] {
             let settings = Settings::decode(doc).unwrap();
-            assert!(!settings.protected && settings.launch.recent_targets.is_empty());
+            assert!(!settings.protected() && settings.launch.recent_targets.is_empty());
             assert_eq!(settings.session.size(), Session::default().size());
         }
+    }
+    #[test]
+    fn missing_corrupt_and_future_documents_cannot_be_confused() {
+        for (input, origin, protected) in [
+            (Err(io::ErrorKind::NotFound.into()), Origin::New, false),
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                Origin::Unreadable,
+                true,
+            ),
+            (Ok("[]".to_owned()), Origin::Corrupt, true),
+            (Ok("{}".to_owned()), Origin::Migrated, false),
+            (
+                Ok(r#"{"SettingsVersion":2}"#.into()),
+                Origin::Current,
+                false,
+            ),
+            (Ok(r#"{"SettingsVersion":8}"#.into()), Origin::Future, true),
+        ] {
+            let cfg = Settings::from_read(input);
+            assert_eq!(cfg.origin, origin);
+            assert_eq!(cfg.protected(), protected);
+            assert!(cfg.settings_version >= VERSION);
+            assert!(serde_json::to_value(&cfg).unwrap().get("Origin").is_none());
+        }
+    }
+    #[test]
+    fn unsuccessful_flush_remains_pending_until_the_next_explicit_attempt() -> Result<()> {
+        let mut p = Persistence::default();
+        assert_eq!(POSITION_DELAY, 380);
+        assert_eq!(p.mark(false), None);
+        p.flush(|| panic!())?;
+        assert_eq!(p.mark(true), Some(800));
+        assert!(p.flush(|| bail!("full")).is_err());
+        assert_eq!(p, Persistence::RetryPending);
+        p.flush(|| Ok(()))?;
+        assert_eq!(p, Persistence::Clean);
+        assert_eq!(p.mark(true), Some(800));
+        assert_eq!(p.mark(true), Some(800));
+        Ok(())
+    }
+    #[test]
+    fn atomic_save_preserves_the_destination_and_removes_failed_temporary_files() -> Result<()> {
+        let dir = data().join(nonce());
+        let dst = dir.join("settings.json");
+        let mut cfg = Settings::decode("{}")?;
+        cfg.save_to(&dir)?;
+        cfg.session.desktop_width = 1600;
+        cfg.save_to(&dir)?;
+        let prior = fs::read_to_string(&dst)?;
+        assert_eq!(Settings::decode(&prior)?.session.desktop_width, 1600);
+        let future = Settings::decode(r#"{"SettingsVersion":9}"#)?;
+        assert!(future.save_to(&dir).is_err());
+        assert_eq!(fs::read_to_string(&dst)?, prior);
+        fs::remove_file(&dst)?;
+        fs::create_dir(&dst)?;
+        assert!(cfg.save_to(&dir).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_dir(dst)?;
+        fs::remove_dir(dir)?;
+        Ok(())
     }
     #[test]
     fn rejects_incompatible_documents_without_writing() {
@@ -628,7 +754,7 @@ mod compatibility_tests {
             assert!(Settings::decode(s).is_err());
         }
         let v = Settings::decode(r#"{"SettingsVersion":3,"FutureFields":{"list":[1]}}"#).unwrap();
-        assert!(v.protected);
+        assert!(v.protected());
         assert_eq!(v.extra["FutureFields"]["list"][0], 1);
         assert!(v.save().is_err());
     }
