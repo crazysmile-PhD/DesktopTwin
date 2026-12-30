@@ -92,25 +92,45 @@ impl LaunchItem {
         // valid_item rejects control and bidi characters but also accepts bare desktop names.
         Path::new(source).is_absolute() && crate::protocol::valid_item(source)
     }
+}
 
-    fn decode_list(value: Json) -> Option<Vec<Self>> {
+// Missing/null may seed from the old target. An intentionally empty or
+// damaged list is still configured and must never re-enable that target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum LaunchList {
+    #[default]
+    Unconfigured,
+    Saved(Vec<LaunchItem>),
+}
+impl LaunchList {
+    fn unconfigured(&self) -> bool {
+        matches!(self, Self::Unconfigured)
+    }
+    pub fn contains_exactly(&self, items: &[LaunchItem]) -> bool {
+        matches!(self,Self::Saved(previous) if previous==items)
+    }
+}
+impl<'de> Deserialize<'de> for LaunchList {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let value = Json::deserialize(d)?;
         let entries = match value {
-            Json::Null => return None,
+            Json::Null => return Ok(Self::Unconfigured),
             Json::Array(entries) => entries,
             // A damaged list must not silently select the legacy target again.
-            _ => return Some(Vec::new()),
+            _ => return Ok(Self::Saved(Vec::new())),
         };
         let mut seen = std::collections::HashSet::new();
         let items = entries
             .into_iter()
             .filter(Json::is_object)
-            .filter_map(|entry| serde_json::from_value::<Self>(entry).ok())
+            .filter_map(|entry| serde_json::from_value::<LaunchItem>(entry).ok())
             .filter(|item| {
-                Self::valid_source(&item.source) && seen.insert(item.source.to_lowercase())
+                LaunchItem::valid_source(&item.source) && seen.insert(item.source.to_lowercase())
             })
             .take(LIST_LIMIT)
             .collect();
-        Some(items)
+        Ok(Self::Saved(items))
     }
 }
 
@@ -124,8 +144,8 @@ pub struct Launch {
     pub elevated_auto_launch_consent: Option<String>,
     pub recent_targets: Vec<String>,
     pub quick_targets: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub launch_list: Option<Vec<LaunchItem>>,
+    #[serde(skip_serializing_if = "LaunchList::unconfigured")]
+    pub launch_list: LaunchList,
 }
 impl Default for Launch {
     fn default() -> Self {
@@ -137,14 +157,14 @@ impl Default for Launch {
             elevated_auto_launch_consent: None,
             recent_targets: vec![],
             quick_targets: vec![],
-            launch_list: None,
+            launch_list: LaunchList::Unconfigured,
         }
     }
 }
 impl Launch {
     // Manual selections never inherit arguments or automatic launch authorization.
     pub fn items(&self) -> Vec<LaunchItem> {
-        if let Some(items) = &self.launch_list {
+        if let LaunchList::Saved(items) = &self.launch_list {
             return items.clone();
         }
         if self.run_as_administrator
@@ -280,9 +300,7 @@ impl Settings {
                 a.retain(Json::is_string)
             }
         }
-        let list = v["Launch"]["LaunchList"].take();
         let mut c: Self = serde_json::from_value(v)?;
-        c.launch.launch_list = LaunchItem::decode_list(list);
         if c.settings_version < 2 || smart {
             c.session.smart_sizing = true
         }
@@ -395,7 +413,7 @@ mod tests {
         assert!(v.session.smart_sizing && !v.window.small_window_mode);
         assert_eq!(v.session.size(), (1920, 1080));
         assert_eq!(v.launch.recent_targets.len(), 2);
-        assert!(v.launch.launch_list.is_none() && v.launch.items().is_empty());
+        assert!(v.launch.launch_list.unconfigured() && v.launch.items().is_empty());
         assert_eq!(
             serde_json::to_value(v).unwrap()["Automation"]["Secret"],
             "unchanged"
@@ -439,6 +457,29 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn null_and_damaged_lists_have_distinct_serialization_and_initial_selection() -> Result<()> {
+        for value in [
+            Json::Null,
+            json!(false),
+            json!({}),
+            json!([]),
+            json!([false]),
+        ] {
+            let source = json!({"Launch":{"TargetPath":r"C:\old.exe","RunAsAdministrator":true,"LaunchList":value}});
+            let launch = Settings::decode(&source.to_string())?.launch;
+            let encoded = serde_json::to_value(&launch)?;
+            if value.is_null() {
+                assert_eq!(launch.items(), [item(r"C:\old.exe", true)]);
+                assert!(encoded.get("LaunchList").is_none());
+                assert!(!launch.launch_list.contains_exactly(&[]));
+            } else {
+                assert_eq!(encoded["LaunchList"], json!([]));
+                assert!(launch.launch_list.contains_exactly(&[]) && launch.items().is_empty());
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn unconfigured_list_seeds_only_a_valid_administrator_target() -> Result<()> {
         let mut launch = Settings::decode(
             r#"{"Launch":{"RunAsAdministrator":true,
@@ -447,7 +488,7 @@ mod compatibility_tests {
         )?
         .launch;
         assert_eq!(launch.items(), [item(r"C:\Game.exe", true)]);
-        assert!(launch.launch_list.is_none() && !launch.auto_launch_on_connect);
+        assert!(launch.launch_list.unconfigured() && !launch.auto_launch_on_connect);
         launch.run_as_administrator = false;
         assert!(launch.items().is_empty());
         launch.run_as_administrator = true;
@@ -471,9 +512,9 @@ mod compatibility_tests {
         )?;
         assert!(cfg.launch.items().is_empty());
         for rows in [vec![], vec![item(r"D:\工具.LnK", false)]] {
-            cfg.launch.launch_list = Some(rows.clone());
+            cfg.launch.launch_list = LaunchList::Saved(rows.clone());
             let restored = Settings::decode(&serde_json::to_string(&cfg)?)?.launch;
-            assert!(restored.launch_list.is_some());
+            assert!(!restored.launch_list.unconfigured());
             assert_eq!(restored.items(), rows);
         }
         Ok(())
@@ -491,10 +532,10 @@ mod compatibility_tests {
             item(r"D:\遊戲 1.lnk", false),
             item(r"C:\Tools\App.EXE", true),
         ];
-        cfg.launch.launch_list = Some(rows.clone());
+        cfg.launch.launch_list = LaunchList::Saved(rows.clone());
         let mut restored = Settings::decode(&serde_json::to_string(&cfg)?)?.launch;
         assert_eq!(restored.items(), rows);
-        restored.launch_list = None;
+        restored.launch_list = LaunchList::Unconfigured;
         assert_eq!(serde_json::to_value(restored)?, before);
         Ok(())
     }

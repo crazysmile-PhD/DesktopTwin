@@ -455,7 +455,7 @@ impl App {
         )
     }
     fn show_launch_list(&mut self) -> Result<()> {
-        use crate::launch_list::{self, Choice};
+        use crate::{launch_list, settings::LaunchList};
         ensure!(!self.role.agent() && elevated(), "请在桌面分身窗口操作。");
         let session = self.require(true).ok();
         let can_run = session.is_some()
@@ -463,22 +463,20 @@ impl App {
             && !self.batch.as_ref().is_some_and(|b| b.pending());
         let result =
             self.dialog(|app| launch_list::show(app.h, app.cfg.launch.items(), can_run))?;
-        let (items, run) = match result {
-            Choice::Cancel => return Ok(()),
-            Choice::Save(list) => (list, false),
-            Choice::Run(list) => (list, true),
-        };
-        if self.cfg.launch.launch_list.as_ref() != Some(&items) {
-            let mut next = self.cfg.clone();
-            next.launch.launch_list = Some(items.clone());
-            next.save()?;
-            self.cfg = next;
-            self.dirty = false;
-            self.refresh();
-        }
-        if !run {
+        let Some(items) = result.commit(|items| {
+            if !self.cfg.launch.launch_list.contains_exactly(items) {
+                let mut next = self.cfg.clone();
+                next.launch.launch_list = LaunchList::Saved(items.to_vec());
+                next.save()?;
+                self.cfg = next;
+                self.dirty = false;
+                self.refresh();
+            }
+            Ok(())
+        })?
+        else {
             return Ok(());
-        }
+        };
         let id = self.require(true)?;
         ensure!(
             can_run && session == Some(id),
