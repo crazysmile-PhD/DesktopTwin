@@ -461,8 +461,20 @@ fn wmi(pid: u32, id: u32, name: &str) -> Result<String> {
     Ok(s)
 }
 #[derive(Default)]
+enum Schema {
+    #[default]
+    AwaitHeader,
+    Rows {
+        width: usize,
+        process: usize,
+        chain: usize,
+        time: usize,
+        kind: usize,
+    },
+}
+#[derive(Default)]
 struct Frames {
-    cols: Option<(usize, usize, usize, usize, usize)>,
+    schema: Schema,
     items: Vec<(i64, u64)>,
 }
 impl Frames {
@@ -471,29 +483,43 @@ impl Frames {
             return Ok(());
         }
         let v = ln.split(',').collect::<Vec<_>>();
-        if let Some((n, p, c, t, ty)) = self.cols {
-            let d = v.len().checked_sub(n).context("invalidTrace")?;
-            if v[d + p].parse::<u32>()? != pid || v[d + ty] != "Application" {
-                return Ok(());
+        match self.schema {
+            Schema::AwaitHeader => {
+                let col = |name: &str| v.iter().position(|x| *x == name).context("invalidTrace");
+                ensure!(v[0] == "Application");
+                self.schema = Schema::Rows {
+                    width: v.len(),
+                    process: col("ProcessID")?,
+                    chain: col("SwapChainAddress")?,
+                    time: col("TimeInQPC")?,
+                    kind: col("FrameType")?,
+                };
             }
-            let time = v[d + t].parse::<i64>()?;
-            let a = v[d + c];
-            ensure!(time > 0 && a.to_ascii_lowercase().starts_with("0x"));
-            let addr = u64::from_str_radix(&a[2..], 16)?;
-            ensure!(self.items.len() < 4_194_304, "traceOverflow");
-            self.items.push((time, addr))
-        } else {
-            let col = |name: &str| v.iter().position(|x| *x == name).context("invalidTrace");
-            ensure!(v[0] == "Application");
-            self.cols = Some((
-                v.len(),
-                col("ProcessID")?,
-                col("SwapChainAddress")?,
-                col("TimeInQPC")?,
-                col("FrameType")?,
-            ))
+            Schema::Rows {
+                width,
+                process,
+                chain,
+                time,
+                kind,
+            } => {
+                // The executable name can contain commas. Columns after it
+                // are indexed from the right-hand side of the record.
+                let extra = v.len().checked_sub(width).context("invalidTrace")?;
+                if v[extra + process].parse::<u32>()? != pid || v[extra + kind] != "Application" {
+                    return Ok(());
+                }
+                let stamp = v[extra + time].parse::<i64>()?;
+                let address = v[extra + chain];
+                ensure!(stamp > 0 && address.to_ascii_lowercase().starts_with("0x"));
+                let id = u64::from_str_radix(&address[2..], 16)?;
+                ensure!(self.items.len() < 4_194_304, "traceOverflow");
+                self.items.push((stamp, id));
+            }
         }
         Ok(())
+    }
+    fn complete(&self) -> bool {
+        matches!(self.schema, Schema::Rows { .. })
     }
     fn counts(&mut self, rows: &[Sample]) -> Vec<usize> {
         self.items.sort_unstable();
@@ -514,32 +540,112 @@ impl Frames {
         out
     }
 }
-fn trace_lost(input: impl BufRead) -> io::Result<bool> {
-    let mut lost = false;
-    for line in input.split(b'\n') {
-        let data = line?;
-        let s = String::from_utf8_lossy(&data);
-        lost |= [
+#[derive(Debug, Default, Eq, PartialEq)]
+enum Trace {
+    #[default]
+    Intact,
+    Lost,
+}
+impl Trace {
+    fn observe(&mut self, line: &str) {
+        if [
             "ETW buffers were lost",
             "ETW events were lost",
             "overflowed present events",
         ]
         .iter()
-        .any(|m| s.contains(m));
+        .any(|m| line.contains(m))
+        {
+            *self = Self::Lost;
+        }
     }
-    Ok(lost)
+}
+fn trace_lost(input: impl BufRead) -> io::Result<bool> {
+    let mut trace = Trace::default();
+    for line in input.split(b'\n') {
+        trace.observe(&String::from_utf8_lossy(&line?));
+    }
+    Ok(trace == Trace::Lost)
+}
+
+enum Identity {
+    Handle(Handle),
+    Created(String),
+}
+#[derive(Debug, Default, Eq, PartialEq)]
+enum Validity {
+    #[default]
+    Consistent,
+    Changed,
+}
+impl Validity {
+    fn observe(&mut self, same: bool) {
+        if !same {
+            *self = Self::Changed
+        }
+    }
+}
+#[derive(Debug, Eq, PartialEq)]
+enum Collection {
+    Waiting,
+    Ready,
+    Failed,
+    Timeout,
+}
+impl Collection {
+    fn poll(exit: Option<bool>, elapsed: Duration) -> Self {
+        match exit {
+            Some(true) => Self::Ready,
+            Some(false) => Self::Failed,
+            None if elapsed >= ms(10000) => Self::Timeout,
+            None => Self::Waiting,
+        }
+    }
+}
+struct Collector {
+    task: std::process::Child,
+    tool: PathBuf,
+    session: String,
+}
+impl Collector {
+    fn wait(&mut self) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let exit = self.task.try_wait()?.map(|s| s.success());
+            match Collection::poll(exit, start.elapsed()) {
+                Collection::Ready => return Ok(()),
+                Collection::Failed => bail!("PresentMon failed"),
+                Collection::Timeout => bail!("PresentMon timeout"),
+                Collection::Waiting => pause(40),
+            }
+        }
+    }
+}
+struct Readers {
+    frames: thread::JoinHandle<Result<Frames>>,
+    loss: thread::JoinHandle<io::Result<bool>>,
+}
+impl Readers {
+    fn finish(self, rows: &[Sample]) -> Result<Vec<usize>> {
+        let frames = self.frames.join();
+        let loss = self.loss.join();
+        let mut trace = frames.map_err(|_| anyhow!("trace reader"))??;
+        ensure!(
+            !loss.map_err(|_| anyhow!("traceUnavailable"))??,
+            "traceLost"
+        );
+        ensure!(trace.complete(), "missingTrace");
+        Ok(trace.counts(rows))
+    }
 }
 struct Game {
     pid: u32,
     id: u32,
     name: String,
-    alive: Option<Handle>,
-    created: String,
-    task: std::process::Child,
-    reader: Option<thread::JoinHandle<Result<Frames>>>,
-    lost: Option<thread::JoinHandle<io::Result<bool>>>,
-    tool: PathBuf,
-    session: String,
+    identity: Identity,
+    validity: Validity,
+    collector: Collector,
+    readers: Readers,
 }
 impl Game {
     fn start(id: u32, game: &str, req: u32, seconds: u32) -> Result<Self> {
@@ -556,11 +662,9 @@ impl Game {
         ensure!(!choices.is_empty(), "notFound");
         ensure!(choices.len() == 1, "ambiguous");
         let (pid, name) = choices.into_iter().next().unwrap();
-        let alive = Handle::process(pid).ok();
-        let created = if alive.is_none() {
-            wmi(pid, id, &name)?
-        } else {
-            String::new()
+        let identity = match Handle::process(pid) {
+            Ok(handle) => Identity::Handle(handle),
+            Err(_) => Identity::Created(wmi(pid, id, &name)?),
         };
         let tool = exe()
             .parent()
@@ -605,56 +709,45 @@ impl Game {
             pid,
             id,
             name,
-            alive,
-            created,
-            task,
-            reader: Some(reader),
-            lost: Some(lost),
-            tool,
-            session,
+            identity,
+            validity: Validity::default(),
+            collector: Collector {
+                task,
+                tool,
+                session,
+            },
+            readers: Readers {
+                frames: reader,
+                loss: lost,
+            },
         })
     }
-    fn valid(&self) -> bool {
-        self.alive.as_ref().is_none_or(Handle::alive)
-            && processes(self.id)
-                .ok()
-                .is_some_and(|m| m.get(&self.pid) == Some(&self.name))
+    fn observe(&mut self) {
+        let alive = match &self.identity {
+            Identity::Handle(h) => h.alive(),
+            Identity::Created(_) => true,
+        };
+        self.validity.observe(
+            alive
+                && processes(self.id)
+                    .ok()
+                    .is_some_and(|m| m.get(&self.pid) == Some(&self.name)),
+        );
     }
-    fn finish(&mut self, rows: &[Sample]) -> Result<Vec<usize>> {
-        ensure!(
-            self.valid()
-                && (self.alive.is_some() || wmi(self.pid, self.id, &self.name)? == self.created),
-            "gameChanged"
-        );
-        let start = Instant::now();
-        loop {
-            if let Some(exit) = self.task.try_wait()? {
-                ensure!(exit.success(), "PresentMon failed");
-                break;
-            }
-            ensure!(start.elapsed() < ms(10000), "PresentMon timeout");
-            pause(40)
+    fn finish(mut self, rows: &[Sample]) -> Result<Vec<usize>> {
+        self.observe();
+        ensure!(self.validity == Validity::Consistent, "gameChanged");
+        if let Identity::Created(original) = &self.identity {
+            ensure!(
+                &wmi(self.pid, self.id, &self.name)? == original,
+                "gameChanged"
+            );
         }
-        let mut trace = self
-            .reader
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| anyhow!("trace reader"))??;
-        ensure!(
-            !self
-                .lost
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| anyhow!("traceUnavailable"))??,
-            "traceLost"
-        );
-        ensure!(trace.cols.is_some(), "missingTrace");
-        Ok(trace.counts(rows))
+        self.collector.wait()?;
+        self.readers.finish(rows)
     }
 }
-impl Drop for Game {
+impl Drop for Collector {
     fn drop(&mut self) {
         if self.task.try_wait().ok().flatten().is_none() {
             let _ = run_hidden(&self.tool)
@@ -766,10 +859,9 @@ impl Opt {
             None
         };
         let pid = game.as_ref().map(|g| g.pid);
-        let mut valid = true;
         let rows = measure(id, self.seconds, || {
-            if let Some(g) = &game {
-                valid &= g.valid()
+            if let Some(g) = &mut game {
+                g.observe()
             }
             if self.process.is_empty() {
                 String::new()
@@ -777,10 +869,7 @@ impl Opt {
                 working(id, &self.process)
             }
         })?;
-        let counts = if !valid {
-            failure = "gameChanged".into();
-            vec![]
-        } else if let Some(g) = game.as_mut() {
+        let counts = if let Some(g) = game {
             g.finish(&rows).unwrap_or_else(|e| {
                 failure = e.to_string();
                 vec![]
@@ -1052,6 +1141,72 @@ mod tests {
         history.reset();
         assert_ne!(serial, history.serial);
         assert!(history.detail().contains("等待"));
+    }
+    #[test]
+    fn collector_requires_an_unbroken_identity_and_a_successful_exit() {
+        let mut valid = Validity::default();
+        for same in [true, false, true] {
+            valid.observe(same)
+        }
+        assert_eq!(valid, Validity::Changed);
+        assert_eq!(Collection::poll(None, ms(9999)), Collection::Waiting);
+        assert_eq!(Collection::poll(None, ms(10000)), Collection::Timeout);
+        assert_eq!(Collection::poll(Some(false), ms(10000)), Collection::Failed);
+        assert_eq!(Collection::poll(Some(true), ms(10000)), Collection::Ready);
+    }
+    #[test]
+    fn trace_and_loss_readers_are_joined_together_and_reject_incomplete_data() {
+        let readers = |header, lost| Readers {
+            frames: thread::spawn(move || {
+                let mut f = Frames::default();
+                if header {
+                    f.ingest(
+                        "Application,ProcessID,TimeInQPC,SwapChainAddress,FrameType",
+                        7,
+                    )?;
+                }
+                Ok(f)
+            }),
+            loss: thread::spawn(move || Ok(lost)),
+        };
+        assert_eq!(
+            readers(false, false).finish(&[]).unwrap_err().to_string(),
+            "missingTrace"
+        );
+        assert_eq!(
+            readers(true, true).finish(&[]).unwrap_err().to_string(),
+            "traceLost"
+        );
+        assert!(readers(true, false).finish(&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn frame_parser_filters_process_and_frame_kind_and_rejects_short_rows() -> Result<()> {
+        let mut f = Frames::default();
+        f.ingest("", 7)?;
+        assert!(!f.complete());
+        assert!(f.ingest("bad", 7).is_err());
+        assert!(!f.complete());
+        f.ingest(
+            "Application,ProcessID,TimeInQPC,SwapChainAddress,FrameType",
+            7,
+        )?;
+        assert!(f.ingest("short,7", 7).is_err());
+        assert!(f.ingest("a,7,0,0x1,Application", 7).is_err());
+        f.ingest("a,8,9,0x1,Application", 7)?;
+        f.ingest("a,7,9,0x1,Repeated", 7)?;
+        f.ingest("a,b,7,9,0x1,Application", 7)?;
+        assert_eq!(f.items, [(9, 1)]);
+        for warning in [
+            "ETW events were lost",
+            "ETW buffers were lost",
+            "overflowed present events",
+        ] {
+            let mut trace = Trace::default();
+            trace.observe(warning);
+            trace.observe("OK");
+            assert_eq!(trace, Trace::Lost);
+        }
+        Ok(())
     }
     #[test]
     fn etw_reports_loss() {
