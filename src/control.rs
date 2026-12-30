@@ -3,6 +3,8 @@
 //! that permit on every write. A single launch belongs to the connection,
 //! while unsolicited desktop notifications belong to one control interval.
 use crate::{bridge, common::*};
+mod agent;
+pub use agent::{Receiver, Snapshot};
 
 /// Keep the mutex and the ID to which it applies in the same state.
 /// A failed owner may still report the last ID but has no logoff authority.

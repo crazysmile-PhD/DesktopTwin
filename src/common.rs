@@ -396,6 +396,21 @@ pub struct ListProgress {
     pub reused: bool,
     pub pending: bool,
 }
+#[derive(Debug, Eq, PartialEq)]
+pub struct ExitIntent {
+    pub token: String,
+    pub session: Option<u32>,
+    pub logoff: bool,
+}
+impl ExitIntent {
+    pub fn from_request(q: &Json, session: Option<u32>) -> Self {
+        Self {
+            token: fstr(q, "exittoken"),
+            session,
+            logoff: q["logoff"] == true,
+        }
+    }
+}
 pub enum Event {
     Timer(usize),
     Reply(
@@ -403,7 +418,7 @@ pub enum Event {
         mpsc::SyncSender<std::result::Result<Json, String>>,
         Instant,
     ),
-    Exit(String, Option<u32>),
+    Exit(ExitIntent),
     Launched(LaunchId, u32, u64, bool),
     LaunchUpdate(LaunchId, u32, String),
     ListProgress(u64, u64, usize, ListProgress),

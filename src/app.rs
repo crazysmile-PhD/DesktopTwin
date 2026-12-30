@@ -5,7 +5,7 @@ use crate::lifecycle::{
 use crate::{
     agent, bridge,
     common::*,
-    control::{Control, Dispatch},
+    control::{Control, Dispatch, Receiver, Snapshot},
     fps, guard,
     input::{Input, Packet, RelativeInput},
     launch_watch::{LastLaunch, displayed},
@@ -30,10 +30,9 @@ struct App {
     auto: AutoStart,
     work: Generation,
     guard: Option<guard::Guard>,
-    agent_peer: Arc<Mutex<Option<bridge::Peer>>>,
+    agent_peer: Receiver,
     input: RelativeInput,
-    token: String,
-    reported: Option<u32>,
+    snapshot: Snapshot,
     error: Option<String>,
     status: String,
     full: bool,
@@ -230,7 +229,7 @@ impl App {
         self.meter.reset();
         self.release();
         self.input = RelativeInput::Disabled;
-        self.agent_peer = Arc::new(Mutex::new(None));
+        self.agent_peer = Receiver::default();
         self.dispatch = Dispatch::Idle;
         self.last_launch = LastLaunch::default();
         self.timer(Timer::Launch, 0);
@@ -238,7 +237,7 @@ impl App {
             ui::update_launch(self.bar, String::new());
         }
         self.guard.take();
-        self.token.clear();
+        self.snapshot = Snapshot::Unread;
         self.timer(Timer::Connection, 0)
     }
     fn fail(&mut self, s: String) {
@@ -386,7 +385,7 @@ impl App {
         self.control.login(id)?;
         self.phase = Phase::Live;
         self.error = None;
-        self.token.clear();
+        self.snapshot = Snapshot::Unread;
         self.apply_control();
         self.layout();
         if self.focus() && !self.cfg.session.watch_mode {
@@ -1171,15 +1170,11 @@ impl App {
 
     fn state(&mut self) -> Result<Json> {
         let id = child()?;
-        if self.reported != id || self.token.is_empty() {
-            self.reported = id;
-            self.token = nonce()
-        }
         let connected = if self.control.attached() {
             let live = self.control.observe_attachment(id, bridge::session_active);
             if !live && self.phase == Phase::Live {
                 self.work.cancel();
-                self.agent_peer = Arc::new(Mutex::new(None));
+                self.agent_peer = Receiver::default();
                 self.phase = self.phase.fail();
                 self.error = Some("分身已断开，请重新接入。".into());
             }
@@ -1192,11 +1187,7 @@ impl App {
             && id == self.control.session()
             && connected == 1;
         let status = self.phase.public(logged);
-        let ready = self
-            .agent_peer
-            .try_lock()
-            .ok()
-            .is_some_and(|p| p.as_ref().is_some_and(|p| p.process.alive()));
+        let ready = self.agent_peer.ready(id);
         let mut state = json!({
             "processId":pid(), "status":status, "error":self.error, "sessionId":id,
             "connected":connected, "loggedIn":logged, "watchMode":self.watch_mode(),
@@ -1206,7 +1197,7 @@ impl App {
         if self.role.agent() {
             state["attached"] = json!(self.control.attached());
             state["canLogoff"] = json!(self.control.can_logoff(id));
-            state["exitToken"] = json!(self.token);
+            state["exitToken"] = json!(self.snapshot.observe(id));
             return Ok(state);
         }
         let f = unsafe { GetFocus() };
@@ -1262,13 +1253,13 @@ impl App {
                 let id = child()?.context("No active child desktop")?;
                 ensure!(bridge::session_active(id), "Child desktop is disconnected");
                 ensure!(
-                    id != session(pid())? && Some(id) == self.reported,
+                    id != session(pid())? && self.snapshot.saw(id),
                     "Read state before attaching"
                 );
                 self.control.attach(id)?;
                 self.phase = Phase::Live;
                 self.work.start();
-                self.token.clear();
+                self.snapshot = Snapshot::Unread;
                 return self.state().map(Some);
             }
             "inspect_item" | "open_item" if self.role.agent() => {
@@ -1321,10 +1312,10 @@ impl App {
             "exit" if self.role.agent() => {
                 let id = child()?;
                 ensure!(
-                    !self.token.is_empty()
-                        && q["exittoken"] == self.token
-                        && self.reported == id
-                        && self.control.can_logoff(id) == (q["logoff"] == true),
+                    self.snapshot.accepts(
+                        &ExitIntent::from_request(&q, id),
+                        self.control.can_logoff(id)
+                    ),
                     "Read state and confirm the current session before exit."
                 );
                 return Ok(Some(
@@ -1359,40 +1350,7 @@ impl App {
                 let cell = self.agent_peer.clone();
                 let active = self.work.active().context("No active connection")?;
                 thread::spawn(move || {
-                    let r = (|| -> Result<Json> {
-                        let mut connection = cell.lock().unwrap();
-                        if !connection
-                            .as_ref()
-                            .is_some_and(|p| p.process.alive() && p.session == id)
-                        {
-                            *connection = Some(bridge::launch(id, "agent", false, &active)?)
-                        }
-                        ensure!(
-                            active.load(Ordering::Acquire)
-                                && child()? == Some(id)
-                                && (!attached
-                                    || (bridge::session_active(id)
-                                        && (!input || bridge::InputPermit::allowed(id))))
-                                && Instant::now() < until,
-                            "session or control mode changed"
-                        );
-                        let p = &mut connection.as_mut().unwrap().pipe;
-                        let response = p
-                            .send(&q, until)
-                            .and_then(|_| p.recv(128 * 1024 * 1024, Some(until)));
-                        if response.is_err() {
-                            *connection = None
-                        }
-                        let mut r = response?;
-                        ensure!(
-                            active.load(Ordering::Acquire)
-                                && child()? == Some(id)
-                                && r["ok"] == true,
-                            "{}",
-                            fstr(&r, "error")
-                        );
-                        Ok(r["result"].take())
-                    })();
+                    let r = cell.request(id, &active, attached, input, until, &q);
                     let _ = tx.send(r.map_err(|e| format!("{e:#}")));
                 });
                 return Ok(None);
@@ -1627,12 +1585,16 @@ impl App {
                     let _ = tx.send(r.map(|x| x.unwrap()).map_err(|e| format!("{e:#}")));
                 }
             }
-            Event::Exit(tok, id) => {
-                if !tok.is_empty() && self.token == tok && self.reported == id {
-                    if !self.control.can_logoff(id) {
-                        self.process = Process::ExitRequested
+            Event::Exit(intent) => {
+                if self
+                    .snapshot
+                    .accepts(&intent, self.control.can_logoff(intent.session))
+                {
+                    if intent.logoff {
+                        self.shutdown(CloseKind::Exit, Some(intent.session))?
                     } else {
-                        self.shutdown(CloseKind::Exit, Some(id))?
+                        self.snapshot = Snapshot::Unread;
+                        self.process = Process::ExitRequested
                     }
                 }
             }
@@ -1992,10 +1954,9 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             auto: AutoStart::Off,
             work: Generation::default(),
             guard: None,
-            agent_peer: Arc::new(Mutex::new(None)),
+            agent_peer: Receiver::default(),
             input: RelativeInput::Disabled,
-            token: String::new(),
-            reported: None,
+            snapshot: Snapshot::Unread,
             error: None,
             status: tr("Main.Status.NotStarted"),
             full: false,

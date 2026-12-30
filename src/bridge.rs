@@ -204,6 +204,59 @@ impl Pipe {
         self.write(&buf, t)
     }
 }
+// Only an accepted agent exit produces a ticket. Consuming it requires
+// the client's ACK, after the complete reply has been written.
+enum ExitHandshake {
+    Ordinary,
+    AwaitAck(ExitIntent),
+}
+impl ExitHandshake {
+    fn confirm(self, byte: u8) -> Option<ExitIntent> {
+        match (self, byte) {
+            (Self::AwaitAck(intent), 1) => Some(intent),
+            _ => None,
+        }
+    }
+}
+fn serve(p: &mut Pipe, agent: bool, own: u32, id: u32, mail: &Mail) {
+    let deadline = Instant::now() + ms(if agent { 25000 } else { 5000 });
+    let mut exit = ExitHandshake::Ordinary;
+    let r = (|| -> Result<Json> {
+        ensure!(!agent || session(id)? == own, "wrong session");
+        let raw = p.recv(4096, Some(deadline))?;
+        let mut q = json!({});
+        for (k, v) in raw.as_object().context("invalid request")? {
+            let key = k.to_ascii_lowercase();
+            ensure!(q.get(&key).is_none(), "Duplicate field");
+            q[key] = v.clone()
+        }
+        crate::protocol::validate(&q, agent)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let request = (agent && q["command"] == "exit").then(|| ExitIntent::from_request(&q, None));
+        mail.post(Event::Reply(q, tx, deadline));
+        let value = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            .map_err(|e| anyhow!(e))?;
+        if let Some(mut intent) = request {
+            ensure!(value["accepted"] == true, "Exit not accepted");
+            intent.session = value["sessionId"].as_u64().map(|x| x as u32);
+            exit = ExitHandshake::AwaitAck(intent);
+        }
+        Ok(value)
+    })();
+    let msg = match r {
+        Ok(v) => json!({"ok":true,"result":v}),
+        Err(e) => json!({"ok":false,"error":format!("{e:#}")}),
+    };
+    let mut ack = [0];
+    if p.send(&msg, deadline).is_ok()
+        && p.read(&mut ack, Some(deadline)).is_ok()
+        && let Some(intent) = exit.confirm(ack[0])
+    {
+        mail.post(Event::Exit(intent));
+    }
+}
+
 pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
     ensure!(
         valid(&name, "DesktopTwin.Control."),
@@ -220,42 +273,7 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
                     break;
                 }
             };
-            let deadline = Instant::now() + ms(if agent { 25000 } else { 5000 });
-            let mut exit = None;
-            let r = (|| -> Result<Json> {
-                ensure!(!agent || session(id)? == own, "wrong session");
-                let raw = p.recv(4096, Some(deadline))?;
-                let mut q = json!({});
-                for (k, v) in raw.as_object().context("invalid request")? {
-                    let key = k.to_ascii_lowercase();
-                    ensure!(q.get(&key).is_none(), "Duplicate field");
-                    q[key] = v.clone()
-                }
-                crate::protocol::validate(&q, agent)?;
-                let (tx, rx) = mpsc::sync_channel(1);
-                let closing = agent && q["command"] == "exit";
-                let token = closing.then(|| fstr(&q, "exittoken"));
-                mail.post(Event::Reply(q, tx, deadline));
-                let value = rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
-                    .map_err(|e| anyhow!(e))?;
-                if let Some(token) = token {
-                    exit = Some((token, value["sessionId"].as_u64().map(|x| x as u32)))
-                }
-                Ok(value)
-            })();
-            let msg = match r {
-                Ok(v) => json!({"ok":true,"result":v}),
-                Err(e) => json!({"ok":false,"error":format!("{e:#}")}),
-            };
-            let mut ack = [0];
-            if p.send(&msg, deadline).is_ok()
-                && p.read(&mut ack, Some(deadline)).is_ok()
-                && ack == [1]
-                && let Some((tok, s)) = exit
-            {
-                mail.post(Event::Exit(tok, s));
-            }
+            serve(&mut p, agent, own, id, &mail);
             unsafe {
                 DisconnectNamedPipe(p.file.0);
             }
@@ -859,6 +877,75 @@ pub fn await_task_cleanup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_accepted_exit_with_ack_one_reaches_the_owner() -> Result<()> {
+        // Real private local pipe with a mock UI, no session or logoff calls.
+        let name = format!("DesktopTwin.Control.{}", nonce());
+        let mut pipe = Pipe::server(&name)?;
+        let (send, rx) = mpsc::channel();
+        let mail = Mail { hwnd: 0, send };
+        let server = thread::spawn(move || -> Result<()> {
+            let own = session(pid())?;
+            for _ in 0..4 {
+                let source = pipe.accept(Some(Instant::now() + ms(6000)))?;
+                serve(&mut pipe, true, own, source, &mail);
+                unsafe {
+                    DisconnectNamedPipe(pipe.file.0);
+                }
+            }
+            Ok(())
+        });
+        let client = thread::spawn(move || -> Result<()> {
+            for (n, ack) in [Some(1), None, Some(0), Some(1)].into_iter().enumerate() {
+                let limit = Instant::now() + ms(5000);
+                let mut p = loop {
+                    if let Ok(p) = Pipe::open(&name, pid()) {
+                        break p;
+                    }
+                    ensure!(Instant::now() < limit, "test listener unavailable");
+                    pause(5);
+                };
+                p.send(
+                    &json!({"command":"exit","exitToken":format!("test{n}")}),
+                    limit,
+                )?;
+                let msg = p.recv(4096, Some(limit))?;
+                assert_eq!(msg["ok"], n != 0);
+                if let Some(ack) = ack {
+                    p.write(&[ack], limit)?;
+                }
+            }
+            Ok(())
+        });
+        for n in 0..4 {
+            let Event::Reply(q, tx, _) = rx.recv_timeout(ms(6000))? else {
+                bail!("exit before confirmation")
+            };
+            assert_eq!(q["exittoken"], format!("test{n}"));
+            tx.send(if n == 0 {
+                Err("rejected".into())
+            } else {
+                Ok(json!({"accepted":true,"sessionId":11}))
+            })
+            .unwrap();
+        }
+        let Event::Exit(intent) = rx.recv_timeout(ms(6000))? else {
+            bail!("expected exit")
+        };
+        assert_eq!(
+            intent,
+            ExitIntent {
+                token: "test3".into(),
+                session: Some(11),
+                logoff: false
+            }
+        );
+        client.join().unwrap()?;
+        server.join().unwrap()?;
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
     #[test]
     fn attached_input_stops_when_the_owner_returns_to_watch_mode() -> Result<()> {
         let test_id = 0x8000_0000 | pid();
