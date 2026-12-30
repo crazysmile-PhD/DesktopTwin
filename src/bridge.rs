@@ -282,7 +282,9 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
     Ok(())
 }
 
+mod receipt;
 mod task;
+use receipt::{Issued, Receipt};
 pub use task::await_task_cleanup;
 use task::{TASKS, Task};
 
@@ -680,7 +682,7 @@ fn submit(
         "分身已改变"
     );
     let end = Instant::now() + ms(14000);
-    let mut watch = options
+    let watch = options
         .watch
         .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
         .transpose()?;
@@ -695,44 +697,19 @@ fn submit(
         end,
     )?;
     let msg = p.pipe.recv(16384, Some(end))?;
-    if msg["ok"] != true {
-        let code = number(&msg, "code", 0);
-        if code == 740 {
-            return Ok(Started::Elevation(code as u32));
-        }
-        // The command channel is still healthy after a negative reply.
-        return Ok(Started::Rejected(if code == 50 {
-            "Windows 不支持此启动请求（50）。请检查程序兼容性和启动方式。".to_owned()
-        } else {
-            fstr(&msg, "error")
-        }));
-    }
-    let target = number(&msg, "pid", 0) as u32;
-    if let Some(w) = &mut watch {
-        w.reused = reuse && msg["reused"] == true;
-    }
-    if msg["focused"] == true {
-        ensure!(
-            reuse
-                && target != 0
-                && session(target)? == id
-                && active.load(Ordering::Acquire)
-                && child()? == Some(id),
-            "分身已改变"
-        );
-        return Ok(Started::Focused(target));
-    }
-    let proc = Handle::process(target)
-        .context("程序已创建，无法确认进程信息。请先查看分身，避免重复启动。")?;
-    ensure!(
-        msg["created"] == proc.creation()?
-            && session(target)? == id
-            && active.load(Ordering::Acquire)
-            && child()? == Some(id),
-        "程序已创建，分身或进程已改变。"
-    );
-    p.pipe.write(&[1], end)?;
-    Ok(Started::Process(target, watch))
+    Receipt::decode(&msg, reuse)?.confirm(
+        watch,
+        |target| {
+            Ok(session(target)? == id && active.load(Ordering::Acquire) && child()? == Some(id))
+        },
+        |target| {
+            let proc = Handle::process(target)
+                .context("程序已创建，无法确认进程信息。请先查看分身，避免重复启动。")?;
+            let created = proc.creation()?;
+            Ok((proc, created))
+        },
+        || p.pipe.write(&[1], end),
+    )
 }
 #[cfg(feature = "bench")]
 pub fn target(id: u32, file: &str, args: &str, admin: bool, active: &AtomicBool) -> Result<String> {
@@ -754,7 +731,7 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
     let mut file = fstr(&q, "file");
     let interactive = q["interactive"] == true;
     let ticket = crate::launch_watch::begin(interactive);
-    let result = (|| -> Result<(Option<std::process::Child>, u32, u64, bool)> {
+    let result = (|| -> Result<Issued> {
         crate::quick_open::check(&file)?;
         let args = fstr(&q, "args");
         if q["reuse"] == true && args.is_empty() && (interactive || !elevated()) {
@@ -767,7 +744,11 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
                 if let Some(core) = core {
                     file = core;
                 }
-                return Ok((None, id, created, focused));
+                return Ok(Issued::Existing {
+                    pid: id,
+                    created,
+                    focused,
+                });
             }
         }
         let mut cmd = Command::new(&file);
@@ -795,24 +776,17 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
         let created = handle
             .creation()
             .context("程序已创建，无法确认启动时间。")?;
-        let id = proc.id();
-        Ok((Some(proc), id, created, false))
+        Ok(Issued::Created {
+            child: proc,
+            created,
+        })
     })();
     let t = Instant::now() + ms(3000);
     match result {
-        Ok((proc, target, created, focused)) => {
-            p.send(
-                &json!({"ok":true,"pid":target,"created":created,"focused":focused,
-                       "reused":proc.is_none()}),
-                t,
-            )?;
-            if focused {
+        Ok(issued) => {
+            let Some((target, created)) = issued.send(p, t)? else {
                 return Ok(());
-            }
-            let mut ack = [0];
-            p.read(&mut ack, Some(t))?;
-            ensure!(ack == [1]);
-            drop(proc);
+            };
             if let Some(name) = q["watch"].as_str().map(str::to_owned) {
                 let observe = move || {
                     let _ =

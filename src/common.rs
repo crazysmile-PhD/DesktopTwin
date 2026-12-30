@@ -121,6 +121,13 @@ pub fn check_path(path: &Path, directory: bool) -> Result<()> {
     }
     Ok(())
 }
+// Regression tests can exercise failure logging without touching the user's
+// configuration, diagnostic history or normal log directory.
+#[cfg(test)]
+pub fn data() -> PathBuf {
+    exe().with_extension("test-data")
+}
+#[cfg(not(test))]
 pub fn data() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {

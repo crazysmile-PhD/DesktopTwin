@@ -67,6 +67,48 @@ impl LastLaunch {
             )
     }
 }
+#[derive(Debug, Eq, PartialEq)]
+enum WatchStream {
+    Accepting { worker: u32, begin: Instant },
+    Streaming { until: Instant },
+    Ended,
+}
+impl WatchStream {
+    fn connect(&mut self, accept: impl FnOnce(Instant) -> Result<u32>) -> Result<()> {
+        let Self::Accepting { worker, begin } = std::mem::replace(self, Self::Ended) else {
+            bail!("Unexpected connection")
+        };
+        ensure!(accept(begin + ms(4000))? == worker, "窗口检查助手已改变");
+        *self = Self::Streaming {
+            until: begin + ms(36000),
+        };
+        Ok(())
+    }
+    fn next(&mut self, active: bool) -> Option<Instant> {
+        match *self {
+            Self::Streaming { until } if active => Some(until),
+            _ => {
+                *self = Self::Ended;
+                None
+            }
+        }
+    }
+    fn report(&mut self, report: &Json) -> Result<(String, bool)> {
+        let previous = std::mem::replace(self, Self::Ended);
+        ensure!(
+            matches!(previous, Self::Streaming { .. }),
+            "Unexpected window report"
+        );
+        let state = fstr(report, "state");
+        ensure!(window_message(&state).is_some(), "无效的窗口检查状态");
+        let done = report["done"].as_bool().context("缺少窗口检查状态")?;
+        if !done {
+            *self = previous
+        }
+        Ok((state, done))
+    }
+}
+
 pub struct Watch {
     pub name: String,
     // Reusing a window need not grant foreground focus. Keep the receipt
@@ -90,20 +132,21 @@ impl Watch {
         active: &AtomicBool,
         mut update: impl FnMut(String, bool),
     ) -> Result<()> {
-        let begin = Instant::now();
-        ensure!(
-            self.channel.accept(Some(begin + ms(4000)))? == self.worker,
-            "窗口检查助手已改变"
-        );
-        while active.load(Ordering::Acquire) {
-            let report = self.channel.recv(256, Some(begin + ms(36000)))?;
-            let state = fstr(&report, "state");
-            ensure!(window_message(&state).is_some(), "无效的窗口检查状态");
-            let done = report["done"].as_bool().context("缺少窗口检查状态")?;
-            update(state, done);
-            if done {
+        if !active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut stream = WatchStream::Accepting {
+            worker: self.worker,
+            begin: Instant::now(),
+        };
+        stream.connect(|deadline| self.channel.accept(Some(deadline)))?;
+        while let Some(until) = stream.next(active.load(Ordering::Acquire)) {
+            let report = self.channel.recv(256, Some(until))?;
+            if !active.load(Ordering::Acquire) {
                 break;
             }
+            let (state, done) = stream.report(&report)?;
+            update(state, done);
         }
         Ok(())
     }
@@ -334,6 +377,59 @@ pub fn help(state: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_stream_requires_the_right_worker_and_an_explicit_done_bit() -> Result<()> {
+        let begin = Instant::now();
+        let initial = || WatchStream::Accepting { worker: 7, begin };
+        let mut bad = initial();
+        assert!(bad.connect(|_| Ok(8)).is_err());
+        assert_eq!(bad, WatchStream::Ended);
+        let mut stream = initial();
+        stream.connect(|end| {
+            assert_eq!(end, begin + ms(4000));
+            Ok(7)
+        })?;
+        let until = begin + ms(36000);
+        for done in [false, true] {
+            assert_eq!(stream.next(true), Some(until));
+            let report = stream.report(&json!({"state":"unknown","done":done}))?;
+            assert_eq!(report.1, done);
+        }
+        assert!(stream.next(true).is_none());
+        for msg in [
+            json!({"state":"visible"}),
+            json!({"state":"focused","done":true}),
+        ] {
+            let mut stream = initial();
+            stream.connect(|_| Ok(7))?;
+            assert!(stream.report(&msg).is_err());
+            assert_eq!(stream, WatchStream::Ended);
+        }
+        let mut cancelled = initial();
+        cancelled.connect(|_| Ok(7))?;
+        assert!(cancelled.next(false).is_none() && cancelled.next(true).is_none());
+        Ok(())
+    }
+    #[test]
+    fn tracking_reports_unknown_once_on_bad_input_and_nothing_after_cancel() -> Result<()> {
+        let watch = Watch::new(pid())?;
+        let name = watch.name.clone();
+        let thread = thread::spawn(move || -> Result<()> {
+            let mut sender = Pipe::open(&name, pid())?;
+            sender.send(
+                &json!({"state":"failed","done":true}),
+                Instant::now() + ms(2500),
+            )
+        });
+        let active = AtomicBool::new(true);
+        let mut updates = Vec::new();
+        watch.track(&active, |s, d| updates.push((s, d)));
+        thread.join().unwrap()?;
+        assert_eq!(updates, vec![("unknown".to_owned(), true)]);
+        active.store(false, Ordering::Release);
+        Watch::new(pid())?.track(&active, |_, _| panic!("late report"));
+        Ok(())
+    }
     #[test]
     fn distinguishes_slow_start_from_a_hung_or_exited_process() {
         assert_eq!(feedback("waiting", ms(2999)), ("waiting", false));
