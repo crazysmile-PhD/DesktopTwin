@@ -57,7 +57,60 @@ fn success(e: u32) -> Result<()> {
     ensure!(e == 0, "RemoteFX Graphics unavailable (0x{e:08X})");
     Ok(())
 }
-fn read_one(c: PDH_HCOUNTER, raw: bool, instance: &mut String) -> Result<f64> {
+enum Instance {
+    Unbound(u32),
+    Bound { session: u32, name: String },
+    Invalid,
+}
+impl Instance {
+    fn bind(&mut self, name: String) -> Result<()> {
+        match self {
+            Self::Unbound(session) if !name.is_empty() && !name.eq_ignore_ascii_case("_Total") => {
+                *self = Self::Bound {
+                    session: *session,
+                    name,
+                };
+                Ok(())
+            }
+            Self::Bound { name: bound, .. } if *bound == name => Ok(()),
+            _ => {
+                *self = Self::Invalid;
+                bail!("RemoteFX instance changed")
+            }
+        }
+    }
+    fn check(&mut self, current: Option<u32>) -> bool {
+        if matches!(self,Self::Bound{session,..} if Some(*session)==current) {
+            return true;
+        }
+        *self = Self::Invalid;
+        false
+    }
+}
+struct SampleClock {
+    origin: i64,
+    last: i64,
+    hz: i64,
+}
+impl SampleClock {
+    fn new(origin: i64, hz: i64) -> Self {
+        Self {
+            origin,
+            last: origin,
+            hz,
+        }
+    }
+    fn wait(&self, index: u32, now: i64) -> Duration {
+        let ticks = self.origin + self.hz * i64::from(index) - now;
+        Duration::from_secs_f64(ticks.max(0) as f64 / self.hz as f64)
+    }
+    fn advance(&mut self, end: i64) -> Result<i64> {
+        let duration = (end - self.last) as f64 / self.hz as f64;
+        ensure!((0.5..=1.5).contains(&duration), "Sampling paused");
+        Ok(std::mem::replace(&mut self.last, end))
+    }
+}
+fn read_one(c: PDH_HCOUNTER, raw: bool, instance: &mut Instance) -> Result<f64> {
     unsafe {
         let mut sz = 0;
         let mut n = 0;
@@ -80,13 +133,7 @@ fn read_one(c: PDH_HCOUNTER, raw: bool, instance: &mut String) -> Result<f64> {
         let end = buf.as_ptr() as usize + buf.len() * 8;
         ensure!((buf.as_ptr() as usize..end).contains(&(ptr as usize)));
         let name = un(std::slice::from_raw_parts(ptr, (end - ptr as usize) / 2));
-        ensure!(
-            !name.is_empty()
-                && !name.eq_ignore_ascii_case("_Total")
-                && (instance.is_empty() || name == *instance),
-            "RemoteFX instance changed"
-        );
-        *instance = name;
+        instance.bind(name)?;
         if raw {
             return Ok(0.);
         }
@@ -126,33 +173,30 @@ fn measure(id: u32, seconds: u32, mut extra: impl FnMut() -> String) -> Result<V
             ))?
         }
         success(PdhCollectQueryData(h))?;
-        let origin = qpc();
-        let mut last = origin;
-        let mut inst = String::new();
+        let mut clock = SampleClock::new(qpc(), freq());
+        let mut inst = Instance::Unbound(id);
         read_one(counters[0], true, &mut inst)?;
         let mut rows = Vec::with_capacity(seconds as usize);
         for idx in 1..=seconds {
-            let wait = origin + freq() * idx as i64 - qpc();
-            if wait > 0 {
-                thread::sleep(Duration::from_secs_f64(wait as f64 / freq() as f64))
+            let wait = clock.wait(idx, qpc());
+            if !wait.is_zero() {
+                thread::sleep(wait)
             }
             success(PdhCollectQueryData(h))?;
             let end = qpc();
-            ensure!(child()? == Some(id), "Child session changed");
+            ensure!(inst.check(child()?), "Child session changed");
             let mut row = Sample {
-                start: last,
+                start: clock.advance(end)?,
                 end,
                 values: [0.; 6],
                 utc: stamp(true),
                 extra: String::new(),
             };
-            ensure!((0.5..=1.5).contains(&row.duration()), "Sampling paused");
             for (i, c) in counters.iter().enumerate() {
                 row.values[i] = read_one(*c, false, &mut inst)?
             }
             row.extra = extra();
             rows.push(row);
-            last = end;
         }
         Ok(rows)
     }
@@ -173,10 +217,10 @@ pub fn one(id: u32) -> Result<Json> {
 struct Stream {
     query: Query,
     counters: [PDH_HCOUNTER; 2],
-    instance: String,
+    instance: Instance,
 }
 impl Stream {
-    fn new() -> Result<Self> {
+    fn new(id: u32) -> Result<Self> {
         unsafe {
             let mut h = null_mut();
             success(PdhOpenQueryW(null(), 0, &mut h))?;
@@ -191,7 +235,7 @@ impl Stream {
                 ))?;
             }
             success(PdhCollectQueryData(h))?;
-            let mut instance = String::new();
+            let mut instance = Instance::Unbound(id);
             read_one(counters[0], true, &mut instance)?;
             Ok(Self {
                 query,
@@ -200,8 +244,8 @@ impl Stream {
             })
         }
     }
-    fn sample(&mut self, id: u32) -> Result<(f64, f64)> {
-        ensure!(child()? == Some(id), "分身已断开或被替换");
+    fn sample(&mut self) -> Result<(f64, f64)> {
+        ensure!(self.instance.check(child()?), "分身已断开或被替换");
         unsafe { success(PdhCollectQueryData(self.query.0))? }
         Ok((
             read_one(self.counters[0], false, &mut self.instance)?,
@@ -211,13 +255,13 @@ impl Stream {
 }
 pub fn live_console() -> Result<()> {
     let id = child()?.context("No active child desktop")?;
-    let mut s = Stream::new()?;
+    let mut s = Stream::new(id)?;
     println!(
         "DesktopTwin   |   Session {id}   |   Remote desktop updates per second   |   Ctrl+C to stop"
     );
     loop {
         thread::sleep(ms(1000));
-        let (input, output) = s.sample(id)?;
+        let (input, output) = s.sample()?;
         let time = stamp(false);
         writeln!(
             io::stdout(),
@@ -228,31 +272,47 @@ pub fn live_console() -> Result<()> {
 }
 #[derive(Default)]
 pub struct History {
-    pub serial: u64,
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    values: std::collections::VecDeque<(f64, f64)>,
-    problem: Option<String>,
+    serial: u64,
+    sampling: Sampling,
+}
+#[derive(Default)]
+enum Sampling {
+    #[default]
+    Stopped,
+    Running {
+        _stop: std::sync::mpsc::Sender<()>,
+        reading: Reading,
+    },
+}
+enum Reading {
+    Waiting,
+    Samples(std::collections::VecDeque<(f64, f64)>),
+    Retrying(String),
 }
 impl History {
     pub fn reset(&mut self) {
         self.serial = self.serial.wrapping_add(1);
-        self.values.clear();
-        self.problem = None;
-        self.stop = None;
+        self.sampling = Sampling::Stopped;
+    }
+    fn subscribe(&mut self) -> (u64, std::sync::mpsc::Receiver<()>) {
+        self.reset();
+        let (sender, stop) = std::sync::mpsc::channel();
+        self.sampling = Sampling::Running {
+            _stop: sender,
+            reading: Reading::Waiting,
+        };
+        (self.serial, stop)
     }
     pub fn start(&mut self, id: u32, m: Mail) {
-        self.reset();
-        let serial = self.serial;
-        let (sender, stop) = std::sync::mpsc::channel();
-        self.stop = Some(sender);
+        let (serial, stop) = self.subscribe();
         thread::spawn(move || {
             use std::sync::mpsc::RecvTimeoutError::Timeout;
             // Dropping the sender cancels waits immediately on close/reconnect.
             loop {
                 let reading = (|| -> Result<()> {
-                    let mut query = Stream::new()?;
+                    let mut query = Stream::new(id)?;
                     while let Err(Timeout) = stop.recv_timeout(ms(1000)) {
-                        let v = query.sample(id)?;
+                        let v = query.sample()?;
                         m.post(Event::Rate(serial, Ok(v)));
                     }
                     Ok(())
@@ -265,35 +325,58 @@ impl History {
             }
         });
     }
-    pub fn accept(&mut self, sample: std::result::Result<(f64, f64), String>) -> String {
-        match sample {
+    pub fn accept(
+        &mut self,
+        serial: u64,
+        sample: std::result::Result<(f64, f64), String>,
+    ) -> Option<String> {
+        if serial != self.serial {
+            return None;
+        }
+        let Sampling::Running { reading, .. } = &mut self.sampling else {
+            return None;
+        };
+        Some(match sample {
             Ok(v) => {
-                self.problem = None;
-                if self.values.len() >= 10 {
-                    self.values.pop_front();
+                if let Reading::Samples(values) = reading {
+                    if values.len() >= 10 {
+                        values.pop_front();
+                    }
+                    values.push_back(v);
+                } else {
+                    *reading = Reading::Samples([v].into());
                 }
-                self.values.push_back(v);
                 format!("RDP {:.1} FPS", v.1)
             }
-            Err(s) => {
-                self.problem = Some(s);
-                self.values.clear();
-                "RDP — FPS".to_string()
+            Err(e) => {
+                *reading = Reading::Retrying(e);
+                "RDP — FPS".into()
             }
-        }
+        })
     }
     pub fn detail(&self) -> String {
-        if let Some(s) = &self.problem {
-            return format!(
-                "目前无法读取分身帧率，将自动重试。\n{s}\n\n请确认分身已登录并且只有一个可用的 RemoteFX Graphics 实例。"
-            );
-        }
-        let Some(&(input, output)) = self.values.back() else {
+        let values = match &self.sampling {
+            Sampling::Running {
+                reading: Reading::Samples(values),
+                ..
+            } => values,
+            Sampling::Running {
+                reading: Reading::Retrying(s),
+                ..
+            } => {
+                return format!(
+                    "目前无法读取分身帧率，将自动重试。\n{s}\n\n请确认分身已登录并且只有一个可用的 RemoteFX Graphics 实例。"
+                );
+            }
+
+            _ => return "正在等待第一秒的画面数据…".into(),
+        };
+        let Some(&(input, output)) = values.back() else {
             return "正在等待第一秒的画面数据…".into();
         };
-        let count = self.values.len();
-        let mean = self.values.iter().map(|v| v.1).sum::<f64>() / count as f64;
-        let peak = self.values.iter().map(|v| v.1).fold(0f64, f64::max);
+        let count = values.len();
+        let mean = values.iter().map(|v| v.1).sum::<f64>() / count as f64;
+        let peak = values.iter().map(|v| v.1).fold(0f64, f64::max);
         format!(
             "分身输出   {output:.1} FPS\n分身输入   {input:.1} FPS\n\n最近 {count} 次采样   平均 {mean:.1} FPS    峰值 {peak:.1} FPS\n\n每秒更新一次。这里测量的是 RDP 传输的画面。静止时数值可能降低。游戏自身的帧率可用独立记录器查看。"
         )
@@ -912,14 +995,58 @@ mod tests {
         }
     }
     #[test]
+    fn reset_disconnects_the_sampler_and_stale_samples_cannot_replace_a_retry() {
+        let mut history = History::default();
+        let (first, stopped) = history.subscribe();
+        let (second, _stop) = history.subscribe();
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        history.accept(second, Err("retry".into()));
+        assert_eq!(history.accept(first, Ok((1., 2.))), None);
+        assert!(history.detail().contains("retry"));
+        history.accept(second, Ok((1., 8.)));
+        assert!(history.detail().contains("平均 8.0 FPS"));
+        history.reset();
+        assert!(history.accept(second, Ok((2., 4.))).is_none());
+    }
+    #[test]
+    fn a_changed_counter_or_session_requires_a_fresh_query() -> Result<()> {
+        for invalid in ["", "_total"] {
+            assert!(Instance::Unbound(4).bind(invalid.into()).is_err())
+        }
+        let mut i = Instance::Unbound(4);
+        i.bind("A".into())?;
+        assert!(i.check(Some(4)));
+        i.bind("A".into())?;
+        assert!(i.bind("B".into()).is_err());
+        assert!(i.bind("A".into()).is_err());
+        let mut i = Instance::Unbound(4);
+        i.bind("A".into())?;
+        assert!(!i.check(Some(5)) && !i.check(Some(4)));
+        let mut clock = SampleClock::new(100, 100);
+        assert_eq!(clock.wait(1, 150), ms(500));
+        assert_eq!(clock.advance(150)?, 100);
+        assert_eq!(clock.advance(300)?, 150);
+        assert_eq!(clock.wait(3, 401), Duration::ZERO);
+        assert!(clock.advance(349).is_err());
+        assert!(clock.advance(451).is_err());
+        Ok(())
+    }
+    #[test]
     fn live_display_distinguishes_zero_stale_and_missing_samples() {
         let mut history = History::default();
-        assert_eq!(history.accept(Ok((35., 0.))), "RDP 0.0 FPS");
+        let (id, _stop) = history.subscribe();
+        assert_eq!(history.accept(id, Ok((35., 0.))).unwrap(), "RDP 0.0 FPS");
         for i in 1..=10 {
-            history.accept(Ok((80., i as f64)));
+            history.accept(id, Ok((80., i as f64)));
         }
         assert!(history.detail().contains("平均 5.5 FPS"));
-        assert_eq!(history.accept(Err("ambiguous".into())), "RDP — FPS");
+        assert_eq!(
+            history.accept(id, Err("ambiguous".into())).unwrap(),
+            "RDP — FPS"
+        );
         assert!(history.detail().contains("ambiguous"));
         let serial = history.serial;
         history.reset();

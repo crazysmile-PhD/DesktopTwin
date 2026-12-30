@@ -1590,11 +1590,12 @@ impl App {
             }
             Event::Rate(serial, sample)
                 if self.phase == Phase::Live
-                    && serial == self.meter.serial
                     && !self.role.agent()
                     && !self.cfg.window.hide_live_fps =>
             {
-                ui::update_rate(self.bar, self.meter.accept(sample));
+                if let Some(rate) = self.meter.accept(serial, sample) {
+                    ui::update_rate(self.bar, rate);
+                }
             }
             Event::DesktopOpen(source, file, args, cwd) if self.accepts_desktop_event(source) => {
                 if self.role.agent() {
