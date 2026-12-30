@@ -40,7 +40,29 @@ enum Access {
     },
 }
 
+// A single attached launch consumes permission at admission. Its ticket has
+// no event handle, is not Clone and cannot authorize another input command.
+pub struct AttachedLaunch(u32);
+impl AttachedLaunch {
+    pub fn valid(&self, id: u32, live: impl FnOnce(u32) -> bool) -> bool {
+        self.0 == id && live(id)
+    }
+}
+
 impl Control {
+    pub fn authorize_launch(&self, id: u32) -> Result<Option<AttachedLaunch>> {
+        match self.link {
+            Link::Owned {
+                session: Some(current),
+                access: Access::Owner { .. },
+                ..
+            } if current == id => Ok(None),
+            Link::Attached(current) if current == id && bridge::InputPermit::allowed(id) => {
+                Ok(Some(AttachedLaunch(id)))
+            }
+            _ => bail!("分身已断开或切换至观看模式"),
+        }
+    }
     pub fn session(&self) -> Option<u32> {
         match self.link {
             Link::Unbound(id) | Link::Owned { session: id, .. } => id,
@@ -266,6 +288,8 @@ mod tests {
         });
         let source = source.unwrap();
         let in_flight = c.ready().unwrap();
+        assert!(c.authorize_launch(17).unwrap().is_none());
+        assert!(c.authorize_launch(18).is_err());
         let id = LaunchId {
             epoch: 5,
             serial: 13,
@@ -274,6 +298,7 @@ mod tests {
         assert!(c.accepts(source) && !c.watch_mode(true));
         c.transition(5, true, |_| panic!("watch cannot start a worker"));
         pending.watch();
+        assert!(c.authorize_launch(17).is_err());
         assert!(c.watch_mode(false) && c.ready().is_none() && !c.accepts(source));
         assert!(!pending.finish(Dispatch::Single(LaunchId { serial: 12, ..id })));
         assert!(!pending.finish(Dispatch::Batch(id)));
@@ -291,6 +316,26 @@ mod tests {
         assert!(!c.accepts(DesktopSource { session: 18, ..new }));
         c.disconnect();
         assert!(!c.accepts(new));
+    }
+    #[test]
+    fn accepted_attached_launch_survives_watch_but_not_a_session_change() -> Result<()> {
+        let id = 0xC000_0000 | pid();
+        let mut c = Control::default();
+        c.attach(id)?;
+        assert!(c.authorize_launch(id).is_err());
+        let permit = bridge::InputPermit::publish(id)?;
+        assert!(c.authorize_launch(id + 1).is_err());
+        let admitted = c.authorize_launch(id)?.unwrap();
+        drop(permit);
+        assert!(c.watch_mode(false));
+        assert!(c.authorize_launch(id).is_err());
+        assert!(admitted.valid(id, |i| i == id));
+        assert!(!admitted.valid(id, |_| false));
+        assert!(!admitted.valid(id + 1, |_| panic!("wrong session")));
+        assert!(!c.observe_attachment(None, |_| true));
+        let _permit = bridge::InputPermit::publish(id)?;
+        assert!(c.authorize_launch(id).is_err());
+        Ok(())
     }
     #[test]
     fn watching_retires_batch_and_late_receipt_cannot_unlock_new_work() {

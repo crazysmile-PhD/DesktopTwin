@@ -617,13 +617,13 @@ pub enum Started {
     Elevation(u32),
     Rejected(String),
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct LaunchOptions<'a> {
     pub watch: bool,
     pub reuse: bool,
     pub interactive: bool,
     pub cwd: Option<&'a str>,
-    pub attached: bool,
+    pub attached: Option<crate::control::AttachedLaunch>,
 }
 pub fn dispatch(
     id: u32,
@@ -650,13 +650,13 @@ pub fn dispatch(
             active,
             ms(8000),
             |peer| peer.session == id && peer.process.alive(),
-            |peer| submit(peer, id, file, args, active, options),
+            |peer| submit(peer, id, file, args, active, &options),
         )?
     {
         return Ok(result);
     }
     let mut p = launch(id, "launch", admin, active)?;
-    submit(&mut p, id, file, args, active, options)
+    submit(&mut p, id, file, args, active, &options)
 }
 // A window only identifies the executable, not a shortcut's workspace.
 fn reusable(file: &str, args: &str, cwd: Option<&str>) -> bool {
@@ -675,7 +675,7 @@ fn submit(
     file: &str,
     args: &str,
     active: &AtomicBool,
-    options: LaunchOptions<'_>,
+    options: &LaunchOptions<'_>,
 ) -> Result<Started> {
     ensure!(
         active.load(Ordering::Acquire) && child()? == Some(id),
@@ -687,8 +687,11 @@ fn submit(
         .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
         .transpose()?;
     ensure!(
-        !options.attached || (session_active(id) && InputPermit::allowed(id)),
-        "分身已断开或切换至观看模式"
+        options
+            .attached
+            .as_ref()
+            .is_none_or(|ticket| ticket.valid(id, session_active)),
+        "分身已断开或已改变"
     );
     let reuse = options.reuse && reusable(file, args, options.cwd);
     p.pipe.send(

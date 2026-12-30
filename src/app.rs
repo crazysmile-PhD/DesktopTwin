@@ -601,6 +601,7 @@ impl App {
             Admission::Start => {}
         }
         let active = self.work.active().context("No active connection")?;
+        let attached = self.control.authorize_launch(id)?;
         self.batch = None;
         let serial = self.last_launch.serial.wrapping_add(1);
         self.last_launch = LastLaunch {
@@ -616,7 +617,6 @@ impl App {
         };
         let m = self.mail.clone();
         let ready = self.control.ready();
-        let attached = self.control.attached();
         let background = self.role.agent();
         self.dispatch = Dispatch::Single(key);
         self.launch_status(LaunchState::Starting);

@@ -126,7 +126,7 @@ fn options<'a>(seen: &mut Commands, target: &'a Target) -> Option<LaunchOptions<
         reuse: commands.len() == 1,
         interactive: true,
         cwd: Some(&target.cwd),
-        attached: false,
+        attached: None,
     })
 }
 
