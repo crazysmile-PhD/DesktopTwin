@@ -13,7 +13,6 @@ use windows_sys::Win32::{
 pub const ACTION: u32 = WM_APP + 4;
 pub const TRAY: u32 = WM_APP + 5;
 pub const LAYOUT: u32 = WM_APP + 6;
-pub const TIMER: u32 = WM_APP + 7;
 pub const NOTICE: u32 = WM_APP + 8;
 pub const CLOSE: u32 = 100;
 pub const MAX: u32 = 101;
@@ -803,10 +802,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
         WM_EXITSIZEMOVE if !bar => {
             resize_now(h);
             PostMessageW(h, LAYOUT, 0, 0);
-            SetTimer(h, 8, 380, None);
+            crate::timers::set(h, crate::timers::Timer::Position, 380);
         }
         WM_MOVE if !bar => {
-            SetTimer(h, 8, 380, None);
+            crate::timers::set(h, crate::timers::Timer::Position, 380);
         }
         WM_DROPFILES => {
             let drop = wp as HDROP;
@@ -850,10 +849,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
             LAYOUT_STATE.set(None);
             PostQuitMessage(0);
         }
-        WM_TIMER if !bar => {
-            KillTimer(h, wp);
-            PostMessageW(h, TIMER, wp, 0);
-        }
+        WM_TIMER if !bar && crate::timers::fired(h, wp) => {}
         TRAY => {
             if lp as u32 == WM_RBUTTONUP {
                 PostMessageW(h, ACTION, MENU as _, 1);

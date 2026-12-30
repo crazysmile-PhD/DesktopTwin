@@ -386,6 +386,7 @@ pub struct ListProgress {
     pub pending: bool,
 }
 pub enum Event {
+    Timer(usize),
     Reply(
         Json,
         mpsc::SyncSender<std::result::Result<Json, String>>,

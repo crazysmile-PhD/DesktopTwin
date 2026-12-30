@@ -6,6 +6,7 @@ use crate::{
     launch_watch::{LastLaunch, displayed},
     rdp::Rdp,
     settings::{Position, Session, Settings, tr},
+    timers::{self, Timer},
     ui::{self, *},
 };
 use std::sync::mpsc;
@@ -68,20 +69,15 @@ impl Drop for AltRelease {
     }
 }
 impl App {
-    fn timer(&self, id: usize, delay: u32) {
-        unsafe {
-            KillTimer(self.h, id);
-            if delay > 0 {
-                SetTimer(self.h, id, delay, None);
-            }
-        }
+    fn timer(&self, timer: Timer, delay: u32) {
+        timers::set(self.h, timer, delay)
     }
     fn mark(&mut self) {
         // Protected settings are read-only for this entire run. Retrying on
         // every window move or again on exit would only repeat the warning.
         if !self.agent && !self.cfg.protected {
             self.dirty = true;
-            self.timer(2, 800)
+            self.timer(Timer::Save, 800)
         }
     }
     fn save(&mut self) -> Result<()> {
@@ -189,7 +185,7 @@ impl App {
         self.last_over = Instant::now();
         self.toolbar();
         self.timer(
-            9,
+            Timer::Launch,
             match status {
                 "starting" => 1500,
                 "preparing" | "waiting" | "slow" | "hung" | "hypWaiting" => 0,
@@ -207,7 +203,7 @@ impl App {
         if let Some(i) = self.input.as_mut() {
             i.off()
         }
-        self.timer(4, 0)
+        self.timer(Timer::Input, 0)
     }
     fn poll(&mut self) {
         if !self.focus() || self.cfg.session.watch_mode {
@@ -216,7 +212,7 @@ impl App {
         }
         if let Some(i) = self.input.as_mut() {
             let delay = i.tick(self.h, self.rdp.h);
-            self.timer(4, delay)
+            self.timer(Timer::Input, delay)
         }
     }
     // Suspend relative input for modal UI, including cancellation and errors.
@@ -253,13 +249,13 @@ impl App {
         self.epoch += 1;
         self.launching = false;
         self.last_launch = LastLaunch::default();
-        self.timer(9, 0);
+        self.timer(Timer::Launch, 0);
         if !self.agent {
             ui::update_launch(self.bar, String::new());
         }
         self.guard.take();
         self.token.clear();
-        self.timer(1, 0)
+        self.timer(Timer::Connection, 0)
     }
     fn fail(&mut self, s: String) {
         self.invalidate();
@@ -338,7 +334,7 @@ impl App {
     fn advance(&mut self) -> Result<()> {
         if self.rdp.state() != 0 {
             ensure!(Instant::now() < self.deadline, "RDP 释放超时");
-            self.timer(1, 200);
+            self.timer(Timer::Connection, 200);
             return Ok(());
         }
         if self.used {
@@ -372,7 +368,7 @@ impl App {
         ));
         self.phase = Phase::Connecting;
         self.deadline = Instant::now() + ms(60000);
-        self.timer(1, 60000);
+        self.timer(Timer::Connection, 60000);
         unsafe {
             ShowWindow(self.rdp.h, SW_SHOWNA);
         }
@@ -390,7 +386,7 @@ impl App {
         self.attempt += 1;
         let wait = retry_wait(self.reconfigure, self.attempt);
         self.phase = Phase::Wait;
-        self.timer(1, wait);
+        self.timer(Timer::Connection, wait);
         self.announce(format!("{}  ·  {} s 后重试", why, wait / 1000))
     }
     fn login(&mut self) -> Result<()> {
@@ -398,7 +394,7 @@ impl App {
             return Ok(());
         }
         self.guard.take();
-        self.timer(1, 0);
+        self.timer(Timer::Connection, 0);
         let id = child()?.context("Windows 未确认子会话")?;
         ensure!(self.session.is_none_or(|was| was == id), "分身已被替换");
         self.session = Some(id);
@@ -546,7 +542,7 @@ impl App {
     fn show_batch_progress(&mut self) {
         if let Some(batch) = &self.batch {
             ui::update_launch(self.bar, batch.label());
-            self.timer(9, if batch.pending() { 0 } else { 18000 });
+            self.timer(Timer::Launch, if batch.pending() { 0 } else { 18000 });
             self.last_over = Instant::now();
             self.toolbar();
         }
@@ -738,7 +734,7 @@ impl App {
         ));
         let epoch = self.epoch;
         let m = self.mail.clone();
-        self.timer(7, 15000);
+        self.timer(Timer::Logoff, 15000);
         thread::spawn(move || {
             let r = (|| -> Result<()> {
                 if let Some(id) = id {
@@ -779,7 +775,7 @@ impl App {
                 self.toolbar()
             } else {
                 self.full = false;
-                self.timer(5, 0);
+                self.timer(Timer::Toolbar, 0);
                 SetWindowLongPtrW(
                     self.h,
                     GWL_STYLE,
@@ -801,7 +797,7 @@ impl App {
         }
     }
     fn toolbar(&mut self) {
-        self.timer(5, 0);
+        self.timer(Timer::Toolbar, 0);
         if !self.full {
             return;
         }
@@ -822,7 +818,7 @@ impl App {
                 self.last_over = Instant::now()
             }
             visible = self.last_over.elapsed() < ms(6000);
-            self.timer(5, 150);
+            self.timer(Timer::Toolbar, 150);
         }
         if self.shown != visible {
             self.shown = visible;
@@ -940,7 +936,7 @@ impl App {
                 self.cfg.session.watch_mode ^= true;
                 if self.cfg.session.watch_mode && self.batch.take().is_some() {
                     self.launching = false;
-                    self.timer(9, 0);
+                    self.timer(Timer::Launch, 0);
                     ui::update_launch(self.bar, String::new());
                 }
                 unsafe {
@@ -1637,6 +1633,11 @@ impl App {
     }
     fn event(&mut self, e: Event) -> Result<()> {
         match e {
+            Event::Timer(key) => {
+                if let Some(timer) = timers::consume(self.h, key) {
+                    self.tick(timer)?;
+                }
+            }
             Event::Reply(q, tx, t) => {
                 let r = self.request(q, tx.clone(), t);
                 if !matches!(r, Ok(None)) {
@@ -1752,7 +1753,7 @@ impl App {
                 self.launch_status(&state);
             }
             Event::InputFailed(id, s) if id.epoch == self.epoch && self.input.fail(id, &s) => {
-                self.timer(4, 0);
+                self.timer(Timer::Input, 0);
                 self.remember(&s);
                 self.announce(s)
             }
@@ -1767,7 +1768,7 @@ impl App {
             }
 
             Event::Logoff(n, result) if n == self.epoch => {
-                self.timer(7, 0);
+                self.timer(Timer::Logoff, 0);
                 match result {
                     Ok(()) if self.disable => {
                         self.connection_lock = None;
@@ -1813,7 +1814,7 @@ impl App {
                         if self.phase == Phase::Live {
                             self.fail(text)
                         } else if self.phase == Phase::Drain {
-                            self.timer(1, 20)
+                            self.timer(Timer::Connection, 20)
                         } else {
                             self.retry(text)
                         }
@@ -1830,16 +1831,19 @@ impl App {
         }
         Ok(())
     }
-    fn tick(&mut self, id: usize) -> Result<()> {
+    fn tick(&mut self, id: Timer) -> Result<()> {
         match id {
-            1 => {
+            Timer::Connection => {
                 let r = match self.phase {
                     Phase::Connecting => {
                         let now = Instant::now();
                         if now >= self.deadline {
                             self.fail("RDP 连接超时".into())
                         } else {
-                            self.timer(1, (self.deadline - now).as_millis() as u32 + 1)
+                            self.timer(
+                                Timer::Connection,
+                                (self.deadline - now).as_millis() as u32 + 1,
+                            )
                         }
                         Ok(())
                     }
@@ -1851,16 +1855,18 @@ impl App {
                     self.fail(format!("{e:#}"))
                 }
             }
-            2 => self.save()?,
-            4 => self.poll(),
-            5 => self.toolbar(),
-            7 if self.phase == Phase::Closing => self.fail("注销超时，请检查分身会话状态。".into()),
-            8 => self.position(),
-            9 if self.launching && self.last_launch.state == "starting" => {
+            Timer::Save => self.save()?,
+            Timer::Input => self.poll(),
+            Timer::Toolbar => self.toolbar(),
+            Timer::Logoff if self.phase == Phase::Closing => {
+                self.fail("注销超时，请检查分身会话状态。".into())
+            }
+            Timer::Position => self.position(),
+            Timer::Launch if self.launching && self.last_launch.state == "starting" => {
                 self.launch_status("preparing")
             }
-            9 => ui::update_launch(self.bar, String::new()),
-            _ => {}
+            Timer::Launch => ui::update_launch(self.bar, String::new()),
+            Timer::Logoff => {}
         }
         Ok(())
     }
@@ -1897,10 +1903,6 @@ impl App {
                             self.poll()
                         }
                         self.toolbar();
-                        return Ok(());
-                    }
-                    TIMER => {
-                        self.tick(m.wParam)?;
                         return Ok(());
                     }
                     APP_EVENT => return Ok(()),
@@ -1995,6 +1997,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             hwnd: h as usize,
             send,
         };
+        let timers = timers::bind(h, mail.clone());
         let rdp = Rdp::new(h, mail.clone(), 1)?;
         let mut a = App {
             h,
@@ -2092,6 +2095,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
         }
         bridge::await_task_cleanup();
         drop(a);
+        drop(timers);
         DestroyWindow(h);
         Ok(0)
     }

@@ -73,6 +73,7 @@ mod shell_selection;
 mod shell_target;
 
 mod fps;
+mod timers;
 mod ui;
 
 fn request_elevation(args: &str) -> bool {
