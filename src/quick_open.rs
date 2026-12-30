@@ -6,7 +6,7 @@ use crate::{
     common::*,
     shell_click,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use windows_sys::Win32::{
     Storage::FileSystem::GetDriveTypeW,
     System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
@@ -199,22 +199,38 @@ unsafe extern "system" fn notice(
 }
 // Foreground can return to the same dialog after the user answers our prompt.
 // Remember only recognized errors, so an early notification can be retried.
-fn first_hint<T>(
-    seen: &mut HashSet<usize>,
-    window: usize,
-    event: u32,
-    inspect: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    if event == EVENT_SYSTEM_DIALOGEND {
-        seen.remove(&window);
-        return None;
+#[derive(Default)]
+enum Dialog {
+    #[default]
+    Inspecting,
+    Reported,
+}
+#[derive(Default)]
+struct Dialogs(HashMap<usize, Dialog>);
+impl Dialogs {
+    fn prune(&mut self, exists: impl Fn(usize) -> bool) {
+        self.0.retain(|h, _| exists(*h))
     }
-    if seen.contains(&window) {
-        return None;
+    fn notice<T>(
+        &mut self,
+        window: usize,
+        event: u32,
+        inspect: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if event == EVENT_SYSTEM_DIALOGEND {
+            self.0.remove(&window);
+            return None;
+        }
+        let state = self.0.entry(window).or_default();
+        match state {
+            Dialog::Reported => None,
+            Dialog::Inspecting => {
+                let hint = inspect()?;
+                *state = Dialog::Reported;
+                Some(hint)
+            }
+        }
     }
-    let hint = inspect()?;
-    seen.insert(window);
-    Some(hint)
 }
 pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
     ensure!(
@@ -235,14 +251,14 @@ pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
             "Shell notifications unavailable"
         );
         let _click = shell_click::install(id).map_err(|e| log(format!("桌面双击识别不可用 {e:#}")));
-        let mut seen = HashSet::new();
+        let mut seen = Dialogs::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let (request, timeout) = match msg.message {
                 shell_click::OPEN => (shell_click::take(), 1500),
                 INSPECT => {
                     // Prune stale handles if a dialog did not emit a matching end event.
-                    seen.retain(|&h| IsWindow(h as HWND) != 0);
-                    let hint = first_hint(&mut seen, msg.wParam, msg.lParam as u32, || {
+                    seen.prune(|h| IsWindow(h as HWND) != 0);
+                    let hint = seen.notice(msg.wParam, msg.lParam as u32, || {
                         inspect(msg.wParam as HWND, id)
                     });
                     (hint, 2000)
@@ -316,9 +332,19 @@ mod tests {
         );
     }
     #[test]
+    fn a_missing_dialog_end_does_not_silence_a_recycled_handle() {
+        let mut seen = Dialogs::default();
+        let kind = EVENT_SYSTEM_FOREGROUND;
+        assert_eq!(seen.notice(5, kind, || Some(1)), Some(1));
+        assert_eq!(seen.notice(5, kind, || panic!()), None::<u32>);
+        seen.prune(|h| h != 5);
+        assert_eq!(seen.notice(5, kind, || None::<u32>), None);
+        assert_eq!(seen.notice(5, kind, || Some(2)), Some(2));
+    }
+    #[test]
     fn prompt_once_per_dialog_lifetime() {
-        let mut seen = HashSet::new();
-        let mut event = |window, kind, hint| first_hint(&mut seen, window, kind, || hint);
+        let mut seen = Dialogs::default();
+        let mut event = |window, kind, hint| seen.notice(window, kind, || hint);
         assert_eq!(event(1, EVENT_SYSTEM_DIALOGSTART, None), None);
         assert_eq!(event(1, EVENT_SYSTEM_FOREGROUND, Some(1)), Some(1));
         assert_eq!(event(2, EVENT_SYSTEM_DIALOGSTART, Some(2)), Some(2));

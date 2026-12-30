@@ -53,50 +53,85 @@ fn capture(event: &MSLLHOOKSTRUCT) -> Option<Down> {
 }
 
 type Lookup = (usize, SyncSender<Option<Target>>);
+#[derive(Default)]
+enum Gesture {
+    #[default]
+    Idle,
+    First(Down),
+    SuppressUp,
+}
+#[derive(Default)]
+struct Clicks {
+    gesture: Gesture,
+    // OPEN and the matching button-up are delivered independently.
+    request: Option<Target>,
+}
+impl Clicks {
+    fn press(
+        &mut self,
+        click: Option<Down>,
+        follows: impl FnOnce(Down, Down) -> bool,
+        modified: impl FnOnce() -> bool,
+        lookup: impl FnOnce(usize) -> Option<Target>,
+        post: impl FnOnce() -> bool,
+    ) -> Option<()> {
+        let prior = std::mem::take(&mut self.gesture);
+        let click = click?;
+        if !matches!(prior,Gesture::First(prev) if follows(click,prev)) {
+            self.gesture = Gesture::First(click);
+            return None;
+        }
+        if self.request.is_some() || modified() {
+            return None;
+        }
+        let target = lookup(click.root).filter(|t| t.needs_admin)?;
+        if !post() {
+            return None;
+        }
+        self.request = Some(target);
+        self.gesture = Gesture::SuppressUp;
+        Some(())
+    }
+    fn release(&mut self) -> Option<()> {
+        if !matches!(self.gesture, Gesture::SuppressUp) {
+            return None;
+        }
+        self.gesture = Gesture::Idle;
+        Some(())
+    }
+}
 struct State {
     tx: SyncSender<Lookup>,
-    down: Option<Down>,
-    paired_up: bool,
-    request: Option<Target>,
+    clicks: Clicks,
 }
 thread_local! {
     static CURRENT: RefCell<Option<State>> = const {RefCell::new(None)};
 }
 fn pair(state: &mut State, event: &MSLLHOOKSTRUCT) -> Option<()> {
-    let last = state.down.take();
-    state.paired_up = false;
-    let click = capture(event)?;
-    if !last.is_some_and(|prev| unsafe {
-        click.follows(
-            prev,
-            GetDoubleClickTime(),
-            GetSystemMetrics(SM_CXDOUBLECLK),
-            GetSystemMetrics(SM_CYDOUBLECLK),
-        )
-    }) {
-        state.down = Some(click);
-        return None;
-    }
-    if state.request.is_some()
+    state.clicks.press(
+        capture(event),
+        |click, prev| unsafe {
+            click.follows(
+                prev,
+                GetDoubleClickTime(),
+                GetSystemMetrics(SM_CXDOUBLECLK),
+                GetSystemMetrics(SM_CYDOUBLECLK),
+            )
+        },
         || unsafe {
             [VK_CONTROL, VK_MENU, VK_SHIFT]
                 .iter()
                 .any(|k| GetAsyncKeyState(*k as i32) < 0)
-        }
-    {
-        return None;
-    }
-    // The first click has selected the actual item. Shell calls are kept off
-    // the mouse thread. On a timeout Explorer receives the original click.
-    let (reply, rx) = mpsc::sync_channel(1);
-    state.tx.try_send((click.root, reply)).ok()?;
-    let target = rx.recv_timeout(ms(150)).ok()?.filter(|t| t.needs_admin)?;
-    if unsafe { PostThreadMessageW(GetCurrentThreadId(), OPEN, 0, 0) } == 0 {
-        return None;
-    }
-    state.request = Some(target);
-    state.paired_up = true;
-    Some(())
+        },
+        |root| {
+            // Shell calls stay off the mouse thread. Explorer retains the
+            // original click if the selection cannot be resolved in time.
+            let (reply, rx) = mpsc::sync_channel(1);
+            state.tx.try_send((root, reply)).ok()?;
+            rx.recv_timeout(ms(150)).ok()?
+        },
+        || unsafe { PostThreadMessageW(GetCurrentThreadId(), OPEN, 0, 0) != 0 },
+    )
 }
 
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -105,7 +140,7 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let mut guard = cell.try_borrow_mut().ok()?;
             let s = guard.as_mut()?;
             if wp as u32 == WM_LBUTTONUP {
-                return std::mem::take(&mut s.paired_up).then_some(());
+                return s.clicks.release();
             }
             pair(s, unsafe { &*(lp as *const MSLLHOOKSTRUCT) })
         });
@@ -146,15 +181,13 @@ pub fn install(id: u32) -> Result<Listener> {
     CURRENT.with_borrow_mut(|s| {
         *s = Some(State {
             tx,
-            down: None,
-            paired_up: false,
-            request: None,
+            clicks: Clicks::default(),
         })
     });
     Ok(Listener(hook))
 }
 pub fn take() -> Option<Json> {
-    let t = CURRENT.with_borrow_mut(|s| s.as_mut()?.request.take())?;
+    let t = CURRENT.with_borrow_mut(|s| s.as_mut()?.clicks.request.take())?;
     Some(json!({"desktopOpen":true,"file":t.file,"args":t.args,"cwd":t.cwd}))
 }
 
@@ -173,6 +206,60 @@ pub fn validated(msg: &Json) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn click_delivery_and_release_are_independent_one_shot_events() {
+        let click = Down {
+            root: 1,
+            view: 2,
+            x: 0,
+            y: 0,
+            tick: 2,
+        };
+        let press = |s: &mut Clicks, modified, admin: Option<bool>, posted| {
+            s.press(
+                Some(click),
+                |_, _| true,
+                || modified,
+                |_| {
+                    admin.map(|needs_admin| Target {
+                        file: "a".into(),
+                        args: String::new(),
+                        cwd: String::new(),
+                        needs_admin,
+                    })
+                },
+                || posted,
+            )
+        };
+        for (modified, admin, posted) in [
+            (true, Some(true), true),
+            (false, None, true),
+            (false, Some(false), true),
+            (false, Some(true), false),
+        ] {
+            let mut s = Clicks::default();
+            assert!(press(&mut s, false, None, false).is_none());
+            assert!(s.release().is_none());
+            assert!(press(&mut s, modified, admin, posted).is_none());
+            assert!(s.request.is_none() && s.release().is_none());
+        }
+        for take_first in [true, false] {
+            let mut s = Clicks::default();
+            assert!(press(&mut s, false, None, false).is_none());
+            assert!(press(&mut s, false, Some(true), true).is_some());
+            if take_first {
+                assert!(s.request.take().is_some())
+            }
+            assert_eq!(s.release(), Some(()));
+            assert_eq!(s.release(), None);
+            if !take_first {
+                assert!(press(&mut s, false, Some(true), true).is_none());
+                assert!(press(&mut s, false, Some(true), true).is_none());
+                assert!(s.request.take().is_some());
+            }
+            assert!(s.request.take().is_none());
+        }
+    }
     #[test]
     fn double_click_must_be_same_item_area_and_view() {
         let a = Down {
