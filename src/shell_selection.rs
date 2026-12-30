@@ -1,15 +1,16 @@
 //! Read the clicked Explorer view in the child worker's STA. A selection is
 //! only a hint. Never enumerate folder contents, follow links or invoke verbs.
 use crate::{
-    agent::owner,
+    agent::{class, owner},
     com::{DISP, Obj, Ptr, Var, slot},
     common::*,
+    quick_open::{explorer, local_drive, program_name, program_tail},
 };
 use std::os::windows::fs::MetadataExt;
 use windows_sys::{
     Win32::{
-        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, GetLongPathNameW},
-        System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance},
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetLongPathNameW},
+        System::Com::CLSCTX_LOCAL_SERVER,
         UI::Shell::{
             CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY,
             CSIDL_FLAG_DONT_VERIFY, SHGetFolderPathW, SID_STopLevelBrowser, SVGIO_BACKGROUND,
@@ -26,25 +27,11 @@ const BROWSER: GUID = GUID::from_u128(0x000214e2_0000_0000_c000_000000000046);
 fn object(call: impl FnOnce(*mut Ptr) -> i32) -> Option<Obj> {
     let mut p = null_mut();
     let result = call(&mut p);
-    (!p.is_null()).then(|| Obj(p)).filter(|_| result == 0)
+    (!p.is_null()).then(|| Obj(p)).filter(|_| result == S_OK)
 }
 
 fn shell_windows() -> Option<Obj> {
-    object(|out| unsafe {
-        CoCreateInstance(
-            &ShellWindows,
-            null_mut(),
-            CLSCTX_LOCAL_SERVER,
-            &WINDOWS,
-            out,
-        )
-    })
-}
-
-fn class(h: HWND) -> String {
-    let mut buf = [0; 64];
-    unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
-    un(&buf)
+    Obj::instance(&ShellWindows, CLSCTX_LOCAL_SERVER, &WINDOWS).ok()
 }
 
 fn desktop(windows: &Obj) -> Option<Obj> {
@@ -101,35 +88,18 @@ fn folder(windows: &Obj, root: HWND) -> Option<(Obj, HWND)> {
     // Only ask for HWNDs until we have the matching Explorer frame. In
     // particular, never ask for selected items in a background tab.
     let count = windows.get("Count").ok()?.int();
-    for i in 0..count {
-        let Ok(window) = windows.call("Item", &mut [i.into()]).and_then(Var::obj) else {
-            continue;
-        };
-        let Ok(hwnd) = window.get("HWND") else {
-            continue;
-        };
-        let h = hwnd.int() as isize as HWND;
-        if (h == root || unsafe { GetAncestor(h, GA_ROOT) } == root)
-            && let Some(view) = active_view(window, root, false)
-        {
-            return Some(view);
+    (0..count).find_map(|i| {
+        let window = windows.call("Item", &mut [i.into()]).ok()?.obj().ok()?;
+        let h = window.get("HWND").ok()?.int() as isize as HWND;
+        if h != root && unsafe { GetAncestor(h, GA_ROOT) } != root {
+            return None;
         }
-    }
-    None
-}
-
-fn candidate(path: &str) -> bool {
-    if let Some(prefix) = path
-        .get(..path.len().saturating_sub(4))
-        .filter(|p| path[p.len()..].eq_ignore_ascii_case(".lnk"))
-    {
-        return crate::quick_open::executable_name(&format!("{prefix}.exe"));
-    }
-    crate::quick_open::executable_name(path)
+        active_view(window, root, false)
+    })
 }
 
 fn local_candidate(path: &str) -> bool {
-    candidate(path) && matches!(unsafe { GetDriveTypeW(w(&path[..3]).as_ptr()) }, 2 | 3 | 6)
+    program_name(path) && local_drive(path)
 }
 
 fn desktop_file(id: u32, item: &str) -> Result<Option<String>> {
@@ -181,10 +151,7 @@ fn unique_desktop_file(
     item: &str,
     lookup: impl Fn(u32, &str) -> Result<Option<String>>,
 ) -> Option<String> {
-    if item.contains(['\\', '/', ':'])
-        || item.encode_utf16().count() > 255
-        || !candidate(&format!("C:\\{item}"))
-    {
+    if item.contains('\\') || item.encode_utf16().count() > 255 || !program_tail(item) {
         return None;
     }
     // DOS devices remain reserved even with a file extension.
@@ -195,12 +162,7 @@ fn unique_desktop_file(
     ) || base
         .strip_prefix("COM")
         .or_else(|| base.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
+        .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n))
     {
         return None;
     }
@@ -256,19 +218,8 @@ pub fn selected(root: HWND) -> Option<String> {
         _ => return None,
     };
     let id = owner(root);
-    let p = Handle::process(id).ok()?;
-    let explorer = system("kernel32.dll")
-        .parent()?
-        .parent()?
-        .join("explorer.exe");
-    if session(id).ok()? != session(pid()).ok()?
-        || !p
-            .path()
-            .ok()?
-            .as_os_str()
-            .eq_ignore_ascii_case(explorer.as_os_str())
-        || sid_of(p.token().ok()?.0).ok()? != sid().ok()?
-    {
+    let p = explorer(id, session(pid()).ok()?)?;
+    if sid_of(p.token().ok()?.0).ok()? != sid().ok()? {
         return None;
     }
     let windows = shell_windows()?;
@@ -351,7 +302,7 @@ mod tests {
             r"D:\桌面\啟動器.LnK",
             r"C:\A B.EXE",
         ] {
-            assert!(candidate(good), "{good}");
+            assert!(program_name(good), "{good}");
         }
         for bad in [
             "",
@@ -366,7 +317,7 @@ mod tests {
             "C:\\foo\0bar.lnk",
             "C:\\test\u{202e}.exe",
         ] {
-            assert!(!candidate(bad), "{bad}");
+            assert!(!program_name(bad), "{bad}");
         }
     }
     #[test]

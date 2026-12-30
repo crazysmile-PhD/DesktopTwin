@@ -78,6 +78,7 @@ pub struct Window {
 }
 
 pub const LIST_LIMIT: usize = 64;
+pub const HISTORY_LIMIT: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -170,7 +171,7 @@ impl Launch {
         }
         self.quick_targets.retain(|p| !p.eq_ignore_ascii_case(path));
         self.quick_targets.insert(0, path.to_owned());
-        self.quick_targets.truncate(8);
+        self.quick_targets.truncate(HISTORY_LIMIT);
         true
     }
     pub fn select(&mut self, p: String, args: String) {
@@ -183,7 +184,7 @@ impl Launch {
         self.recent_targets
             .retain(|a| a.to_lowercase() != p.to_lowercase());
         self.recent_targets.insert(0, p.clone());
-        self.recent_targets.truncate(8);
+        self.recent_targets.truncate(HISTORY_LIMIT);
         self.target_path = Some(p);
         self.target_arguments = args
     }
@@ -294,16 +295,16 @@ impl Settings {
             c.session.desktop_width = 1920;
             c.session.desktop_height = 1080
         }
-        let mut seen = std::collections::HashSet::new();
-        c.launch
-            .recent_targets
-            .retain(|x| !x.trim().is_empty() && seen.insert(x.to_lowercase()));
-        c.launch.recent_targets.truncate(8);
-        seen.clear();
-        c.launch
-            .quick_targets
-            .retain(|p| crate::quick_open::executable_name(p) && seen.insert(p.to_lowercase()));
-        c.launch.quick_targets.truncate(8);
+        let clean = |paths: &mut Vec<String>, valid: fn(&str) -> bool| {
+            let mut seen = std::collections::HashSet::new();
+            paths.retain(|p| valid(p) && seen.insert(p.to_lowercase()));
+            paths.truncate(HISTORY_LIMIT);
+        };
+        clean(&mut c.launch.recent_targets, |p| !p.trim().is_empty());
+        clean(
+            &mut c.launch.quick_targets,
+            crate::quick_open::executable_name,
+        );
         if !c.launch.permitted() {
             c.launch.auto_launch_on_connect = false;
         }

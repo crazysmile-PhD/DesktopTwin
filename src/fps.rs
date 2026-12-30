@@ -616,43 +616,31 @@ impl Opt {
                     .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
                     .with_context(|| format!("missing value for {k}"))
             };
+            let number = |v: &str, max| {
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=max).contains(n) && v.bytes().all(|b| b.is_ascii_digit()))
+                    .with_context(|| format!("{k} expects an integer from 1 to {max}"))
+            };
+            let process_name = |v: &str| -> Result<String> {
+                let name = stem(v);
+                ensure!(
+                    !name.is_empty()
+                        && name.trim() == name
+                        && !name.ends_with('.')
+                        && name.encode_utf16().count() <= 255
+                        && !name.chars().any(|c| c.is_control())
+                        && !name.contains(['/', ':', '\\', '*', '?', '<', '>', '|', '"']),
+                    "expected executable name for {k}"
+                );
+                Ok(name.to_owned())
+            };
             match k.as_str() {
                 "--out" => opt.out = value()?.into(),
-                "--seconds" | "--game-pid" => {
-                    let v = value()?;
-                    let max = if k == "--seconds" {
-                        3600
-                    } else {
-                        i32::MAX as u32
-                    };
-                    let n = v
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|n| (1..=max).contains(n) && v.bytes().all(|b| b.is_ascii_digit()))
-                        .with_context(|| format!("{k} expects an integer from 1 to {max}"))?;
-                    if k == "--seconds" {
-                        opt.seconds = n;
-                    } else {
-                        opt.pid = n;
-                    }
-                }
-                "--game" | "--process" => {
-                    let name = stem(value()?);
-                    ensure!(
-                        !name.is_empty()
-                            && name.trim() == name
-                            && !name.ends_with('.')
-                            && name.encode_utf16().count() <= 255
-                            && !name.chars().any(|c| c.is_control())
-                            && !name.contains(['/', ':', '\\', '*', '?', '<', '>', '|', '"']),
-                        "expected executable name for {k}"
-                    );
-                    if k == "--game" {
-                        opt.game = name.to_owned();
-                    } else {
-                        opt.process = name.to_owned();
-                    }
-                }
+                "--seconds" => opt.seconds = number(value()?, 3600)?,
+                "--game-pid" => opt.pid = number(value()?, i32::MAX as u32)?,
+                "--game" => opt.game = process_name(value()?)?,
+                "--process" => opt.process = process_name(value()?)?,
                 _ => bail!("unknown argument {k}"),
             }
         }
@@ -825,21 +813,21 @@ fn live_mode(path: &Path, args: &[String]) -> Result<bool> {
     Ok(live)
 }
 pub fn run(args: &[String]) -> i32 {
-    let live = match live_mode(&exe(), args) {
-        Ok(live) => live,
+    match live_mode(&exe(), args) {
+        Ok(false) => {}
+        Ok(true) => {
+            return match live_console() {
+                Ok(()) => 0,
+                Err(e) => {
+                    println!("{}", json!({"ok":false,"error":format!("{e:#}")}));
+                    1
+                }
+            };
+        }
         Err(e) => {
             println!("{}", json!({"ok":false,"error":e.to_string()}));
             return 2;
         }
-    };
-    if live {
-        return match live_console() {
-            Ok(()) => 0,
-            Err(e) => {
-                println!("{}", json!({"ok":false,"error":format!("{e:#}")}));
-                1
-            }
-        };
     }
     let mut dir = Some(exe().parent().unwrap().join("FPS"));
     let (code, v) = match Opt::parse(args) {

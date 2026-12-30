@@ -1,27 +1,10 @@
 //! Read-only compatibility check. Never inspect process memory, inject input,
 //! change privileges or disclose the user's paths or command lines.
 use crate::common::*;
-use windows_sys::Win32::Security::*;
 fn level(process: u32, expected: u32) -> Result<u32> {
-    unsafe {
-        let p = Handle::wrap(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process))?;
-        ensure!(session(process)? == expected);
-        let token = p.token()?;
-        let mut buf = [0u64; 96];
-        let mut n = 0;
-        yes(GetTokenInformation(
-            token.0,
-            TokenIntegrityLevel,
-            buf.as_mut_ptr().cast(),
-            size_of::<[u64; 96]>() as _,
-            &mut n,
-        ))?;
-        let sid = (*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())).Label.Sid;
-        ensure!(IsValidSid(sid) != 0);
-        let count = *GetSidSubAuthorityCount(sid);
-        ensure!(count > 0);
-        Ok(*GetSidSubAuthority(sid, (count - 1) as u32))
-    }
+    let p = Handle::wrap(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) })?;
+    ensure!(session(process)? == expected);
+    token_integrity(&p.token()?)
 }
 fn role(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
@@ -94,19 +77,18 @@ pub fn check_existing(id: u32, file: &str, admin: bool) -> Result<()> {
         return Ok(());
     }
     for (p, name) in crate::fps::processes(id)? {
-        if role(&name) != Some("tool") {
-            continue;
-        }
-        if let Ok(h) = Handle::process(p) {
-            if h.path().is_ok_and(|path| {
-                path.as_os_str()
-                    .eq_ignore_ascii_case(std::ffi::OsStr::new(file))
-            }) && level(p, id).is_ok_and(|n| n < 0x3000)
-            {
-                bail!(
-                    "BetterGI 已以普通权限运行。请停止任务并从托盘完全退出 BetterGI 后再启动。更改权限不会影响现有进程。"
-                )
-            }
+        if role(&name) == Some("tool")
+            && let Ok(h) = Handle::process(p)
+            && h.path()
+                .is_ok_and(|path| path.as_os_str().eq_ignore_ascii_case(file))
+            && session(p).ok() == Some(id)
+            && h.token()
+                .and_then(|t| token_integrity(&t))
+                .is_ok_and(|n| n < 0x3000)
+        {
+            bail!(
+                "BetterGI 已以普通权限运行。请停止任务并从托盘完全退出 BetterGI 后再启动。更改权限不会影响现有进程。"
+            )
         }
     }
     Ok(())

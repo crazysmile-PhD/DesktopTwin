@@ -1,8 +1,14 @@
 //! One explicit click launches only the checked rows of a local GUI snapshot.
 //! Serialize creation receipts, never window waits. Track each result separately.
 use crate::common::ListProgress as Progress;
-use crate::{bridge, common::*, launch_watch, settings::LaunchItem, shell_target::Target};
-use std::collections::HashSet;
+use crate::{
+    bridge::{self, LaunchOptions, Started},
+    common::*,
+    launch_watch::{self, displayed},
+    settings::LaunchItem,
+    shell_target::Target,
+};
+use std::collections::{HashMap, HashSet};
 
 struct Row {
     source: String,
@@ -10,12 +16,23 @@ struct Row {
 }
 
 impl Progress {
-    fn status(state: &str, detail: String) -> Self {
+    fn status(state: &str) -> Self {
         Self {
             state: state.into(),
-            detail,
+            detail: if state == "cancelled" {
+                "分身已改变。".into()
+            } else {
+                String::new()
+            },
             reused: state == "focused",
             pending: matches!(state, "queued" | "starting" | "waiting"),
+        }
+    }
+
+    fn failed(detail: String) -> Self {
+        Self {
+            detail,
+            ..Self::status("failed")
         }
     }
 
@@ -23,7 +40,7 @@ impl Progress {
         // A responsive window is usable during the post-launch health check.
         // A transient failure is not a final outcome until the watcher stops.
         Self {
-            pending: !done && !success(&state),
+            pending: !done && !displayed(&state),
             state,
             detail: String::new(),
             reused,
@@ -46,19 +63,21 @@ fn checked(items: &[LaunchItem]) -> Vec<String> {
         .collect()
 }
 
-fn success(state: &str) -> bool {
-    matches!(
-        state,
-        "visible" | "background" | "focused" | "hypWindow" | "handoff"
-    )
-}
-fn summarize(state: &str) -> &str {
-    match state {
-        "queued" => "排队中",
-        "duplicate" => "与已选程序重复，已跳过",
-        "cancelled" => "已取消",
-        other => launch_watch::message(other).trim_end_matches(" · 点此查看"),
+// Distinct shortcuts to the same executable must not reuse one another's window.
+type Commands = HashMap<String, HashSet<(String, String)>>;
+
+fn options<'a>(seen: &mut Commands, target: &'a Target) -> Option<LaunchOptions<'a>> {
+    let commands = seen.entry(target.file.to_lowercase()).or_default();
+    if !commands.insert((target.args.clone(), target.cwd.to_lowercase())) {
+        return None;
     }
+    Some(LaunchOptions {
+        watch: true,
+        reuse: commands.len() == 1,
+        interactive: true,
+        cwd: Some(&target.cwd),
+        attached: false,
+    })
 }
 
 impl Batch {
@@ -79,14 +98,32 @@ impl Batch {
             .iter()
             .map(|s| Row {
                 source: s.clone(),
-                progress: Progress::status("queued", String::new()),
+                progress: Progress::status("queued"),
             })
             .collect();
         let active = Arc::new(AtomicBool::new(true));
         let token = active.clone();
         thread::spawn(move || {
             let apartment = crate::com::Apartment::new();
-            let mut seen = HashSet::new();
+            let mut seen = Commands::new();
+            let mut dispatch = |source: &str| -> Result<Option<Started>> {
+                ensure!(apartment.is_ok(), "无法读取程序信息。");
+                ensure!(LaunchItem::valid_source(source), "无效的程序路径。");
+                let target = crate::pin_choice::resolve(source)?;
+                let Some(options) = options(&mut seen, &target) else {
+                    return Ok(None);
+                };
+                bridge::dispatch(
+                    session_id,
+                    &target.file,
+                    &target.args,
+                    true,
+                    &token,
+                    None,
+                    options,
+                )
+                .map(Some)
+            };
             for (index, source) in paths.iter().enumerate() {
                 if !token.load(Ordering::Acquire) || child().ok() != Some(Some(session_id)) {
                     for i in index..paths.len() {
@@ -94,65 +131,35 @@ impl Batch {
                             epoch,
                             serial,
                             i,
-                            Progress::status("cancelled", "分身已改变。".into()),
+                            Progress::status("cancelled"),
                         ));
                     }
                     break;
                 }
-                let post = |state: &str, detail: String| {
-                    mail.post(Event::ListProgress(
-                        epoch,
-                        serial,
-                        index,
-                        Progress::status(state, detail),
-                    ))
+                let sender = mail.clone();
+                let post = move |progress| {
+                    sender.post(Event::ListProgress(epoch, serial, index, progress))
                 };
-                post("starting", String::new());
-                let result = (|| -> Result<()> {
-                    ensure!(apartment.is_ok(), "无法读取程序信息。");
-                    ensure!(LaunchItem::valid_source(source), "无效的程序路径。");
-                    let (_, target) = crate::pin_choice::resolve(source)?;
-                    let key = (
-                        target.file.to_lowercase(),
-                        target.args.clone(),
-                        target.cwd.to_lowercase(),
-                    );
-                    if !seen.insert(key) {
-                        post("duplicate", String::new());
-                        return Ok(());
-                    }
-                    let started = dispatch(session_id, &target, &token)?;
-                    match started {
-                        bridge::Started::Focused(_) => post("focused", String::new()),
-                        bridge::Started::Rejected(reason) => bail!("{reason}"),
-                        bridge::Started::Elevation(_) => bail!("Windows 未授予所需的权限。"),
-                        bridge::Started::Process(_, None) => post("unknown", String::new()),
-                        bridge::Started::Process(_, Some(watch)) => {
-                            post("waiting", String::new());
-                            let m = mail.clone();
-                            let active = token.clone();
-                            thread::spawn(move || {
-                                let reused = watch.reused;
-                                let update = |state: String, done: bool| {
-                                    m.post(Event::ListProgress(
-                                        epoch,
-                                        serial,
-                                        index,
-                                        Progress::window(state, done, reused),
-                                    ))
-                                };
-                                if watch.receive_reports(&active, update).is_err()
-                                    && active.load(Ordering::Acquire)
-                                {
-                                    update("unknown".into(), true);
-                                }
+                post(Progress::status("starting"));
+                match dispatch(source) {
+                    Ok(None) => post(Progress::status("duplicate")),
+                    Ok(Some(Started::Focused(_))) => post(Progress::status("focused")),
+                    Ok(Some(Started::Process(_, None))) => post(Progress::status("unknown")),
+                    Ok(Some(Started::Process(_, Some(watch)))) => {
+                        post(Progress::status("waiting"));
+                        let active = token.clone();
+                        thread::spawn(move || {
+                            let reused = watch.reused;
+                            watch.track(&active, |state, done| {
+                                post(Progress::window(state, done, reused))
                             });
-                        }
+                        });
                     }
-                    Ok(())
-                })();
-                if let Err(e) = result {
-                    post("failed", format!("{e:#}"));
+                    Ok(Some(Started::Rejected(reason))) => post(Progress::failed(reason)),
+                    Ok(Some(Started::Elevation(_))) => {
+                        post(Progress::failed("Windows 未授予所需的权限。".into()))
+                    }
+                    Err(e) => post(Progress::failed(format!("{e:#}"))),
                 }
             }
             mail.post(Event::ListDispatched(epoch, serial));
@@ -174,13 +181,13 @@ impl Batch {
     }
     pub fn label(&self) -> String {
         let n = self.rows.len();
-        let ready = self
-            .rows
-            .iter()
-            .filter(|r| success(&r.progress.state))
-            .count();
-        let pending = self.rows.iter().filter(|r| r.progress.pending).count();
-        let reused = self.rows.iter().filter(|r| r.progress.reused).count();
+        let (mut ready, mut pending, mut reused) = (0, 0, 0);
+        for row in &self.rows {
+            let p = &row.progress;
+            ready += usize::from(displayed(&p.state));
+            pending += usize::from(p.pending);
+            reused += usize::from(p.reused);
+        }
         let failed = n - ready - pending;
         if failed > 0 {
             format!("已显示 {ready}/{n} · {failed} 项需查看")
@@ -201,7 +208,10 @@ impl Batch {
                     "background" if p.reused => "原窗口在后台，可从分身任务栏切换",
                     "visible" if p.reused => "已显示原窗口",
                     "minimized" => "窗口已最小化，请从分身任务栏还原",
-                    other => summarize(other),
+                    "queued" => "排队中",
+                    "duplicate" => "与已选程序重复，已跳过",
+                    "cancelled" => "已取消",
+                    other => launch_watch::message(other).trim_end_matches(" · 点此查看"),
                 };
                 let suffix = if p.detail.is_empty() {
                     String::new()
@@ -220,27 +230,27 @@ impl Drop for Batch {
         self.active.store(false, Ordering::Release)
     }
 }
-fn dispatch(id: u32, target: &Target, active: &AtomicBool) -> Result<bridge::Started> {
-    bridge::dispatch(
-        id,
-        &target.file,
-        &target.args,
-        true,
-        active,
-        None,
-        bridge::LaunchOptions {
-            watch: true,
-            reuse: true,
-            interactive: true,
-            cwd: Some(&target.cwd),
-            attached: false,
-        },
-    )
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn different_workspaces_are_dispatched_separately_even_with_default_folder_last() {
+        let mut seen = Commands::new();
+        let mut t = Target {
+            file: r"C:\Tools\Editor.exe".into(),
+            args: String::new(),
+            cwd: r"D:\Work".into(),
+            needs_admin: false,
+        };
+        assert!(options(&mut seen, &t).is_some());
+        t.cwd = r"C:\Tools".into();
+        assert!(!options(&mut seen, &t).unwrap().reuse);
+        t.cwd = r"c:\TOOLS".into();
+        assert!(options(&mut seen, &t).is_none());
+        t.args = "--new".into();
+        assert!(!options(&mut seen, &t).unwrap().reuse);
+    }
     #[test]
     fn only_checked_items_are_sent_in_visual_order() {
         let item = |path: &str, checked| LaunchItem {
@@ -270,12 +280,12 @@ mod tests {
             rows: ["Item A", "Item B", "Item C"]
                 .map(|s| Row {
                     source: s.to_owned(),
-                    progress: Progress::status("queued", String::new()),
+                    progress: Progress::status("queued"),
                 })
                 .into(),
         };
-        batch.update(1, Progress::status("failed", "文件已移动".into()));
-        batch.update(2, Progress::status("waiting", String::new()));
+        batch.update(1, Progress::failed("文件已移动".into()));
+        batch.update(2, Progress::status("waiting"));
         assert!(batch.label().contains("0/3") && batch.pending());
         batch.update(0, Progress::window("background".into(), false, true));
         batch.update(2, Progress::window("hypWindow".into(), true, false));

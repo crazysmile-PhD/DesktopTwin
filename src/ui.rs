@@ -2,7 +2,7 @@
 use crate::{
     agent::cursor,
     common::*,
-    settings::{Settings, tr},
+    settings::{HISTORY_LIMIT, Settings, tr},
 };
 use std::cell::RefCell;
 use windows_sys::Win32::{
@@ -58,7 +58,7 @@ pub const CLEAR_RECENTS: u32 = 139;
 pub const SHOW_LAUNCH: u32 = 140;
 pub const LAUNCH_LIST: u32 = 141;
 pub const QUICK_FIRST: u32 = 220;
-const QUICK_COUNT: usize = 8;
+pub const QUICK_LAST: u32 = QUICK_FIRST + HISTORY_LIMIT as u32 - 1;
 
 pub const RESOLUTIONS: [(i32, i32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
 const CLASS: &str = "DesktopTwin.Rust";
@@ -87,6 +87,12 @@ fn resize_now(h: HWND) {
         position_children(p);
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+struct ButtonHit {
+    id: u32,
+    revision: isize,
+    bounds: [i32; 4],
+}
 #[derive(Default)]
 struct Visual {
     status: String,
@@ -97,7 +103,7 @@ struct Visual {
     live: bool,
     actions: Vec<(u32, String, bool)>,
     quick_paths: Vec<String>,
-    pressed: Option<(u32, isize, [i32; 4])>,
+    pressed: Option<ButtonHit>,
     quick_revision: isize,
     hits: Vec<(RECT, u32)>,
     start: RECT,
@@ -131,7 +137,7 @@ unsafe fn round(dc: HDC, r: &RECT, c: u32, k: i32) {
     SelectObject(dc, old);
     DeleteObject(b);
 }
-unsafe fn text_font(sz: i32, weight: i32) -> HFONT {
+pub(super) unsafe fn text_font(sz: i32, weight: i32) -> HFONT {
     CreateFontW(
         -sz,
         0,
@@ -170,7 +176,7 @@ fn button_width(label: &str) -> i32 {
         .map(|c| if c.is_ascii() { 8 } else { 14 })
         .sum::<i32>()
 }
-// Keep room for the two primary actions even on narrow or highly scaled displays.
+// Keep room for primary actions even on narrow or highly scaled displays.
 fn toolbar_inset(v: &Visual, width: i32, dp: impl Fn(i32) -> i32) -> i32 {
     if v.launch.is_empty() {
         return dp(if v.show_fps { 145 } else { 28 });
@@ -219,51 +225,34 @@ unsafe fn paint(h: HWND, bar: bool) {
             let mut right = width - dp(10);
             let left = toolbar_inset(v, width, dp);
             let launching = !v.launch.is_empty();
-            for (cmd, label, on) in &v.actions {
+            for &(cmd, ref label, on) in &v.actions {
                 let bw = dp(button_width(label).clamp(42, 156));
-                if right - bw < left && *cmd != MENU {
+                if right - bw < left && cmd != MENU {
                     continue;
                 }
-                let shortcut = (QUICK_FIRST..QUICK_FIRST + QUICK_COUNT as u32).contains(cmd);
-                if shortcut && !fits_shortcut(dc, label, dp(13), bw - dp(8)) {
+                let recent = shortcut(cmd);
+                if recent && !fits_shortcut(dc, label, dp(13), bw - dp(8)) {
                     continue;
                 }
                 let r = rect4(right - bw, dp(8), bw, height - dp(16));
-                let hover = v.hover == *cmd;
-                if hover || *on || *cmd == MENU || shortcut || *cmd == LAUNCH_LIST {
-                    round(
-                        dc,
-                        &r,
-                        if *cmd == MENU {
-                            0xd3d067
-                        } else if *cmd == LAUNCH_LIST {
-                            if hover { 0x405869 } else { 0x293d4e }
-                        } else if hover {
-                            0x514339
-                        } else {
-                            0x413831
-                        },
-                        dp(12),
-                    )
+                let fg = match cmd {
+                    MENU => 0x231711,
+                    LAUNCH_LIST => 0x9adeff,
+                    _ if on => 0xd3d067,
+                    _ => 0xeeeae2,
+                };
+                let bg = match (cmd, v.hover == cmd) {
+                    (MENU, _) => Some(0xd3d067),
+                    (LAUNCH_LIST, true) => Some(0x405869),
+                    (LAUNCH_LIST, false) => Some(0x293d4e),
+                    (_, true) => Some(0x514339),
+                    _ => (on || recent).then_some(0x413831),
+                };
+                if let Some(color) = bg {
+                    round(dc, &r, color, dp(12));
                 }
-                txt(
-                    dc,
-                    label,
-                    dp(13),
-                    500,
-                    if *cmd == MENU {
-                        0x231711
-                    } else if *cmd == LAUNCH_LIST {
-                        0x9adeff
-                    } else if *on {
-                        0xd3d067
-                    } else {
-                        0xeeeae2
-                    },
-                    r,
-                    DT_CENTER,
-                );
-                v.hits.push((r, *cmd));
+                txt(dc, label, dp(13), 500, fg, r, DT_CENTER);
+                v.hits.push((r, cmd));
                 right -= bw + dp(4)
             }
             if launching && left > dp(48) {
@@ -514,20 +503,25 @@ pub fn assert_launch_buttons(bar: HWND) {
         }
     });
 }
-fn hit(bar: bool, p: POINT) -> u32 {
+fn hit(bar: bool, lp: isize) -> Option<ButtonHit> {
+    let p = POINT {
+        x: lp as i16 as _,
+        y: (lp >> 16) as i16 as _,
+    };
     PAINT.with_borrow(|v| unsafe {
-        if bar {
-            v.hits
-                .iter()
-                .find(|(r, _)| PtInRect(r, p) != 0)
-                .map_or(0, |x| x.1)
-        } else if !v.live && v.ready && PtInRect(&v.copy, p) != 0 {
-            COPY
-        } else if !v.live && v.ready && PtInRect(&v.start, p) != 0 {
-            START
+        let buttons = if bar {
+            v.hits.as_slice()
+        } else if !v.live && v.ready {
+            &[(v.copy, COPY), (v.start, START)]
         } else {
-            0
-        }
+            return None;
+        };
+        let &(r, id) = buttons.iter().find(|(r, _)| PtInRect(r, p) != 0)?;
+        Some(ButtonHit {
+            id,
+            revision: v.quick_revision,
+            bounds: [r.left, r.top, r.right, r.bottom],
+        })
     })
 }
 pub fn update_rate(bar: HWND, rate: String) {
@@ -556,7 +550,7 @@ pub fn update_launch(bar: HWND, label: String) {
 fn recent_actions(paths: &[String]) -> Vec<(u32, String, bool)> {
     let stems: Vec<_> = paths
         .iter()
-        .take(QUICK_COUNT)
+        .take(HISTORY_LIMIT)
         .enumerate()
         .filter_map(|(i, path)| {
             let name = Path::new(path).file_stem()?.to_str()?;
@@ -579,8 +573,9 @@ fn recent_actions(paths: &[String]) -> Vec<(u32, String, bool)> {
 }
 fn toolbar_actions(s: &Settings, live: bool, full: bool) -> Vec<(u32, String, bool)> {
     let a = &s.session;
+    let can_control = live && !a.watch_mode;
     let mut items = vec![(MENU, tr("Main.ControlCenter"), false)];
-    if live && !a.watch_mode {
+    if can_control {
         let count = s.launch.items().iter().filter(|item| item.checked).count();
         items.push((
             LAUNCH_LIST,
@@ -657,7 +652,7 @@ fn toolbar_actions(s: &Settings, live: bool, full: bool) -> Vec<(u32, String, bo
             a.watch_mode,
         ),
     ]);
-    if live && !a.watch_mode {
+    if can_control {
         items.push((TASK, tr("Main.SwitchWindow"), false));
     }
     items
@@ -734,16 +729,10 @@ pub fn update(
     }
 }
 fn shortcut(id: u32) -> bool {
-    (QUICK_FIRST..QUICK_FIRST + QUICK_COUNT as u32).contains(&id)
+    matches!(id, QUICK_FIRST..=QUICK_LAST)
 }
 pub fn action_current(id: u32, revision: isize) -> bool {
     !shortcut(id) || PAINT.with_borrow(|v| v.quick_revision == revision)
-}
-fn button_at(id: u32) -> Option<(u32, isize, [i32; 4])> {
-    PAINT.with_borrow(|v| {
-        let (r, _) = v.hits.iter().find(|(_, cmd)| *cmd == id)?;
-        Some((id, v.quick_revision, [r.left, r.top, r.right, r.bottom]))
-    })
 }
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(h);
@@ -764,46 +753,37 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
             return DefWindowProcW(h, msg, wp, lp);
         }
         WM_LBUTTONDOWN if bar => {
-            let p = POINT {
-                x: lp as i16 as _,
-                y: (lp >> 16) as i16 as _,
-            };
-            let id = hit(true, p);
-            let press = button_at(id);
+            let press = hit(true, lp);
             PAINT.with_borrow_mut(|v| v.pressed = press);
             if press.is_some() {
                 SetCapture(h);
             }
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
-            let at = POINT {
-                x: lp as i16 as _,
-                y: (lp >> 16) as i16 as _,
-            };
-            let hit = hit(bar, at);
-            if hit > 0 {
+            let button = hit(bar, lp);
+            if button.is_some() {
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
             if msg == WM_LBUTTONUP {
                 if bar {
                     let press = PAINT.with_borrow_mut(|v| v.pressed.take());
-                    let matched = press.is_some() && press == button_at(hit);
                     if GetCapture() == h {
                         ReleaseCapture();
                     }
-                    if !matched {
+                    if press != button {
                         return 0;
                     }
                 }
-                if hit != 0 {
-                    let revision = if shortcut(hit) {
-                        PAINT.with_borrow(|v| v.quick_revision)
+                if let Some(button) = button {
+                    let revision = if shortcut(button.id) {
+                        button.revision
                     } else {
                         0
                     };
-                    PostMessageW(dest, ACTION, hit as _, revision);
+                    PostMessageW(dest, ACTION, button.id as _, revision);
                 }
             } else {
+                let hit = button.map_or(0, |button| button.id);
                 PAINT.with_borrow_mut(|v| {
                     if v.hover != hit {
                         v.hover = hit;
@@ -1132,6 +1112,20 @@ pub fn open(h: HWND, s: &str) {
     }
 }
 
+unsafe fn show_menu(h: HWND, menu: HMENU, at: POINT) -> u32 {
+    SetForegroundWindow(h);
+    let id = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+        at.x,
+        at.y,
+        0,
+        h,
+        null(),
+    );
+    DestroyMenu(menu);
+    id as u32
+}
 pub fn recent_menu(h: HWND, bar: HWND, s: &Settings) -> u32 {
     let paths = &s.launch.quick_targets;
     if s.session.watch_mode || paths.is_empty() {
@@ -1143,7 +1137,7 @@ pub fn recent_menu(h: HWND, bar: HWND, s: &Settings) -> u32 {
             return 0;
         }
         AppendMenuW(m, MF_GRAYED, 0, w("打开或切换程序 · 普通权限").as_ptr());
-        for (i, path) in paths.iter().take(QUICK_COUNT).enumerate() {
+        for (i, path) in paths.iter().take(HISTORY_LIMIT).enumerate() {
             AppendMenuW(
                 m,
                 MF_STRING,
@@ -1169,18 +1163,7 @@ pub fn recent_menu(h: HWND, bar: HWND, s: &Settings) -> u32 {
             });
             at.y = r.bottom;
         }
-        SetForegroundWindow(h);
-        let id = TrackPopupMenu(
-            m,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
-            at.x,
-            at.y,
-            0,
-            h,
-            null(),
-        );
-        DestroyMenu(m);
-        id as u32
+        show_menu(h, m, at)
     }
 }
 pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full: bool) -> u32 {
@@ -1245,22 +1228,19 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
             }
         }
         // Keep the optional single-program automation settings away from the checklist.
-        let single = sub(m, "单个程序与自动启动");
         {
-            let m = single;
+            let m = sub(m, "单个程序与自动启动");
+            let elevated = l.run_as_administrator;
+            let can_launch = admin || !elevated;
             add(m, SET, "Menu.SelectTarget", false);
             if let Some(file) = &l.target_path {
-                if can_control && (admin || !l.run_as_administrator) {
-                    add(
-                        m,
-                        LAUNCH,
-                        if l.run_as_administrator {
-                            "仅启动此目标（管理员）"
-                        } else {
-                            "Menu.LaunchTarget"
-                        },
-                        false,
-                    );
+                if can_control && can_launch {
+                    let text = if elevated {
+                        "仅启动此目标（管理员）"
+                    } else {
+                        "Menu.LaunchTarget"
+                    };
+                    add(m, LAUNCH, text, false);
                 }
                 let label = format!("{}   {}", file, l.target_arguments);
                 AppendMenuW(m, MF_GRAYED, 0, w(label.replace('&', "&&")).as_ptr());
@@ -1277,20 +1257,16 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
                     )
                 }
             }
-            if admin || l.run_as_administrator {
-                add(m, ADMIN, "Menu.RunAsAdmin", l.run_as_administrator);
+            if admin || elevated {
+                add(m, ADMIN, "Menu.RunAsAdmin", elevated);
             }
-            if admin || !l.run_as_administrator || l.auto_launch_on_connect {
-                add(
-                    m,
-                    AUTO,
-                    if l.run_as_administrator {
-                        "Menu.AutoLaunchElevated"
-                    } else {
-                        "Menu.AutoLaunch"
-                    },
-                    l.auto_launch_on_connect,
-                );
+            if can_launch || l.auto_launch_on_connect {
+                let text = if elevated {
+                    "Menu.AutoLaunchElevated"
+                } else {
+                    "Menu.AutoLaunch"
+                };
+                add(m, AUTO, text, l.auto_launch_on_connect);
             }
         }
         sep(m);
@@ -1354,26 +1330,49 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
             );
         }
         add(m, CLOSE, "Tray.Exit", false);
-        SetForegroundWindow(h);
-        let p = cursor();
-        let r = rect(bar);
-        let (x, y) = if from_tray {
-            (p.x, p.y)
+        let at = if from_tray {
+            cursor()
         } else {
-            (r.right - dpi(h, 10), r.bottom)
+            let r = rect(bar);
+            POINT {
+                x: r.right - dpi(h, 10),
+                y: r.bottom,
+            }
         };
-        let res = TrackPopupMenu(
-            m,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
-            x,
-            y,
-            0,
-            h,
-            null(),
-        );
-        DestroyMenu(m);
-        res as u32
+        show_menu(h, m, at)
     }
+}
+pub(super) unsafe fn dialog_control(
+    parent: HWND,
+    font: HFONT,
+    id: i32,
+    class: &str,
+    text: &str,
+    style: u32,
+    (x, y, width, height): (i32, i32, i32, i32),
+) -> HWND {
+    let control = CreateWindowExW(
+        if class == "SysListView32" {
+            WS_EX_CLIENTEDGE
+        } else {
+            0
+        },
+        w(class).as_ptr(),
+        w(text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        x,
+        y,
+        width,
+        height,
+        parent,
+        id as HMENU,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if !control.is_null() {
+        SendMessageW(control, WM_SETFONT, font as _, 0);
+    }
+    control
 }
 unsafe extern "system" fn dlg(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
@@ -1430,47 +1429,17 @@ pub fn prompt(
         if win.is_null() {
             return (2, String::new());
         }
-        let font = CreateFontW(
-            -dp(14),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w("Microsoft YaHei UI").as_ptr(),
-        );
-        let make = |id: usize, cls: &str, s: &str, style: u32, r: RECT| {
-            let c = CreateWindowExW(
-                0,
-                w(cls).as_ptr(),
-                w(s).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                win,
-                id as _,
-                module,
-                null(),
-            );
-            SendMessageW(c, WM_SETFONT, font as _, 1);
-            c
+        let font = text_font(dp(14), 400);
+        let make = |id, class, text, style, bounds| {
+            dialog_control(win, font, id, class, text, style, bounds)
         };
         let (cw, ch) = client(win);
         make(
             11,
             "STATIC",
             text,
-            SS_NOPREFIX as u32,
-            rect4(dp(17), dp(12), cw - dp(34), dp(24)),
+            SS_NOPREFIX,
+            (dp(17), dp(12), cw - dp(34), dp(24)),
         );
         let edit = make(
             10,
@@ -1483,15 +1452,15 @@ pub fn prompt(
                 } else {
                     ES_AUTOHSCROLL as u32
                 },
-            rect4(dp(17), dp(43), cw - dp(34), ch - dp(108)),
+            (dp(17), dp(43), cw - dp(34), ch - dp(108)),
         );
         for (i, label) in actions.iter().enumerate() {
             make(
-                if i == 0 { 1 } else { 2 + i },
+                if i == 0 { 1 } else { 2 + i as i32 },
                 "BUTTON",
                 label,
                 WS_TABSTOP | if i == 0 { BS_DEFPUSHBUTTON as u32 } else { 0 },
-                rect4(dp(17 + 114 * i as i32), ch - dp(49), dp(108), dp(33)),
+                (dp(17 + 114 * i as i32), ch - dp(49), dp(108), dp(33)),
             );
         }
         make(
@@ -1503,7 +1472,7 @@ pub fn prompt(
                 "Common.Cancel"
             }),
             WS_TABSTOP,
-            rect4(cw - dp(115), ch - dp(49), dp(98), dp(33)),
+            (cw - dp(115), ch - dp(49), dp(98), dp(33)),
         );
         EnableWindow(owner, 0);
         ShowWindow(win, SW_SHOW);
@@ -1597,7 +1566,13 @@ mod tests {
         let after = recent_actions(&files);
         assert_eq!(before[0].1, after[0].1);
         assert_ne!(before[0].0, after[0].0);
+        PAINT.with_borrow_mut(|v| {
+            v.hits = vec![(rect4(0, 0, 42, 30), QUICK_FIRST)];
+            v.quick_revision = 1;
+        });
+        let press = hit(true, 0).unwrap();
         PAINT.with_borrow_mut(|v| v.quick_revision = 2);
+        assert!(hit(true, 0) != Some(press));
         assert!(!action_current(before[0].0, 1));
         assert!(action_current(after[0].0, 2));
         assert!(action_current(MENU, 1));

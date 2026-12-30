@@ -206,23 +206,20 @@ impl Obj {
             Ok(Obj(out))
         }
     }
+    pub fn instance(class: &GUID, context: CLSCTX, iid: &GUID) -> Result<Self> {
+        let mut p = null_mut();
+        let result = unsafe { CoCreateInstance(class, null_mut(), context, iid, &mut p) };
+        let object = (!p.is_null()).then(|| Self(p));
+        hr(result)?;
+        ensure!(result == S_OK);
+        object.context("Missing COM object")
+    }
     pub fn create(name: &str) -> Result<Obj> {
-        unsafe {
-            let mut id = EMPTY;
-            hr(CLSIDFromProgID(w(name).as_ptr(), &mut id))
-                .with_context(|| format!("查找组件 {name}"))?;
-            let mut p = null_mut();
-            hr(CoCreateInstance(
-                &id,
-                null_mut(),
-                CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
-                &DISP,
-                &mut p,
-            ))
-            .with_context(|| format!("创建组件 {name}"))?;
-            ensure!(!p.is_null());
-            Ok(Self(p))
-        }
+        let mut id = EMPTY;
+        hr(unsafe { CLSIDFromProgID(w(name).as_ptr(), &mut id) })
+            .with_context(|| format!("查找组件 {name}"))?;
+        Self::instance(&id, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, &DISP)
+            .with_context(|| format!("创建组件 {name}"))
     }
     pub fn invoke(&self, key: &str, mode: u16, args: &mut [Var]) -> Result<Var> {
         unsafe {

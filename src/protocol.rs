@@ -5,33 +5,23 @@ use crate::{agent, common::*};
 // Check syntax only. The child must also resolve the selected file and check
 // the actual drive and reparse points in its own session before using it.
 pub fn valid_item(item: &str) -> bool {
-    let bytes = item.as_bytes();
-    let tail = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
-        &item[3..]
-    } else if !item.contains('\\') {
-        item
-    } else {
-        return false;
+    use crate::{quick_open, shell_target};
+    let tail = match quick_open::drive_tail(item) {
+        Some(path) => path,
+        None if !item.contains('\\') => item,
+        None => return false,
     };
-    if item.encode_utf16().count() > 1000
-        || tail.contains([':', '/', '"', '<', '>', '|', '?', '*'])
-        || tail.chars().any(|c| c.is_control() || matches!(c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-    {
-        return false;
-    }
-    let Some((stem, ext)) = tail
-        .rsplit('\\')
-        .next()
-        .and_then(|name| name.rsplit_once('.'))
-    else {
-        return false;
-    };
-    !stem.trim().is_empty()
-        && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
-        && tail.split('\\').all(|part| {
-            !part.is_empty() && !part.ends_with([' ', '.']) && part.encode_utf16().count() <= 255
-        })
+    item.encode_utf16().count() <= 1000
+        && quick_open::program_tail(tail)
+        && shell_target::clear_text(tail)
+        && tail
+            .split('\\')
+            .all(|part| part.encode_utf16().count() <= 255)
+        && tail
+            .rsplit('\\')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(stem, _)| !stem.trim().is_empty())
 }
 
 pub fn validate(q: &Json, agent_mode: bool) -> Result<()> {

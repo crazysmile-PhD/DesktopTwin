@@ -252,10 +252,9 @@ pub fn listen(name: String, agent: bool, mail: Mail) -> Result<()> {
             if p.send(&msg, deadline).is_ok()
                 && p.read(&mut ack, Some(deadline)).is_ok()
                 && ack == [1]
+                && let Some((tok, s)) = exit
             {
-                if let Some((tok, s)) = exit {
-                    mail.post(Event::Exit(tok, s));
-                }
+                mail.post(Event::Exit(tok, s));
             }
             unsafe {
                 DisconnectNamedPipe(p.file.0);
@@ -442,9 +441,8 @@ pub fn launch(id: u32, mode: &str, admin: bool, active: &AtomicBool) -> Result<P
 #[derive(Clone)]
 pub struct Ready(Arc<WorkerSlot<Peer>>);
 enum WorkerState<T> {
-    Starting,
+    Pending, // Starting up or handling another request.
     Available(T),
-    InUse,
     Failed,
 }
 struct WorkerSlot<T> {
@@ -454,7 +452,7 @@ struct WorkerSlot<T> {
 impl<T> WorkerSlot<T> {
     fn starting() -> Self {
         Self {
-            state: Mutex::new(WorkerState::Starting),
+            state: Mutex::new(WorkerState::Pending),
             changed: Condvar::new(),
         }
     }
@@ -469,35 +467,30 @@ impl<T> WorkerSlot<T> {
         let mut state = self.state.lock().unwrap();
         loop {
             ensure!(active.load(Ordering::Acquire), "分身已改变");
-            match *state {
-                WorkerState::Available(_) => {
-                    let WorkerState::Available(worker) =
-                        std::mem::replace(&mut *state, WorkerState::InUse)
-                    else {
-                        unreachable!()
-                    };
-                    return Ok(Some(worker));
-                }
-                WorkerState::Failed => return Ok(None),
-                WorkerState::Starting | WorkerState::InUse => {
-                    let left = end.saturating_duration_since(Instant::now());
-                    ensure!(
-                        !left.is_zero(),
-                        "启动助手尚未就绪，本次未发送启动请求，请稍后重试。"
-                    );
-                    // Session cancellation changes the atomic without signaling this condition.
-                    state = self
-                        .changed
-                        .wait_timeout(state, left.min(ms(200)))
-                        .unwrap()
-                        .0;
-                }
+            if matches!(*state, WorkerState::Failed) {
+                return Ok(None);
             }
+            if let WorkerState::Available(worker) =
+                std::mem::replace(&mut *state, WorkerState::Pending)
+            {
+                return Ok(Some(worker));
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            ensure!(
+                !left.is_zero(),
+                "启动助手尚未就绪，本次未发送启动请求，请稍后重试。"
+            );
+            // Cancellation only sets the atomic, so periodically check it while waiting.
+            state = self
+                .changed
+                .wait_timeout(state, left.min(ms(200)))
+                .unwrap()
+                .0;
         }
     }
 }
 pub fn prepare(id: u32, epoch: u64, active: Arc<AtomicBool>, mail: Mail) -> Ready {
-    // Publish Starting before spawning, even if the first launch wins the race.
+    // Publish the pending slot before the first launch can race the worker.
     let slot = Ready(Arc::new(WorkerSlot::starting()));
     let shared = slot.clone();
     thread::spawn(move || {
@@ -604,6 +597,17 @@ pub fn dispatch(
     let mut p = launch(id, "launch", admin, active)?;
     submit(&mut p, id, file, args, active, options)
 }
+// A window only identifies the executable, not a shortcut's workspace.
+fn reusable(file: &str, args: &str, cwd: Option<&str>) -> bool {
+    args.is_empty()
+        && cwd.is_none_or(|dir| {
+            Path::new(file)
+                .parent()
+                .and_then(Path::to_str)
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(dir))
+        })
+}
+
 fn submit(
     p: &mut Peer,
     id: u32,
@@ -625,8 +629,9 @@ fn submit(
         !options.attached || (session_active(id) && InputPermit::allowed(id)),
         "分身已断开或切换至观看模式"
     );
+    let reuse = options.reuse && reusable(file, args, options.cwd);
     p.pipe.send(
-        &json!({"file":file,"args":args,"cwd":options.cwd,"reuse":options.reuse && args.is_empty(),
+        &json!({"file":file,"args":args,"cwd":options.cwd,"reuse":reuse,
         "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive}),
         end,
     )?;
@@ -645,11 +650,11 @@ fn submit(
     }
     let target = number(&msg, "pid", 0) as u32;
     if let Some(w) = &mut watch {
-        w.reused = options.reuse && msg["reused"] == true;
+        w.reused = reuse && msg["reused"] == true;
     }
     if msg["focused"] == true {
         ensure!(
-            options.reuse
+            reuse
                 && target != 0
                 && session(target)? == id
                 && active.load(Ordering::Acquire)
@@ -908,6 +913,16 @@ mod tests {
         slot.publish(Some(7));
         assert_eq!(slot.take(&active, Duration::ZERO)?, Some(7));
         Ok(())
+    }
+    #[test]
+    fn reuse_respects_shortcut_working_directory_and_arguments() {
+        let exe = r"C:\Tools\app.exe";
+        assert!(reusable(exe, "", None));
+        assert!(reusable(exe, "", Some(r"c:\TOOLS")));
+        assert!(!reusable(exe, "--open", None));
+        for dir in [r"C:\Workspace A", r"C:\Workspace B", ""] {
+            assert!(!reusable(exe, "", Some(dir)));
+        }
     }
     #[test]
     fn names() {

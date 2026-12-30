@@ -1,10 +1,9 @@
 //! Recognize only the system-wide HoYoPlay installation. Never execute its code.
 use crate::common::*;
-use std::os::windows::fs::MetadataExt;
 use windows_sys::Win32::{
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW,
-        VS_FFI_SIGNATURE, VS_FIXEDFILEINFO, VerQueryValueW,
+        GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FFI_SIGNATURE,
+        VS_FIXEDFILEINFO, VerQueryValueW,
     },
     UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW},
 };
@@ -35,23 +34,7 @@ fn program_files() -> Result<PathBuf> {
 }
 
 fn checked_file(path: &Path) -> Result<&str> {
-    ensure!(path.is_absolute(), "需要绝对路径");
-    // Walk from the root down, never traversing a junction to inspect its children.
-    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        let meta = fs::symlink_metadata(part)?;
-        ensure!(
-            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "不支持重解析点"
-        );
-        ensure!(
-            if part == path {
-                meta.is_file()
-            } else {
-                meta.is_dir()
-            },
-            "安装路径无效"
-        );
-    }
+    check_path(path, false)?;
     path.to_str().context("路径编码无效")
 }
 

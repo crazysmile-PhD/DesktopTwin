@@ -72,23 +72,28 @@ mod shell_target;
 mod fps;
 mod ui;
 
+fn request_elevation(args: &str) -> bool {
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            null_mut(),
+            w("runas").as_ptr(),
+            w(exe().to_string_lossy()).as_ptr(),
+            w(args).as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as usize > 32
+}
+
 fn start(a: &[String]) -> Result<i32> {
-    if exe()
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .ends_with("-AI")
-        && a.is_empty()
-    {
+    let path = exe();
+    let stem = path.file_stem().unwrap().to_string_lossy();
+    if stem.ends_with("-AI") && a.is_empty() {
         return Ok(2);
     }
     let first = a.first().map(String::as_str).unwrap_or("");
-    if exe()
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .ends_with("FrameRecorder")
-    {
+    if stem.ends_with("FrameRecorder") {
         return Ok(fps::run(a));
     }
     match first {
@@ -135,18 +140,10 @@ fn start(a: &[String]) -> Result<i32> {
             // Acquire the host token at interactive startup. Standard workers,
             // diagnostics and the agent never enter this arm.
             if !elevated() {
-                let args = a.join(" ");
-                let result = unsafe {
-                    windows_sys::Win32::UI::Shell::ShellExecuteW(
-                        null_mut(),
-                        w("runas").as_ptr(),
-                        w(exe().to_string_lossy()).as_ptr(),
-                        w(args).as_ptr(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    )
-                };
-                ensure!(result as usize > 32, "未获得管理员权限，未打开桌面分身。");
+                ensure!(
+                    request_elevation(&a.join(" ")),
+                    "未获得管理员权限，未打开桌面分身。"
+                );
                 return Ok(0);
             }
             return app::run(a.get(1).map(String::as_str), false);

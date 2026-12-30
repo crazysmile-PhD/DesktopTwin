@@ -7,6 +7,7 @@ use crate::{
 };
 
 const PREFIX: &str = "DesktopTwin.Window.";
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct LastLaunch {
@@ -84,10 +85,7 @@ impl Watch {
             worker,
         })
     }
-    pub fn receive(self, active: &AtomicBool, mut update: impl FnMut(String)) -> Result<()> {
-        self.receive_reports(active, |state, _| update(state))
-    }
-    pub fn receive_reports(
+    pub fn receive(
         mut self,
         active: &AtomicBool,
         mut update: impl FnMut(String, bool),
@@ -100,25 +98,7 @@ impl Watch {
         while active.load(Ordering::Acquire) {
             let report = self.channel.recv(256, Some(begin + ms(36000)))?;
             let state = fstr(&report, "state");
-            ensure!(matches!(
-                state.as_str(),
-                "waiting"
-                    | "slow"
-                    | "unresponsive"
-                    | "offscreen"
-                    | "timeout"
-                    | "exited"
-                    | "hung"
-                    | "minimized"
-                    | "visible"
-                    | "background"
-                    | "handoff"
-                    | "hypWaiting"
-                    | "hypAdmin"
-                    | "hypWindow"
-                    | "hypUnknown"
-                    | "unknown"
-            ));
+            ensure!(window_message(&state).is_some(), "无效的窗口检查状态");
             let done = report["done"].as_bool().context("缺少窗口检查状态")?;
             update(state, done);
             if done {
@@ -127,19 +107,31 @@ impl Watch {
         }
         Ok(())
     }
+    pub fn track(self, active: &AtomicBool, mut update: impl FnMut(String, bool)) {
+        if let Err(e) = self.receive(active, &mut update) {
+            log(format!("窗口检查失败 {e:#}"));
+            if active.load(Ordering::Acquire) {
+                update("unknown".into(), true);
+            }
+        }
+    }
+}
+
+pub fn displayed(state: &str) -> bool {
+    matches!(
+        state,
+        "visible" | "background" | "focused" | "hypWindow" | "handoff"
+    )
 }
 
 fn feedback(state: &'static str, elapsed: Duration) -> (&'static str, bool) {
-    let expired = elapsed >= ms(30000);
+    let expired = elapsed >= WINDOW_TIMEOUT;
     match state {
         "waiting" if expired => ("timeout", true),
         "waiting" if elapsed >= ms(3000) => ("slow", false),
-        "unknown" => ("unknown", expired),
         "hung" if expired => ("unresponsive", true),
-        "offscreen" => ("offscreen", expired),
-        "minimized" => ("minimized", true),
-        "exited" | "handoff" => (state, true),
-        _ => (state, false),
+        "minimized" | "exited" | "handoff" => (state, true),
+        _ => (state, expired),
     }
 }
 
@@ -180,66 +172,56 @@ pub fn observe(
             .previous
             .filter(|_| latest && visible_since.is_none() && start.elapsed() < ms(3000));
         let mut state = launch_window::inspect_with_focus(target, created, focus);
-        if let Some(core) = &hyp {
+        let mut delay = 250;
+        let (status, done) = if let Some(core) = &hyp {
             // The bootstrapper can display an error dialog and then exit.
             // Only the actual versioned HYP.exe counts as a confirmed window.
-            let (status, done) = hyp_feedback(
+            hyp_feedback(
                 &mut hyp_since,
                 launch_window::visible_for_file(core),
                 state == "exited",
                 elevated(),
                 start.elapsed(),
-            );
-            if status != last || done {
-                pipe.send(
-                    &json!({"state":status,"done":done}),
-                    Instant::now() + ms(1500),
-                )?;
-                last = status;
-            }
-            if done {
-                return Ok(());
-            }
-            pause(250);
-            continue;
-        }
-        if state == "background" && last == "visible" {
-            return pipe.send(
-                &json!({"state":last,"done":true}),
-                Instant::now() + ms(1500),
-            );
-        }
-        if state != "background" || !latest {
-            button = None;
-        } else if ticket.previous.is_some() && !offered && !elevated() {
-            button = launch_window::SwitchButton::new(file, target, created);
-            offered = button.is_some();
-        }
-        if state == "exited" {
-            // A short-lived bootstrapper can hand off to a different PID.
-            // Never report an unrelated window or automatically run it twice.
-            for _ in 0..5 {
-                if launch_window::visible_for_file(file).is_some() {
-                    state = "handoff";
-                    break;
-                }
-                pause(180);
-            }
-        }
-        let elapsed = start.elapsed();
-        let (status, mut done) = feedback(state, elapsed);
-        if matches!(status, "visible" | "background") {
-            // Keep checking briefly after first paint to catch a stalled UI.
-            let duration = if button.is_some() {
-                ms(12000)
-            } else {
-                ms(7500)
-            };
-            done = visible_since.get_or_insert_with(Instant::now).elapsed() >= duration
-                || elapsed >= ms(30000);
+            )
+        } else if state == "background" && last == "visible" {
+            ("visible", true)
         } else {
-            visible_since = None;
-        }
+            if state != "background" || !latest {
+                button = None;
+            } else if ticket.previous.is_some() && !offered && !elevated() {
+                button = launch_window::SwitchButton::new(file, target, created);
+                offered = button.is_some();
+            }
+            if state == "exited" {
+                // A short-lived bootstrapper can hand off to a different PID.
+                // Never report an unrelated window or automatically run it twice.
+                for _ in 0..5 {
+                    if launch_window::visible_for_file(file).is_some() {
+                        state = "handoff";
+                        break;
+                    }
+                    pause(180);
+                }
+            }
+            let elapsed = start.elapsed();
+            delay = if elapsed < ms(2000) && state != "visible" {
+                100
+            } else {
+                500
+            };
+            if matches!(state, "visible" | "background") {
+                // Keep checking briefly after first paint to catch a stalled UI.
+                let since = visible_since.get_or_insert_with(Instant::now);
+                let duration = ms(if button.is_some() { 12000 } else { 7500 });
+                (
+                    state,
+                    since.elapsed() >= duration || elapsed >= WINDOW_TIMEOUT,
+                )
+            } else {
+                visible_since = None;
+                feedback(state, elapsed)
+            }
+        };
         if status != last || done {
             pipe.send(
                 &json!({"state":status,"done":done}),
@@ -255,11 +237,7 @@ pub fn observe(
                 button = None;
             }
         } else {
-            pause(if elapsed < ms(2000) && status != "visible" {
-                100
-            } else {
-                500
-            });
+            pause(delay);
         }
     }
 }
@@ -273,15 +251,15 @@ fn hyp_feedback(
 ) -> (&'static str, bool) {
     // A disappearing splash or a replacement process starts a fresh interval.
     // Keep the deadline relative to the original request, not the latest PID.
-    if since.as_ref().map(|&(pid, _)| pid) != visible {
+    if since.map(|(pid, _)| pid) != visible {
         *since = visible.map(|pid| (pid, elapsed));
     }
-    let limit = ms(30000);
-    if since.is_some_and(|(_, start)| elapsed.min(limit).saturating_sub(start) >= ms(500)) {
+    if since.is_some_and(|(_, start)| elapsed.min(WINDOW_TIMEOUT).saturating_sub(start) >= ms(500))
+    {
         ("hypWindow", true)
     } else if visible.is_none() && exited && !admin && elapsed >= ms(1500) {
         ("hypAdmin", true)
-    } else if elapsed >= limit {
+    } else if elapsed >= WINDOW_TIMEOUT {
         ("hypUnknown", true)
     } else {
         ("hypWaiting", false)
@@ -292,27 +270,37 @@ pub fn message(state: &str) -> &'static str {
     match state {
         "starting" => "正在启动",
         "approvalRequired" => "需要用户确认管理员权限，未启动",
+        "preparing" => "等待启动确认 · 点此查看",
+        "focused" => "已切换到原窗口",
+        "skipped" => "已跳过管理员目标 · 点此查看",
+        "failed" => "启动失败 · 点此查看",
+        _ => window_message(state).unwrap_or(UNKNOWN),
+    }
+}
+
+const UNKNOWN: &str = "无法确认窗口 · 点此查看";
+
+// Only these states are valid reports from the worker. The host owns the rest.
+fn window_message(state: &str) -> Option<&'static str> {
+    Some(match state {
         "hypWaiting" => "等待 HoYoPlay 主窗口",
         "hypAdmin" => "HoYoPlay 需要管理员 · 点此查看",
         "hypWindow" => "已检测到 HoYoPlay 主窗口",
         "hypUnknown" => "未确认 HoYoPlay 主窗口 · 点此查看",
-        "preparing" => "等待启动确认 · 点此查看",
         "waiting" => "等待窗口出现",
         "slow" => "仍未出现窗口 · 点此查看",
         "timeout" => "30 秒未见窗口 · 点此查看",
         "visible" => "已显示窗口",
         "background" => "窗口在后台",
-        "focused" => "已切换到原窗口",
         "handoff" => "检测到同程序窗口",
         "minimized" => "窗口已最小化",
         "offscreen" => "窗口在屏幕外 · 点此查看",
-        "skipped" => "已跳过管理员目标 · 点此查看",
         "hung" => "窗口未响应 · 点此查看",
         "unresponsive" => "窗口仍未响应 · 点此查看",
         "exited" => "进程已退出 · 点此查看",
-        "failed" => "启动失败 · 点此查看",
-        _ => "无法确认窗口 · 点此查看",
-    }
+        "unknown" => UNKNOWN,
+        _ => return None,
+    })
 }
 
 pub fn help(state: &str) -> &'static str {
@@ -354,6 +342,10 @@ mod tests {
         assert_eq!(feedback("hung", ms(9000)), ("hung", false));
         assert_eq!(feedback("hung", ms(30000)), ("unresponsive", true));
         assert_eq!(feedback("exited", ms(300)), ("exited", true));
+        for state in ["unknown", "offscreen"] {
+            assert_eq!(feedback(state, ms(29999)), (state, false));
+            assert_eq!(feedback(state, ms(30000)), (state, true));
+        }
         for s in ["slow", "hung", "exited", "timeout", "unknown"] {
             assert!(!help(s).is_empty());
             assert_ne!(message(s), message("visible"));
@@ -361,32 +353,31 @@ mod tests {
     }
 
     #[test]
+    fn worker_cannot_report_host_decisions() {
+        for state in [
+            "focused",
+            "approvalRequired",
+            "skipped",
+            "starting",
+            "failed",
+            "",
+        ] {
+            assert!(window_message(state).is_none());
+        }
+        assert!(window_message("unknown").is_some());
+    }
+
+    #[test]
     fn hoyoplay_checks_the_core_and_never_assumes_elevation_will_fix_every_exit() {
         let mut since = None;
-        assert_eq!(
-            hyp_feedback(&mut since, None, false, false, ms(2500)),
-            ("hypWaiting", false)
-        );
-        assert_eq!(
-            hyp_feedback(&mut since, None, true, false, ms(2500)),
-            ("hypAdmin", true)
-        );
-        assert_eq!(
-            hyp_feedback(&mut since, Some(3), true, false, ms(2500)),
-            ("hypWaiting", false)
-        );
-        assert_eq!(
-            hyp_feedback(&mut since, Some(3), true, false, ms(3000)),
-            ("hypWindow", true)
-        );
-        assert_eq!(
-            hyp_feedback(&mut since, None, true, true, ms(3500)),
-            ("hypWaiting", false)
-        );
-        assert_eq!(
-            hyp_feedback(&mut since, None, true, true, ms(30000)),
-            ("hypUnknown", true)
-        );
+        let mut check = |pid, exited, admin, t| hyp_feedback(&mut since, pid, exited, admin, ms(t));
+        let waiting = ("hypWaiting", false);
+        assert_eq!(check(None, false, false, 2500), waiting);
+        assert_eq!(check(None, true, false, 2500), ("hypAdmin", true));
+        assert_eq!(check(Some(3), true, false, 2500), waiting);
+        assert_eq!(check(Some(3), true, false, 3000), ("hypWindow", true));
+        assert_eq!(check(None, true, true, 3500), waiting);
+        assert_eq!(check(None, true, true, 30000), ("hypUnknown", true));
     }
 
     #[test]

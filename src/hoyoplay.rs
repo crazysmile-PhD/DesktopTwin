@@ -26,17 +26,10 @@ fn desktop(id: u32) -> Result<u64> {
         child()? == Some(id) && id != session(pid())?,
         "请先连接分身。"
     );
-    let mut buf = [0u16; 261];
-    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-    ensure!(len > 0 && (len as usize) < buf.len(), "Windows 目录不可用");
-    let explorer = PathBuf::from(un(&buf)).join("explorer.exe");
     let owner = sid()?;
     for (p, name) in crate::fps::processes(id)? {
         if name.eq_ignore_ascii_case("explorer")
-            && let Ok(h) = Handle::process(p)
-            && session(p).ok() == Some(id)
-            && h.path()
-                .is_ok_and(|path| path.as_os_str().eq_ignore_ascii_case(explorer.as_os_str()))
+            && let Some(h) = crate::quick_open::explorer(p, id)
             && h.token()
                 .and_then(|t| sid_of(t.0))
                 .is_ok_and(|u| u == owner)
@@ -51,22 +44,15 @@ fn desktop(id: u32) -> Result<u64> {
 pub fn request(id: u32) -> Result<()> {
     ensure!(id != 0, "当前没有可用的分身。");
     let created = desktop(id)?;
-    hyp_install::installed()?;
     if elevated() {
         return run(id, created);
     }
+    hyp_install::installed()?;
     let args = format!("--hoyoplay-once {id} {created}");
-    let rc = unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            null_mut(),
-            w("runas").as_ptr(),
-            w(exe().to_string_lossy()).as_ptr(),
-            w(args).as_ptr(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    ensure!(rc as usize > 32, "未获得 Windows 授权。没有启动 HoYoPlay。");
+    ensure!(
+        crate::request_elevation(&args),
+        "未获得 Windows 授权。没有启动 HoYoPlay。"
+    );
     Ok(())
 }
 
@@ -78,21 +64,35 @@ pub fn approved(args: &[String]) -> Result<()> {
     run(args[1].parse()?, args[2].parse()?)
 }
 
-fn run(id: u32, created: u64) -> Result<()> {
-    ensure!(elevated() && desktop(id)? == created, "分身已改变。");
-    let (file, core) = hyp_install::installed()?;
+// The GUI dispatches and watches the approved file on its existing launch thread.
+pub fn confirm_launch(id: u32) -> Result<Option<String>> {
+    confirm_on(id, desktop(id)?)
+}
+
+fn confirm_on(id: u32, created: u64) -> Result<Option<String>> {
+    ensure!(elevated(), "需要在 Windows 中确认本次启动。");
+    let installation = hyp_install::installed()?;
+    let (file, core) = &installation;
     if !confirm(
         null_mut(),
         &format!(
             "HoYoPlay 的 HYP.exe 要求管理员权限。是否只在当前分身 {id} 中以管理员身份启动这一次？\n\n{file}\n{core}\n\n不会注销分身，也不会保存授权。"
         ),
     ) {
-        return Ok(());
+        return Ok(None);
     }
     ensure!(
-        desktop(id)? == created && hyp_install::installed()? == (file.clone(), core),
+        desktop(id)? == created && hyp_install::installed()? == installation,
         "分身或安装版本已改变，请重新确认。"
     );
+    Ok(Some(installation.0))
+}
+
+fn run(id: u32, created: u64) -> Result<()> {
+    ensure!(desktop(id)? == created, "分身已改变。");
+    let Some(file) = confirm_on(id, created)? else {
+        return Ok(());
+    };
     let active = AtomicBool::new(true);
     let start = bridge::dispatch(
         id,
@@ -103,16 +103,14 @@ fn run(id: u32, created: u64) -> Result<()> {
         None,
         bridge::LaunchOptions {
             watch: true,
-            reuse: false,
             interactive: true,
-            cwd: None,
-            attached: false,
+            ..Default::default()
         },
     )?;
     match start {
         bridge::Started::Process(_, Some(watch)) => {
             let mut shown = false;
-            watch.receive(&active, |state| {
+            watch.receive(&active, |state, _| {
                 log(format!("HoYoPlay · {state}"));
                 shown |= state == "hypWindow";
             })?;
@@ -135,6 +133,12 @@ mod tests {
         assert!(core_for(r"C:\Example\launcher.exe").is_none());
         assert!(core_for(r"C:\Example\HYP.exe").is_none());
         assert!(core_for("launcher.exe").is_none());
+    }
+
+    #[test]
+    fn gui_rejects_the_host_desktop_before_confirmation() -> Result<()> {
+        assert!(confirm_launch(session(pid())?).is_err());
+        Ok(())
     }
 
     #[test]

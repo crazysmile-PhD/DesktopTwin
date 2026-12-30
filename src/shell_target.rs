@@ -3,19 +3,17 @@
 use crate::{
     com::{Obj, Ptr, slot},
     common::*,
+    quick_open,
 };
-use std::os::windows::fs::MetadataExt;
 use windows_sys::{
     Win32::{
-        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, WIN32_FIND_DATAW},
+        Storage::FileSystem::WIN32_FIND_DATAW,
         System::{
             ApplicationInstallationAndServicing::*,
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STGM_READ},
+            Com::{CLSCTX_INPROC_SERVER, STGM_READ},
             Environment::ExpandEnvironmentStringsW,
             SystemServices::RunlevelInformationInActivationContext,
-            WindowsProgramming::{
-                ACTCTX_FLAG_RESOURCE_NAME_VALID, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
-            },
+            WindowsProgramming::ACTCTX_FLAG_RESOURCE_NAME_VALID,
         },
         UI::Shell::{
             SLDF_FORCE_UNCNAME, SLDF_HAS_DARWINID, SLDF_RUNAS_USER, SLGP_RAWPATH, ShellLink,
@@ -32,7 +30,7 @@ pub struct Target {
     pub needs_admin: bool,
 }
 
-fn clear_text(s: &str) -> bool {
+pub fn clear_text(s: &str) -> bool {
     !s.chars().any(|c| {
         c.is_control()
             || matches!(c,
@@ -41,41 +39,14 @@ fn clear_text(s: &str) -> bool {
 }
 
 fn local(path: &str, directory: bool) -> Option<()> {
-    let b = path.as_bytes();
-    if b.len() < 3
-        || !b[0].is_ascii_alphabetic()
-        || &b[1..3] != b":\\"
-        || !clear_text(path)
-        || path[3..].contains([':', '/', '"', '<', '>', '|', '?', '*'])
-        || (path.len() > 3
-            && path[3..]
-                .split('\\')
-                .any(|s| s.is_empty() || s.ends_with([' ', '.'])))
+    let tail = quick_open::drive_tail(path)?;
+    if !clear_text(tail)
+        || (!tail.is_empty() && !quick_open::valid_tail(tail))
+        || !quick_open::local_drive(path)
     {
         return None;
     }
-    // Check the drive before attempting file I/O, then reject junctions from
-    // the root down so a mapped drive or reparse point cannot redirect us.
-    if !matches!(
-        unsafe { GetDriveTypeW(w(&path[..3]).as_ptr()) },
-        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK
-    ) {
-        return None;
-    }
-    let path = Path::new(path);
-    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        let meta = fs::symlink_metadata(part).ok()?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || !(if directory || part != path {
-                meta.is_dir()
-            } else {
-                meta.is_file()
-            })
-        {
-            return None;
-        }
-    }
-    Some(())
+    check_path(Path::new(path), directory).ok()
 }
 
 fn expand(value: String) -> Option<String> {
@@ -101,43 +72,21 @@ const PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_00000000004
 const DATA_LIST: GUID = GUID::from_u128(0x45e2b4ae_b1c3_11d0_b92f_00a0c90312e1);
 
 fn shell_link() -> Option<Obj> {
-    let mut raw = null_mut();
-    let result = unsafe {
-        CoCreateInstance(
-            &ShellLink,
-            null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &LINK_W,
-            &mut raw,
-        )
-    };
-    if result != S_OK || raw.is_null() {
-        return None;
-    }
-    Some(Obj(raw))
+    Obj::instance(&ShellLink, CLSCTX_INPROC_SERVER, &LINK_W).ok()
 }
 
 fn field(link: &Obj, index: usize) -> Option<String> {
+    type GetPath = unsafe extern "system" fn(Ptr, *mut u16, i32, *mut WIN32_FIND_DATAW, u32) -> i32;
+    type GetText = unsafe extern "system" fn(Ptr, *mut u16, i32) -> i32;
     let mut text = vec![0u16; 32768];
+    let buf = text.as_mut_ptr();
     let n = text.len() as i32;
     let rc = unsafe {
         match index {
             // IShellLinkW::GetPath. Do not call Resolve, which may search or update the link.
-            3 => slot::<
-                unsafe extern "system" fn(Ptr, *mut u16, i32, *mut WIN32_FIND_DATAW, u32) -> i32,
-            >(link.0, 3)(
-                link.0,
-                text.as_mut_ptr(),
-                n,
-                null_mut(),
-                SLGP_RAWPATH as u32,
-            ),
+            3 => slot::<GetPath>(link.0, 3)(link.0, buf, n, null_mut(), SLGP_RAWPATH as u32),
             // GetWorkingDirectory and GetArguments.
-            8 | 10 => slot::<unsafe extern "system" fn(Ptr, *mut u16, i32) -> i32>(link.0, index)(
-                link.0,
-                text.as_mut_ptr(),
-                n,
-            ),
+            8 | 10 => slot::<GetText>(link.0, index)(link.0, buf, n),
             _ => return None,
         }
     };
@@ -238,15 +187,13 @@ fn clear_args(args: &str) -> bool {
     }
     // Accept explicit web URLs, but not network paths using either separator.
     args.match_indices("//").all(|(i, _)| {
-        let prefix = &args.as_bytes()[..i];
-        [b"https:".as_slice(), b"http:"].iter().any(|scheme| {
-            prefix.len() >= scheme.len()
-                && prefix[prefix.len() - scheme.len()..].eq_ignore_ascii_case(scheme)
-                && args
-                    .as_bytes()
-                    .get(i + 2)
-                    .is_some_and(|c| !matches!(*c, b'/' | b'\\' | b'"' | b' '))
-        })
+        let bytes = args.as_bytes();
+        let web = [b"https:".as_slice(), b"http:"].iter().any(|scheme| {
+            i >= scheme.len() && bytes[i - scheme.len()..i].eq_ignore_ascii_case(scheme)
+        });
+        web && bytes
+            .get(i + 2)
+            .is_some_and(|c| !matches!(*c, b'/' | b'\\' | b'"' | b' '))
     })
 }
 
@@ -258,7 +205,7 @@ pub fn valid_request(file: &str, args: &str, cwd: &str) -> bool {
         .take(1001)
         .count()
         <= 1000
-        && crate::quick_open::executable_name(file)
+        && quick_open::executable_name(file)
         && clear_args(args)
         && local(file, false).is_some()
         && local(cwd, true).is_some()
@@ -365,6 +312,8 @@ mod tests {
         for args in [
             r"--open=\\server\share",
             r"//server/share",
+            "https:///server/share",
+            "http://",
             "a\nb",
             "a\u{2066}b",
         ] {

@@ -1,8 +1,8 @@
 //! Desktop-only mouse handling in the normal child worker. Never inspects
 //! keyboard input, rewrites shell verbs, or executes a program on its own.
 use crate::{
+    agent::class,
     common::*,
-    quick_open::class,
     shell_selection,
     shell_target::{self, Target},
 };
@@ -52,21 +52,20 @@ fn capture(event: &MSLLHOOKSTRUCT) -> Option<Down> {
     }
 }
 
+type Lookup = (usize, SyncSender<Option<Target>>);
 struct State {
-    tx: SyncSender<(usize, SyncSender<Option<Target>>)>,
+    tx: SyncSender<Lookup>,
     down: Option<Down>,
     paired_up: bool,
-    request: Option<Json>,
+    request: Option<Target>,
 }
 thread_local! {
     static CURRENT: RefCell<Option<State>> = const {RefCell::new(None)};
 }
-fn pair(state: &mut State, event: &MSLLHOOKSTRUCT) -> bool {
+fn pair(state: &mut State, event: &MSLLHOOKSTRUCT) -> Option<()> {
     let last = state.down.take();
     state.paired_up = false;
-    let Some(click) = capture(event) else {
-        return false;
-    };
+    let click = capture(event)?;
     if !last.is_some_and(|prev| unsafe {
         click.follows(
             prev,
@@ -76,7 +75,7 @@ fn pair(state: &mut State, event: &MSLLHOOKSTRUCT) -> bool {
         )
     }) {
         state.down = Some(click);
-        return false;
+        return None;
     }
     if state.request.is_some()
         || unsafe {
@@ -85,44 +84,32 @@ fn pair(state: &mut State, event: &MSLLHOOKSTRUCT) -> bool {
                 .any(|k| GetAsyncKeyState(*k as i32) < 0)
         }
     {
-        return false;
+        return None;
     }
     // The first click has selected the actual item. Shell calls are kept off
     // the mouse thread. On a timeout Explorer receives the original click.
     let (reply, rx) = mpsc::sync_channel(1);
-    if state.tx.try_send((click.root, reply)).is_err() {
-        return false;
-    }
-    let Ok(Some(t)) = rx.recv_timeout(ms(150)) else {
-        return false;
-    };
-    if !t.needs_admin {
-        return false;
-    }
-    let request = json!({"desktopOpen":true,"file":t.file,"args":t.args,"cwd":t.cwd});
+    state.tx.try_send((click.root, reply)).ok()?;
+    let target = rx.recv_timeout(ms(150)).ok()?.filter(|t| t.needs_admin)?;
     if unsafe { PostThreadMessageW(GetCurrentThreadId(), OPEN, 0, 0) } == 0 {
-        return false;
+        return None;
     }
-    state.request = Some(request);
+    state.request = Some(target);
     state.paired_up = true;
-    true
+    Some(())
 }
 
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lp != 0 && matches!(wp as u32, WM_LBUTTONDOWN | WM_LBUTTONUP) {
         let consumed = CURRENT.with(|cell| {
-            let Ok(mut guard) = cell.try_borrow_mut() else {
-                return false;
-            };
-            let Some(s) = guard.as_mut() else {
-                return false;
-            };
+            let mut guard = cell.try_borrow_mut().ok()?;
+            let s = guard.as_mut()?;
             if wp as u32 == WM_LBUTTONUP {
-                return std::mem::take(&mut s.paired_up);
+                return std::mem::take(&mut s.paired_up).then_some(());
             }
             pair(s, unsafe { &*(lp as *const MSLLHOOKSTRUCT) })
         });
-        if consumed {
+        if consumed.is_some() {
             return 1;
         }
     }
@@ -141,7 +128,7 @@ impl Drop for Listener {
 
 pub fn install(id: u32) -> Result<Listener> {
     ensure!(!elevated() && session(pid())? == id);
-    let (tx, rx) = mpsc::sync_channel::<(usize, SyncSender<Option<Target>>)>(1);
+    let (tx, rx) = mpsc::sync_channel::<Lookup>(1);
     thread::spawn(move || {
         let Ok(_apt) = crate::com::Apartment::new() else {
             return;
@@ -167,7 +154,8 @@ pub fn install(id: u32) -> Result<Listener> {
     Ok(Listener(hook))
 }
 pub fn take() -> Option<Json> {
-    CURRENT.with_borrow_mut(|s| s.as_mut()?.request.take())
+    let t = CURRENT.with_borrow_mut(|s| s.as_mut()?.request.take())?;
+    Some(json!({"desktopOpen":true,"file":t.file,"args":t.args,"cwd":t.cwd}))
 }
 
 // A message from a lower-integrity worker is always just a suggestion.
@@ -175,10 +163,7 @@ pub fn validated(msg: &Json) -> Option<Target> {
     let file = msg["file"].as_str()?;
     let args = msg["args"].as_str()?;
     let cwd = msg["cwd"].as_str()?;
-    if !shell_target::valid_request(file, args, cwd) {
-        return None;
-    }
-    Some(Target {
+    shell_target::valid_request(file, args, cwd).then(|| Target {
         file: file.into(),
         args: args.into(),
         cwd: cwd.into(),

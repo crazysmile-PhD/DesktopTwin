@@ -1,13 +1,6 @@
 //! Runs on the launch worker's desktop. Never export HWNDs, titles or class names.
 use crate::{agent::owner, common::*};
-use windows_sys::Win32::{
-    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-    Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TokenElevation, TokenIntegrityLevel,
-    },
-    UI::Input::KeyboardAndMouse::IsWindowEnabled,
-};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 
 // Prefer a responsive window over a stalled secondary window or splash screen.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -171,33 +164,7 @@ impl Match {
 // mandatory integrity, and never treat an unreadable token as an ordinary one.
 fn level(process: &Handle) -> Result<(bool, u32)> {
     let token = process.token()?;
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut label = [0u64; 96];
-    let mut n = 0;
-    unsafe {
-        yes(GetTokenInformation(
-            token.0,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut n,
-        ))?;
-        yes(GetTokenInformation(
-            token.0,
-            TokenIntegrityLevel,
-            label.as_mut_ptr().cast(),
-            size_of::<[u64; 96]>() as u32,
-            &mut n,
-        ))?;
-        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-        ensure!(!sid.is_null() && IsValidSid(sid) != 0);
-        let count = *GetSidSubAuthorityCount(sid);
-        ensure!(count != 0);
-        Ok((
-            elevation.TokenIsElevated != 0,
-            *GetSidSubAuthority(sid, u32::from(count - 1)),
-        ))
-    }
+    Ok((token_elevated(&token)?, token_integrity(&token)?))
 }
 fn find(file: &str) -> Result<Option<Match>> {
     find_at_level(file, level(&Handle::process(pid())?)?)

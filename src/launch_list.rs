@@ -3,6 +3,7 @@
 use crate::{
     common::*,
     settings::{LIST_LIMIT, LaunchItem},
+    ui::{dialog_control, text_font},
 };
 use std::cell::RefCell;
 use windows_sys::Win32::UI::Controls::*;
@@ -22,6 +23,7 @@ const NONE: i32 = 105;
 const SAVE: i32 = 106;
 const RUN: i32 = 107;
 const COUNT: i32 = 108;
+const HEADER: i32 = 110;
 const HINT: i32 = 111;
 
 struct Editor {
@@ -33,7 +35,10 @@ struct Editor {
 
 // Add the entire selection or leave the original list untouched. Retain
 // shortcut paths since different links can point to the same executable.
-fn append(items: &mut Vec<LaunchItem>, paths: Vec<String>) -> Result<usize> {
+fn append(items: &mut Vec<LaunchItem>, paths: Vec<String>) -> Result<Option<usize>> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
     let mut next = items.clone();
     let mut at = 0;
     for source in paths {
@@ -58,7 +63,7 @@ fn append(items: &mut Vec<LaunchItem>, paths: Vec<String>) -> Result<usize> {
         }
     }
     *items = next;
-    Ok(at)
+    Ok(Some(at))
 }
 
 unsafe fn set_state(list: HWND, i: usize, mask: u32, state: u32) -> Result<()> {
@@ -94,87 +99,46 @@ impl Editor {
             SWP_NOZORDER | SWP_NOACTIVATE,
         ))?;
         let (width, height) = client(h);
-        let font = |size, weight| {
-            CreateFontW(
-                -dp(size),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w("Microsoft YaHei UI").as_ptr(),
-            )
-        };
-        self.fonts = [font(14, 400), font(19, 600)];
-        let control = |id: i32, class: &str, label: &str, style, x, y, cx, cy| -> Result<HWND> {
-            let edge = if id == LIST { WS_EX_CLIENTEDGE } else { 0 };
-            let c = CreateWindowExW(
-                edge,
-                w(class).as_ptr(),
-                w(label).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                cx,
-                cy,
-                h,
-                id as HMENU,
-                GetModuleHandleW(null()),
-                null(),
-            );
+        self.fonts = [text_font(dp(14), 400), text_font(dp(19), 600)];
+        let control = |id, class: &str, label: &str, style, bounds| -> Result<HWND> {
+            let font = self.fonts[(id == HEADER) as usize];
+            let c = dialog_control(h, font, id, class, label, style, bounds);
             if c.is_null() {
                 return Err(err());
             }
-            SendMessageW(c, WM_SETFONT, self.fonts[(id == 110) as usize] as usize, 0);
             Ok(c)
         };
         let left = dp(18);
         let inner = width - left * 2;
         control(
-            110,
+            HEADER,
             "STATIC",
             "立即以管理员权限启动以下程序",
             0,
-            left,
-            dp(12),
-            inner - dp(125),
-            dp(30),
+            (left, dp(12), inner - dp(125), dp(30)),
         )?;
         control(
             COUNT,
             "STATIC",
             "",
             0,
-            width - dp(138),
-            dp(18),
-            dp(120),
-            dp(22),
+            (width - dp(138), dp(18), dp(120), dp(22)),
         )?;
-        control(HINT, "STATIC", "", 0, left, dp(48), inner, dp(23))?;
+        control(HINT, "STATIC", "", 0, (left, dp(48), inner, dp(23)))?;
         for (id, label, x, cx) in [
             (ADD, "＋ 添加程序…", left, 124),
             (REMOVE, "从清单移除", dp(150), 108),
             (ALL, "全选", width - dp(176), 68),
             (NONE, "全不选", width - dp(100), 82),
         ] {
-            control(id, "BUTTON", label, WS_TABSTOP, x, dp(78), dp(cx), dp(32))?;
+            control(id, "BUTTON", label, WS_TABSTOP, (x, dp(78), dp(cx), dp(32)))?;
         }
         let list = control(
             LIST,
             "SysListView32",
             "程序清单",
             WS_TABSTOP | LVS_REPORT | LVS_NOSORTHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            left,
-            dp(120),
-            inner,
-            height - dp(186),
+            (left, dp(120), inner, height - dp(186)),
         )?;
         SendMessageW(
             list,
@@ -211,20 +175,12 @@ impl Editor {
                 "BUTTON",
                 label,
                 WS_TABSTOP,
-                width - dp(right),
-                height - dp(50),
-                dp(cx),
-                dp(34),
+                (width - dp(right), height - dp(50), dp(cx), dp(34)),
             )?;
         }
         // Give Run a shield, but never make Enter on a list row start programs.
         SendDlgItemMessageW(h, RUN, BCM_SETSHIELD, 0, 1);
         self.populate(h, 0)?;
-        SetFocus(if self.items.is_empty() {
-            GetDlgItem(h, ADD)
-        } else {
-            list
-        });
         #[cfg(test)]
         tests::schedule_fixture(h)?;
         Ok(())
@@ -234,11 +190,7 @@ impl Editor {
         let list = GetDlgItem(h, LIST);
         SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
         for (i, item) in self.items.iter().enumerate() {
-            let stem = Path::new(&item.source)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&item.source);
-            let mut name = w(stem);
+            let mut name = w(crate::pin_choice::label(&item.source));
             let mut row = LVITEMW {
                 mask: LVIF_TEXT,
                 iItem: i as i32,
@@ -263,11 +215,14 @@ impl Editor {
                 (1 + item.checked as u32) << 12,
             )?;
         }
-        if !self.items.is_empty() {
+        if self.items.is_empty() {
+            SetFocus(GetDlgItem(h, ADD));
+        } else {
             let at = at.min(self.items.len() - 1);
             let selected = LVIS_FOCUSED | LVIS_SELECTED;
             set_state(list, at, selected, selected)?;
             SendMessageW(list, LVM_ENSUREVISIBLE, at, 0);
+            SetFocus(list);
         }
         self.refresh(h);
         Ok(())
@@ -312,17 +267,10 @@ impl Editor {
         }
         match id {
             ADD => {
-                let selection = crate::pin_choice::choose(h).and_then(|paths| {
-                    if paths.is_empty() {
-                        return Ok(None);
-                    }
-                    append(&mut self.items, paths).map(Some)
-                });
+                let selection =
+                    crate::pin_choice::choose(h).and_then(|paths| append(&mut self.items, paths));
                 match selection {
-                    Ok(Some(at)) => {
-                        self.populate(h, at)?;
-                        SetFocus(list);
-                    }
+                    Ok(Some(at)) => self.populate(h, at)?,
                     Ok(None) => {}
                     Err(e) => {
                         MessageBoxW(
@@ -340,23 +288,13 @@ impl Editor {
                 if i < self.items.len() {
                     self.items.remove(i);
                     self.populate(h, i)?;
-                    SetFocus(if self.items.is_empty() {
-                        GetDlgItem(h, ADD)
-                    } else {
-                        list
-                    });
                 }
             }
             ALL | NONE => {
-                for (i, item) in self.items.iter_mut().enumerate() {
-                    item.checked = id == ALL;
-                    set_state(
-                        list,
-                        i,
-                        LVIS_STATEIMAGEMASK,
-                        (1 + item.checked as u32) << 12,
-                    )?;
-                }
+                // LVM_SETITEMSTATE with index -1 changes every row.
+                let state = if id == ALL { 2 } else { 1 };
+                set_state(list, usize::MAX, LVIS_STATEIMAGEMASK, state << 12)?;
+                self.read_checks(list);
                 self.refresh(h);
                 SetFocus(list);
             }
@@ -584,7 +522,9 @@ mod tests {
         let mut items = Vec::new();
         append(&mut items, vec![r"C:\A.exe".into(), r"C:\A.lnk".into()])?;
         items[0].checked = false;
-        assert_eq!(append(&mut items, vec![r"c:\a.EXE".into()])?, 0);
+        assert_eq!(append(&mut items, vec![])?, None);
+        assert!(!items[0].checked);
+        assert_eq!(append(&mut items, vec![r"c:\a.EXE".into()])?, Some(0));
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|item| item.checked));
         assert_eq!(items[0].source, r"C:\A.exe");

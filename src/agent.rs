@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::common::*;
-use windows_sys::Win32::{Security::*, System::StationsAndDesktops::*};
+use windows_sys::Win32::System::StationsAndDesktops::*;
 pub fn owner(h: HWND) -> u32 {
     unsafe {
         let mut id = 0;
@@ -18,23 +18,7 @@ fn ordinary(h: HWND) -> bool {
             return false;
         };
         let Ok(t) = p.token() else { return false };
-        let mut info = [0u64; 96];
-        let mut n = 0;
-        if GetTokenInformation(
-            t.0,
-            TokenIntegrityLevel,
-            info.as_mut_ptr().cast(),
-            768,
-            &mut n,
-        ) == 0
-        {
-            return false;
-        }
-        let s = (*(info.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())).Label.Sid;
-        let count = *GetSidSubAuthorityCount(s);
-        count > 0
-            && *GetSidSubAuthority(s, (count - 1) as u32) < 0x3000
-            && sid_of(t.0).ok() == sid().ok()
+        token_integrity(&t).is_ok_and(|level| level < 0x3000) && sid_of(t.0).ok() == sid().ok()
     }
 }
 pub fn title(h: HWND) -> String {

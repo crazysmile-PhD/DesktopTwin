@@ -5,17 +5,17 @@ use crate::{
 };
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 
-pub fn resolve(path: &str) -> Result<(String, Target)> {
-    let target = shell_target::resolve(path)
-        .context("请选择本机可用的 .exe 文件或指向本机程序的 .lnk 快捷方式。请检查目标路径、启动参数和工作目录。")?;
-    // Keep the shortcut's own name. Different shortcuts may start the same
-    // executable with different arguments and working directories.
-    let name = Path::new(path)
+// Display the original shortcut name even when several links share a target.
+pub fn label(path: &str) -> &str {
+    Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .context("无法读取程序或快捷方式的名称。")?;
-    Ok((name.to_owned(), target))
+        .unwrap_or(path)
+}
+
+pub fn resolve(path: &str) -> Result<Target> {
+    shell_target::resolve(path)
+        .context("请选择本机可用的 .exe 文件或指向本机程序的 .lnk 快捷方式。请检查目标路径、启动参数和工作目录。")
 }
 
 fn dialog_failure(code: u32) -> Result<Vec<String>> {
@@ -27,15 +27,10 @@ fn dialog_failure(code: u32) -> Result<Vec<String>> {
 }
 
 fn original(path: String) -> Result<String> {
-    // Apply the same lexical checks to a link as to an executable, without
-    // opening the file or changing the original name returned to the caller.
-    let valid = match path.rsplit_once('.') {
-        Some((base, ext)) if ext.eq_ignore_ascii_case("lnk") => {
-            crate::quick_open::executable_name(&format!("{base}.exe"))
-        }
-        _ => crate::quick_open::executable_name(&path),
-    };
-    ensure!(valid, "请只选择本机 .exe 程序或 .lnk 快捷方式。");
+    ensure!(
+        crate::quick_open::program_name(&path),
+        "请只选择本机 .exe 程序或 .lnk 快捷方式。"
+    );
     Ok(path)
 }
 
@@ -64,11 +59,9 @@ fn paths(buffer: &[u16], offset: usize) -> Result<Vec<String>> {
     }
     // Explorer-style multiple selection is directory\0name\0name\0\0.
     ensure!(offset == first.len() + 1, INVALID);
-    let mut dir = String::from_utf16(first).context(INVALID)?;
+    let dir = String::from_utf16(first).context(INVALID)?;
     ensure!(Path::new(&dir).is_absolute(), INVALID);
-    if !dir.ends_with('\\') {
-        dir.push('\\');
-    }
+    let dir = dir.strip_suffix('\\').unwrap_or(&dir);
     let mut result = Vec::new();
     loop {
         let field = next()?;
@@ -77,7 +70,7 @@ fn paths(buffer: &[u16], offset: usize) -> Result<Vec<String>> {
         }
         let name = String::from_utf16(field).context(INVALID)?;
         ensure!(!name.contains(['\\', '/', ':']), INVALID);
-        result.push(original(format!("{dir}{name}"))?);
+        result.push(original(format!(r"{dir}\{name}"))?);
     }
     ensure!(!result.is_empty(), INVALID);
     Ok(result)
@@ -161,8 +154,9 @@ mod tests {
     #[test]
     fn local_executable_keeps_name_and_working_directory() -> Result<()> {
         let path = system("whoami.exe");
-        let (name, target) = resolve(path.to_str().unwrap())?;
-        assert_eq!(name, "whoami");
+        let source = path.to_str().unwrap();
+        let target = resolve(source)?;
+        assert_eq!(label(source), "whoami");
         assert_eq!(Path::new(&target.file), path);
         assert_eq!(Path::new(&target.cwd), path.parent().unwrap());
         assert!(target.args.is_empty());
@@ -199,9 +193,9 @@ mod tests {
                 .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
         );
         let source = path.to_str().context("invalid test shortcut path")?;
-        let (label, target) = resolve(source)?;
+        let target = resolve(source)?;
         assert_eq!(
-            Some(label.as_str()),
+            Some(label(source)),
             path.file_stem().and_then(|s| s.to_str())
         );
         let expected = shell_target::resolve(source).context("invalid test shortcut")?;

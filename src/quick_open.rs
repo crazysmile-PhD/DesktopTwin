@@ -1,8 +1,17 @@
 //! Shell errors are observed in the user's own child desktop only. A hint is
 //! never authorization. The main window verifies the path and asks the user.
-use crate::{bridge::Pipe, common::*};
+use crate::{
+    agent::{class, owner},
+    bridge::Pipe,
+    common::*,
+    shell_click,
+};
 use std::collections::HashSet;
-use windows_sys::Win32::UI::Accessibility::*;
+use windows_sys::Win32::{
+    Storage::FileSystem::GetDriveTypeW,
+    System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    UI::Accessibility::*,
+};
 const INSPECT: u32 = WM_APP + 76;
 #[derive(Debug, PartialEq, Eq)]
 enum ShellError {
@@ -52,30 +61,51 @@ fn shell_error(body: &str) -> Option<ShellError> {
         })
         .then_some(ShellError::Elevation)
 }
-// Reject command lines, device/UNC paths, alternate streams and bidi control
-// characters. Only one drive-qualified regular executable may be proposed.
-pub fn executable_name(p: &str) -> bool {
+// Keep lexical checks separate from disk access: the picker and control
+// client can validate a name without touching a remote drive.
+pub fn drive_tail(p: &str) -> Option<&str> {
     let b = p.as_bytes();
-    b.len() > 7
-        && b[0].is_ascii_alphabetic()
-        && b[1..3] == *b":\\"
-        && !p[3..].contains([':', '/', '"', '<', '>', '|', '?', '*'])
-        && !p
-            .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        && p[3..]
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1..3] == *b":\\").then(|| &p[3..])
+}
+pub fn valid_tail(tail: &str) -> bool {
+    !tail.contains([':', '/', '"', '<', '>', '|', '?', '*'])
+        && tail
             .split('\\')
             .all(|part| !part.is_empty() && !part.ends_with([' ', '.']))
-        && p.to_ascii_lowercase().ends_with(".exe")
+}
+fn program_ext(tail: &str) -> Option<&str> {
+    let (base, ext) = tail.rsplit_once('.')?;
+    let hidden = tail
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    (!base.is_empty() && !hidden && valid_tail(tail)).then_some(ext)
+}
+pub fn program_tail(tail: &str) -> bool {
+    program_ext(tail)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+}
+pub fn program_name(path: &str) -> bool {
+    drive_tail(path).is_some_and(program_tail)
+}
+pub fn executable_name(path: &str) -> bool {
+    drive_tail(path)
+        .and_then(program_ext)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+pub fn local_drive(path: &str) -> bool {
+    path.get(..3).is_some_and(|root| {
+        matches!(
+            unsafe { GetDriveTypeW(w(root).as_ptr()) },
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK
+        )
+    })
 }
 pub fn check(file: &str) -> Result<()> {
     ensure!(
         executable_name(file) && Path::new(file).is_file(),
         "请选择本机可用的 .exe 文件"
     );
-    let drive = w(&file[..3]);
-    let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive.as_ptr()) };
-    ensure!(matches!(kind, 2 | 3 | 6), "请输入本机程序路径");
+    ensure!(local_drive(file), "请输入本机程序路径");
     Ok(())
 }
 fn candidate(title: &str, body: &str) -> Option<(ShellError, Option<String>)> {
@@ -92,12 +122,18 @@ fn candidate(title: &str, body: &str) -> Option<(ShellError, Option<String>)> {
     }
     Some((error, path.map(str::to_owned)))
 }
-pub(crate) fn class(h: HWND) -> String {
-    let mut b = [0u16; 80];
-    unsafe {
-        GetClassNameW(h, b.as_mut_ptr(), b.len() as _);
+pub fn explorer(process: u32, session_id: u32) -> Option<Handle> {
+    let handle = Handle::process(process).ok()?;
+    if session(process).ok()? != session_id {
+        return None;
     }
-    un(&b)
+    let expected = system("").parent()?.join("explorer.exe");
+    handle
+        .path()
+        .ok()?
+        .as_os_str()
+        .eq_ignore_ascii_case(expected.as_os_str())
+        .then_some(handle)
 }
 unsafe extern "system" fn collect(h: HWND, state: isize) -> i32 {
     let out = unsafe { &mut *(state as *mut String) };
@@ -127,7 +163,7 @@ unsafe extern "system" fn collect(h: HWND, state: isize) -> i32 {
     }
     1
 }
-fn inspect(h: HWND, id: u32) -> Option<(ShellError, Option<String>)> {
+fn inspect(h: HWND, id: u32) -> Option<Json> {
     unsafe {
         if h.is_null()
             || GetForegroundWindow() != h
@@ -136,26 +172,14 @@ fn inspect(h: HWND, id: u32) -> Option<(ShellError, Option<String>)> {
         {
             return None;
         }
-        let owner = crate::agent::owner(h);
-        if session(owner).ok() != Some(id) {
-            return None;
-        }
-        let path = Handle::process(owner).ok()?.path().ok()?;
-        let explorer = system("kernel32.dll")
-            .parent()?
-            .parent()?
-            .join("explorer.exe");
-        if !path
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&explorer.to_string_lossy())
-        {
-            return None;
-        }
+        let _explorer = explorer(owner(h), id)?;
         let mut title = [0u16; 2048];
         GetWindowTextW(h, title.as_mut_ptr(), title.len() as _);
         let mut body = String::new();
         EnumChildWindows(h, Some(collect), &mut body as *mut String as _);
-        candidate(&un(&title), &body)
+        // Never send the dialog text outside the child session.
+        let (error, file) = candidate(&un(&title), &body)?;
+        Some(json!({"file":file,"elevation":error == ShellError::Elevation}))
     }
 }
 unsafe extern "system" fn notice(
@@ -210,39 +234,29 @@ pub fn observe(mut pipe: Pipe, id: u32) -> Result<()> {
             hooks.iter().any(|h| !h.is_null()),
             "Shell notifications unavailable"
         );
-        let _click =
-            crate::shell_click::install(id).map_err(|e| log(format!("桌面双击识别不可用 {e:#}")));
+        let _click = shell_click::install(id).map_err(|e| log(format!("桌面双击识别不可用 {e:#}")));
         let mut seen = HashSet::new();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if msg.message == crate::shell_click::OPEN {
-                if let Some(request) = crate::shell_click::take()
-                    && pipe.send(&request, Instant::now() + ms(1500)).is_err()
-                {
-                    break;
-                }
-            } else if msg.message == INSPECT {
-                // Prune stale handles if a dialog did not emit a matching end event.
-                seen.retain(|&h| IsWindow(h as HWND) != 0);
-                if let Some((error, file)) =
-                    first_hint(&mut seen, msg.wParam, msg.lParam as u32, || {
+            let (request, timeout) = match msg.message {
+                shell_click::OPEN => (shell_click::take(), 1500),
+                INSPECT => {
+                    // Prune stale handles if a dialog did not emit a matching end event.
+                    seen.retain(|&h| IsWindow(h as HWND) != 0);
+                    let hint = first_hint(&mut seen, msg.wParam, msg.lParam as u32, || {
                         inspect(msg.wParam as HWND, id)
-                    })
-                {
-                    let elevation = error == ShellError::Elevation;
-                    // Never send the dialog text outside the child session.
-                    if pipe
-                        .send(
-                            &json!({"file":file,"elevation":elevation}),
-                            Instant::now() + ms(2000),
-                        )
-                        .is_err()
-                    {
-                        break;
-                    }
+                    });
+                    (hint, 2000)
                 }
-            } else {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                _ => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+            };
+            if let Some(request) = request
+                && pipe.send(&request, Instant::now() + ms(timeout)).is_err()
+            {
+                break;
             }
         }
         for h in hooks {
