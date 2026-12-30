@@ -170,6 +170,7 @@ try {
         $result = switch ($action) {
             'connect' { Connect-DesktopTwinSession (Read-DesktopTwinState) }
             'attach' {
+                $null = Read-DesktopTwinState
                 Invoke-DesktopTwinRequest $body | Add-Member -NotePropertyName pipeName -NotePropertyValue $PipeName -PassThru
             }
             'state' { Read-DesktopTwinState }

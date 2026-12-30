@@ -21,7 +21,7 @@ $job = Start-Job -ArgumentList $name -ScriptBlock {
     $pipe = [IO.Pipes.NamedPipeServerStream]::new($name, [IO.Pipes.PipeDirection]::InOut, 1,
         [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
     try {
-        foreach ($command in 'state','tap','drag','windows','attach','inspect_item','open_item','state','state','state','exit') {
+        foreach ($command in 'state','tap','drag','windows','state','attach','inspect_item','open_item','state','state','state','exit') {
             if (!$pipe.WaitForConnectionAsync().Wait(10000)) { throw "No client for $command." }
             $header = [byte[]]::new(4)
             $pipe.ReadExactly($header, 0, 4)
