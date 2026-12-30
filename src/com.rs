@@ -302,4 +302,17 @@ impl Obj {
             .with_context(|| k.to_owned())
         }
     }
+    pub fn extended_bool(&self, k: &str) -> Result<bool> {
+        let key = Var::from(k);
+        let mut value = Var::default();
+        // IMsRdpExtendedSettings::get_Property follows put_Property.
+        unsafe {
+            hr(slot::<
+                unsafe extern "system" fn(Ptr, *const u16, *mut Var) -> i32,
+            >(self.0, 4)(self.0, key.val as _, &mut value))
+            .with_context(|| k.to_owned())?;
+        }
+        ensure!(value.tag == 11, "{k}: expected VT_BOOL");
+        Ok(value.int() != 0)
+    }
 }

@@ -10,7 +10,7 @@ mod agent;
 mod guard;
 mod input;
 mod protocol;
-fn probe() -> Result<Json> {
+fn probe(session: &settings::Session, agent: bool) -> Result<Json> {
     let _apt = com::Apartment::new()?;
     let h = unsafe {
         CreateWindowExW(
@@ -38,17 +38,20 @@ fn probe() -> Result<Json> {
         },
         1,
     )?;
-    let (fb, hw) = r.setup(&settings::Session::default(), true)?;
+    let (fb, hw) = r.setup(session, agent)?;
     let state = r.state();
     ensure!(state == 0);
     let abs = r.abs;
+    let ignore_server_moves = r.ignore_server_moves;
     drop(r);
     unsafe {
         DestroyWindow(h);
     }
-    Ok(
-        json!({"connected":state,"frameBuffer":fb,"hardware":hw,"absolute":abs,"enabled":enabled()?,"child":child()?}),
-    )
+    Ok(json!({
+        "connected":state, "frameBuffer":fb, "hardware":hw, "absolute":abs,
+        "ignoreServerGeneratedMouseMoves":ignore_server_moves,
+        "enabled":enabled()?, "child":child()?
+    }))
 }
 mod app;
 mod batch;
@@ -125,7 +128,7 @@ fn start(a: &[String]) -> Result<i32> {
         "--session-frame-guard" => guard::serve(a)?,
         "--worker" => bridge::worker(a)?,
         "--export-lng" => settings::export()?,
-        "--probe" => println!("{}", probe()?),
+        "--probe" => println!("{}", probe(&settings::Session::default(), true)?),
         "--diagnose" => println!("{}", diag::report(false)),
         "--record" => return Ok(fps::run(&a[1..])),
         "--agent-pipe" => {
@@ -172,6 +175,29 @@ fn main() {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    #[test]
+    #[ignore = "Requires the Windows Remote Desktop ActiveX control, no connection"]
+    fn rdp_ignores_server_moves_with_and_without_game_mouse() -> Result<()> {
+        for (watch, game, agent) in [
+            (false, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let session = settings::Session {
+                watch_mode: watch,
+                relative_mouse_mode: game,
+                ..Default::default()
+            };
+            let result = probe(&session, agent)?;
+            assert_eq!(
+                result["ignoreServerGeneratedMouseMoves"], true,
+                "watch={watch}, game={game}, agent={agent}: {result}"
+            );
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "Run on a Windows desktop with the Remote Desktop ActiveX control"]
     fn native_toolbar_and_rdp_host() -> Result<()> {

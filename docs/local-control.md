@@ -58,6 +58,8 @@ $response | ConvertTo-Json -Depth 20
 
 `relativeRequested` 是当前游戏鼠标开关，`nativeAbsoluteResetAccepted` 只代表原生绝对模式的属性重设被接受。已删除旧的 `relativeAccepted/relativeReadback/relativeReported` 字段。原生属性不证明游戏转视角可用；对照普通桌面点击、Alt 菜单点击与未按 Alt 的视角变化，记录实际截图与状态，才能判断输入在哪一层失败。
 
+`ignoreServerGeneratedMouseMoves` 是 RDP 连接前读回的设置。`true` 表示控件已启用忽略分身程序发来的光标位置更新，`false` 表示未启用，`null` 表示尚未配置或无法确认。该设置不控制本机发往分身的相对位移。实际验证时，先让分身程序交替移动光标，切换至观看模式，把主桌面光标停在分身画面内，确认它不会跟着跳动。再切回控制模式，开启「相对鼠标」，用实体鼠标连续左右转动视角，按住 Alt 操作菜单，松开后确认可以继续转动。
+
 会话内输入通道启用后，原生 RDP 保持绝对模式。查询 `sessionInput.ready/captured/rawMoves/status.injectedMoves`；`capturePolling` 在前台、就绪的控制模式下才为 true，停用、隐藏、最小化、失焦和观看模式应为 false。`mouse` 在捕获时直接把相对位移送入同一输入队列，`key` 在通道就绪时由会话内接收端执行。自动测试位移不能替代物理鼠标的 WM_INPUT 捕获验证。Alt 点击让宿主的 RDP 客户端收到 Alt，保持修饰键与坐标点击使用同一路径，最多等待 1200 毫秒确认远端光标可见且捕获已释放后才点击。未确认时返回错误；取消或结束后释放宿主 Alt。直接向接收端发送 Alt 再从 RDP 点击会造成修饰键状态不一致，因此这组复合动作不用独立按键通道。
 
 接口依据：[命名管道选项](https://learn.microsoft.com/en-us/dotnet/api/system.io.pipes.pipeoptions)、[断开时丢弃未读数据](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-disconnectnamedpipe)、[SendInput 与 UIPI](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)。

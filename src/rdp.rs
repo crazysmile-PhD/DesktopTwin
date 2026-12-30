@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU32;
 use windows_sys::core::{GUID, s};
 
 const EVENTS: GUID = GUID::from_u128(0x336d5562efa8482e8cb3c5c0fc7a7db6);
+const IGNORE_SERVER_MOVES: &str = "IgnoreServerGeneratedMouseMoves";
 // MsTscAx raises IDispatch events on the STA. Publish values only, never release an OCX in its callback.
 #[repr(C)]
 struct Sink {
@@ -156,6 +157,7 @@ pub struct Rdp {
     subscription: Option<Subscription>,
     pub epoch: u64,
     pub abs: bool,
+    pub ignore_server_moves: Option<bool>,
     pub reported: Option<(i32, i32)>,
 }
 impl Drop for Rdp {
@@ -212,6 +214,7 @@ impl Rdp {
                     subscription: Some(sub),
                     epoch,
                     abs: false,
+                    ignore_server_moves: None,
                     reported: None,
                 })
             })();
@@ -262,6 +265,25 @@ impl Rdp {
         let fb = ext.extended("EnableFrameBufferRedirection", true).is_ok();
         let hw = ext.extended("EnableHardwareMode", true).is_ok();
         ext.extended("ConnectToChildSession", true)?;
+        // This property is fixed at Connect. Watch mode can change without a
+        // reconnect. Camera deltas travel to the child over our input pipe.
+        self.ignore_server_moves = match ext
+            .extended(IGNORE_SERVER_MOVES, true)
+            .and_then(|()| ext.extended_bool(IGNORE_SERVER_MOVES))
+        {
+            Ok(true) => Some(true),
+            Ok(false) => {
+                log(format!(
+                    "{IGNORE_SERVER_MOVES} 读回关闭，分身可能移动主桌面光标。"
+                ));
+                Some(false)
+            }
+            Err(e) => {
+                // Older controls may lack this setting. Keep the session usable.
+                log(format!("无法确认分身光标隔离，继续连接：{e:#}"));
+                None
+            }
+        };
         if agent {
             let a = c.query(GUID::from_u128(0x4f6996d5d7b1412cb0ff063718566907))?;
             unsafe {
