@@ -6,6 +6,7 @@ pub fn action(id: u32) -> String {
         DESK => "显示桌面",
         SMART => "自适应缩放",
         LAUNCH | QUICK | QUICK_ADMIN | DROP_EXE => "打开程序",
+        LAUNCH_LIST => "启动已勾选的程序",
         MAX => "全屏或还原",
         SMALL => "切换窗口尺寸",
         REL => "相对鼠标",

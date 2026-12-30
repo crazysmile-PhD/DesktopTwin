@@ -56,6 +56,7 @@ pub const SHOW_FPS: u32 = 137;
 pub const RECENTS: u32 = 138;
 pub const CLEAR_RECENTS: u32 = 139;
 pub const SHOW_LAUNCH: u32 = 140;
+pub const LAUNCH_LIST: u32 = 141;
 pub const QUICK_FIRST: u32 = 220;
 const QUICK_COUNT: usize = 8;
 
@@ -96,6 +97,7 @@ struct Visual {
     live: bool,
     actions: Vec<(u32, String, bool)>,
     quick_paths: Vec<String>,
+    pressed: Option<(u32, isize, [i32; 4])>,
     quick_revision: isize,
     hits: Vec<(RECT, u32)>,
     start: RECT,
@@ -176,7 +178,7 @@ fn toolbar_inset(v: &Visual, width: i32, dp: impl Fn(i32) -> i32) -> i32 {
     let primary: i32 = v
         .actions
         .iter()
-        .take_while(|(id, _, _)| matches!(*id, MENU | QUICK))
+        .take_while(|(id, _, _)| matches!(*id, MENU | QUICK | LAUNCH_LIST))
         .map(|(_, label, _)| dp(button_width(label).clamp(42, 156)) + dp(4))
         .sum();
     (width - dp(10) - primary).clamp(dp(28), dp(244))
@@ -228,12 +230,14 @@ unsafe fn paint(h: HWND, bar: bool) {
                 }
                 let r = rect4(right - bw, dp(8), bw, height - dp(16));
                 let hover = v.hover == *cmd;
-                if hover || *on || *cmd == MENU || shortcut {
+                if hover || *on || *cmd == MENU || shortcut || *cmd == LAUNCH_LIST {
                     round(
                         dc,
                         &r,
                         if *cmd == MENU {
                             0xd3d067
+                        } else if *cmd == LAUNCH_LIST {
+                            if hover { 0x405869 } else { 0x293d4e }
                         } else if hover {
                             0x514339
                         } else {
@@ -249,6 +253,8 @@ unsafe fn paint(h: HWND, bar: bool) {
                     500,
                     if *cmd == MENU {
                         0x231711
+                    } else if *cmd == LAUNCH_LIST {
+                        0x9adeff
                     } else if *on {
                         0xd3d067
                     } else {
@@ -497,7 +503,7 @@ unsafe fn paint(h: HWND, bar: bool) {
 pub fn assert_launch_buttons(bar: HWND) {
     let (w, h) = client(bar);
     PAINT.with_borrow(|v| {
-        for cmd in [MENU, QUICK, SHOW_FPS] {
+        for cmd in [MENU, LAUNCH_LIST, QUICK, SHOW_FPS] {
             let r = &v
                 .hits
                 .iter()
@@ -575,6 +581,16 @@ fn toolbar_actions(s: &Settings, live: bool, full: bool) -> Vec<(u32, String, bo
     let a = &s.session;
     let mut items = vec![(MENU, tr("Main.ControlCenter"), false)];
     if live && !a.watch_mode {
+        let count = s.launch.items().iter().filter(|item| item.checked).count();
+        items.push((
+            LAUNCH_LIST,
+            if count > 0 {
+                format!("启动清单 ({count})")
+            } else {
+                "启动清单".into()
+            },
+            false,
+        ));
         items.push((QUICK, tr("Main.QuickOpen"), false));
         if !s.launch.quick_targets.is_empty() {
             items.push((RECENTS, "最近".into(), false));
@@ -723,6 +739,12 @@ fn shortcut(id: u32) -> bool {
 pub fn action_current(id: u32, revision: isize) -> bool {
     !shortcut(id) || PAINT.with_borrow(|v| v.quick_revision == revision)
 }
+fn button_at(id: u32) -> Option<(u32, isize, [i32; 4])> {
+    PAINT.with_borrow(|v| {
+        let (r, _) = v.hits.iter().find(|(_, cmd)| *cmd == id)?;
+        Some((id, v.quick_revision, [r.left, r.top, r.right, r.bottom]))
+    })
+}
 unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(h);
     let bar = !parent.is_null();
@@ -737,6 +759,22 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 y: dpi(h, 300),
             }
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE if bar => {
+            PAINT.with_borrow_mut(|v| v.pressed = None);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        WM_LBUTTONDOWN if bar => {
+            let p = POINT {
+                x: lp as i16 as _,
+                y: (lp >> 16) as i16 as _,
+            };
+            let id = hit(true, p);
+            let press = button_at(id);
+            PAINT.with_borrow_mut(|v| v.pressed = press);
+            if press.is_some() {
+                SetCapture(h);
+            }
+        }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
             let at = POINT {
                 x: lp as i16 as _,
@@ -747,6 +785,16 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 SetCursor(LoadCursorW(null_mut(), IDC_HAND));
             }
             if msg == WM_LBUTTONUP {
+                if bar {
+                    let press = PAINT.with_borrow_mut(|v| v.pressed.take());
+                    let matched = press.is_some() && press == button_at(hit);
+                    if GetCapture() == h {
+                        ReleaseCapture();
+                    }
+                    if !matched {
+                        return 0;
+                    }
+                }
                 if hit != 0 {
                     let revision = if shortcut(hit) {
                         PAINT.with_borrow(|v| v.quick_revision)
@@ -1184,6 +1232,9 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
         sep(m);
         let can_control = live && !a.watch_mode;
         let admin = elevated();
+        if admin {
+            add(m, LAUNCH_LIST, "立即以管理员权限启动以下程序…", false);
+        }
         if can_control {
             add(m, QUICK, "Main.QuickOpen", false);
             if !l.quick_targets.is_empty() {
@@ -1193,49 +1244,54 @@ pub fn menu(h: HWND, bar: HWND, s: &Settings, from_tray: bool, live: bool, full:
                 add(m, QUICK_ADMIN, "Menu.QuickOpenAdmin", false);
             }
         }
-        add(m, SET, "Menu.SelectTarget", false);
-        if let Some(file) = &l.target_path {
-            if can_control && (admin || !l.run_as_administrator) {
+        // Keep the optional single-program automation settings away from the checklist.
+        let single = sub(m, "单个程序与自动启动");
+        {
+            let m = single;
+            add(m, SET, "Menu.SelectTarget", false);
+            if let Some(file) = &l.target_path {
+                if can_control && (admin || !l.run_as_administrator) {
+                    add(
+                        m,
+                        LAUNCH,
+                        if l.run_as_administrator {
+                            "仅启动此目标（管理员）"
+                        } else {
+                            "Menu.LaunchTarget"
+                        },
+                        false,
+                    );
+                }
+                let label = format!("{}   {}", file, l.target_arguments);
+                AppendMenuW(m, MF_GRAYED, 0, w(label.replace('&', "&&")).as_ptr());
+                add(m, ARGS, "启动参数…", false)
+            }
+            if !l.recent_targets.is_empty() {
+                let targets = sub(m, "选择历史启动目标");
+                for (i, p) in l.recent_targets.iter().enumerate() {
+                    add(
+                        targets,
+                        200 + i as u32,
+                        p,
+                        l.target_path.as_ref() == Some(p),
+                    )
+                }
+            }
+            if admin || l.run_as_administrator {
+                add(m, ADMIN, "Menu.RunAsAdmin", l.run_as_administrator);
+            }
+            if admin || !l.run_as_administrator || l.auto_launch_on_connect {
                 add(
                     m,
-                    LAUNCH,
+                    AUTO,
                     if l.run_as_administrator {
-                        "Menu.LaunchElevated"
+                        "Menu.AutoLaunchElevated"
                     } else {
-                        "Menu.LaunchTarget"
+                        "Menu.AutoLaunch"
                     },
-                    false,
+                    l.auto_launch_on_connect,
                 );
             }
-            let label = format!("{}   {}", file, l.target_arguments);
-            AppendMenuW(m, MF_GRAYED, 0, w(label.replace('&', "&&")).as_ptr());
-            add(m, ARGS, "启动参数…", false)
-        }
-        if !l.recent_targets.is_empty() {
-            let targets = sub(m, "选择历史启动目标");
-            for (i, p) in l.recent_targets.iter().enumerate() {
-                add(
-                    targets,
-                    200 + i as u32,
-                    p,
-                    l.target_path.as_ref() == Some(p),
-                )
-            }
-        }
-        if admin || l.run_as_administrator {
-            add(m, ADMIN, "Menu.RunAsAdmin", l.run_as_administrator);
-        }
-        if admin || !l.run_as_administrator || l.auto_launch_on_connect {
-            add(
-                m,
-                AUTO,
-                if l.run_as_administrator {
-                    "Menu.AutoLaunchElevated"
-                } else {
-                    "Menu.AutoLaunch"
-                },
-                l.auto_launch_on_connect,
-            );
         }
         sep(m);
         let rs = sub(m, "Menu.Resolution");
@@ -1502,13 +1558,13 @@ mod tests {
             cfg.session.watch_mode = watch;
             for full in [false, true] {
                 let items = toolbar_actions(&cfg, live, full);
-                for id in [QUICK, TASK, RECENTS, QUICK_FIRST] {
+                for id in [QUICK, TASK, RECENTS, QUICK_FIRST, LAUNCH_LIST] {
                     assert_eq!(items.iter().any(|a| a.0 == id), live && !watch);
                 }
                 if live && !watch {
                     assert_eq!(
-                        items[..4].iter().map(|a| a.0).collect::<Vec<_>>(),
-                        [MENU, QUICK, RECENTS, QUICK_FIRST]
+                        items[..5].iter().map(|a| a.0).collect::<Vec<_>>(),
+                        [MENU, LAUNCH_LIST, QUICK, RECENTS, QUICK_FIRST]
                     );
                 }
             }

@@ -55,6 +55,7 @@ struct App {
     disable: bool,
     launching: bool,
     last_launch: LastLaunch,
+    batch: Option<crate::batch::Batch>,
     ready: Option<bridge::Ready>,
     meter: fps::History,
     last_issue: Option<String>,
@@ -233,6 +234,7 @@ impl App {
         }
     }
     fn invalidate(&mut self) {
+        self.batch = None;
         self.input_permit = None;
         self.active.store(false, Ordering::Release);
         self.meter.reset();
@@ -491,6 +493,56 @@ impl App {
             false,
         )
     }
+    fn show_launch_list(&mut self) -> Result<()> {
+        use crate::launch_list::{self, Choice};
+        ensure!(!self.agent && elevated(), "请在桌面分身窗口操作。");
+        let session = self.require(true).ok();
+        let can_run = session.is_some()
+            && !self.launching
+            && !self.batch.as_ref().is_some_and(|b| b.pending());
+        self.release();
+        let result = launch_list::show(self.h, self.cfg.launch.items(), can_run);
+        self.poll();
+        let (items, run) = match result? {
+            Choice::Cancel => return Ok(()),
+            Choice::Save(list) => (list, false),
+            Choice::Run(list) => (list, true),
+        };
+        if self.cfg.launch.launch_list.as_ref() != Some(&items) {
+            let mut next = self.cfg.clone();
+            next.launch.launch_list = Some(items.clone());
+            next.save()?;
+            self.cfg = next;
+            self.dirty = false;
+            self.refresh();
+        }
+        if !run {
+            return Ok(());
+        }
+        let id = self.require(true)?;
+        ensure!(
+            can_run && session == Some(id),
+            "分身或启动状态已改变，请重新确认。"
+        );
+        let serial = self.last_launch.serial.wrapping_add(1);
+        let batch = crate::batch::Batch::start(&items, id, self.epoch, serial, self.mail.clone())?;
+        self.last_launch = LastLaunch {
+            serial,
+            ..Default::default()
+        };
+        self.batch = Some(batch);
+        self.launching = true;
+        self.show_batch_progress();
+        Ok(())
+    }
+    fn show_batch_progress(&mut self) {
+        if let Some(batch) = &self.batch {
+            ui::update_launch(self.bar, batch.label());
+            self.timer(9, if batch.pending() { 0 } else { 18000 });
+            self.last_over = Instant::now();
+            self.toolbar();
+        }
+    }
     fn select_once(&mut self, admin: bool) -> Result<()> {
         self.require(true)?;
         self.release();
@@ -594,6 +646,7 @@ impl App {
             }
             bail!("该程序正在等待窗口出现，未重复启动")
         }
+        self.batch = None;
         let serial = self.last_launch.serial.wrapping_add(1);
         self.last_launch = LastLaunch {
             serial,
@@ -894,6 +947,11 @@ impl App {
             }
             WATCH => {
                 self.cfg.session.watch_mode ^= true;
+                if self.cfg.session.watch_mode && self.batch.take().is_some() {
+                    self.launching = false;
+                    self.timer(9, 0);
+                    ui::update_launch(self.bar, String::new());
+                }
                 unsafe {
                     EnableWindow(self.rdp.h, (!self.cfg.session.watch_mode) as _);
                 }
@@ -1026,6 +1084,7 @@ impl App {
                 self.mark();
                 self.save()?
             }
+            LAUNCH_LIST => self.show_launch_list()?,
             QUICK | QUICK_ADMIN => self.select_once(id == QUICK_ADMIN)?,
             RECENTS => {
                 self.require(true)?;
@@ -1049,6 +1108,13 @@ impl App {
                 {
                     self.open_once(path, String::new(), false, true, true)?;
                 }
+            }
+            SHOW_LAUNCH if self.batch.is_some() => {
+                let b = self.batch.as_ref().unwrap();
+                let (label, details) = (b.label(), b.details());
+                self.release();
+                prompt(self.h, "启动清单 · 结果", &label, &details, true, &[]);
+                self.poll();
             }
             SHOW_LAUNCH => {
                 let details = self.last_launch.details();
@@ -1598,6 +1664,19 @@ impl App {
                     }
                 }
             }
+            Event::ListProgress(epoch, serial, i, status, detail) if epoch == self.epoch => {
+                if let Some(batch) = self.batch.as_mut().filter(|b| b.serial == serial) {
+                    batch.update(i, status, detail);
+                    self.show_batch_progress();
+                }
+            }
+            Event::ListDispatched(epoch, serial)
+                if epoch == self.epoch
+                    && self.batch.as_ref().is_some_and(|b| b.serial == serial) =>
+            {
+                self.launching = false;
+                self.show_batch_progress();
+            }
             Event::Rate(serial, sample)
                 if self.phase == Phase::Live
                     && serial == self.meter.serial
@@ -2010,6 +2089,7 @@ pub fn run(pipe: Option<&str>, agent: bool) -> Result<i32> {
             disable: false,
             launching: false,
             last_launch: LastLaunch::default(),
+            batch: None,
             ready: None,
             meter: fps::History::default(),
             last_issue: None,

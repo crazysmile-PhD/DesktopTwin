@@ -344,6 +344,8 @@ pub enum Event {
     Exit(String, Option<u32>),
     Launched(u64, u32, u64, bool),
     LaunchUpdate(u64, u64, u32, String),
+    ListProgress(u64, u64, usize, String, String),
+    ListDispatched(u64, u64),
     Rate(u64, std::result::Result<(f64, f64), String>),
     LaunchFailed(u64, String),
     LaunchHint(u64, u32, Option<String>, bool),

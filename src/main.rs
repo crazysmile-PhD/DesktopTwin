@@ -51,16 +51,19 @@ fn probe() -> Result<Json> {
     )
 }
 mod app;
+mod batch;
 mod diag;
 mod game_status;
 mod hoyoplay;
 mod hyp_install;
 mod issue;
+mod launch_list;
 mod launch_watch;
 mod launch_window;
 mod maintenance;
 #[cfg(feature = "bench")]
 mod pattern;
+mod pin_choice;
 mod quick_open;
 mod shell_click;
 mod shell_selection;
