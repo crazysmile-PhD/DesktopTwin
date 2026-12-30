@@ -13,7 +13,7 @@ use crate::{
     settings::{Position, Session, Settings, tr},
     timers::{self, Timer},
     ui::{self, *},
-    window::{Frame, Request, Visibility},
+    window::{Frame, Interaction, Request, Visibility},
 };
 use std::sync::mpsc;
 use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE};
@@ -37,6 +37,7 @@ struct App {
     error: Option<String>,
     status: String,
     frame: Frame,
+    interaction: Interaction,
     dirty: bool,
     process: Process,
     dispatch: Dispatch,
@@ -167,7 +168,11 @@ impl App {
         self.timer(Timer::Input, 0)
     }
     fn poll(&mut self) {
-        if !self.focus() || self.watch_mode() {
+        if !self.interaction.poll(
+            unsafe { IsWindowEnabled(self.h) != 0 },
+            self.focus(),
+            self.watch_mode(),
+        ) {
             self.release();
             return;
         }
@@ -178,8 +183,10 @@ impl App {
     }
     // Suspend relative input for modal UI, including cancellation and errors.
     fn dialog<T>(&mut self, show: impl FnOnce(&Self) -> T) -> T {
+        self.interaction.enter();
         self.release();
         let result = show(self);
+        self.interaction.resume();
         self.poll();
         result
     }
@@ -254,7 +261,7 @@ impl App {
                 } else {
                     "将以普通权限连接 Windows 子会话，分身和主桌面使用同一账户及文件。关闭并注销分身会结束其中的程序，请先保存工作。是否继续？".into()
                 };
-                if !confirm(self.h, &message) {
+                if !self.ask(&message) {
                     return Ok(());
                 }
                 self.cfg.child_session_notice_accepted = true;
@@ -669,24 +676,21 @@ impl App {
         if let Some(expected) = confirmed {
             ensure!(expected == id, "Session changed")
         } else if (id.is_some() || disable || self.phase.connecting())
-            && !confirm(
-                self.h,
-                &if disable {
-                    format!(
-                        "关闭系统 Child Sessions？\n{}",
-                        tr("Main.ConfirmClose.Message")
-                    )
-                } else {
+            && !self.ask(&if disable {
+                format!(
+                    "关闭系统 Child Sessions？\n{}",
                     tr("Main.ConfirmClose.Message")
-                },
-            )
+                )
+            } else {
+                tr("Main.ConfirmClose.Message")
+            })
         {
             return Ok(());
         }
         ensure!(child()? == id, "会话已改变，请重新确认");
         self.position();
         if let Err(e) = self.save()
-            && (self.role.agent() || !confirm(self.h, &format!("{e:#}\n不保存设置并退出？")))
+            && (self.role.agent() || !self.ask(&format!("{e:#}\n不保存设置并退出？")))
         {
             return Err(e);
         }
@@ -946,14 +950,16 @@ impl App {
                     let mut value = format!("{a} x {b}");
                     let mut hint = Session::range_text("Resolution.Range");
                     loop {
-                        let (ans, input) = prompt(
-                            self.h,
-                            &tr("Resolution.Title"),
-                            &hint,
-                            &value,
-                            false,
-                            &[&tr("Common.Apply")],
-                        );
+                        let (ans, input) = self.dialog(|app| {
+                            prompt(
+                                app.h,
+                                &tr("Resolution.Title"),
+                                &hint,
+                                &value,
+                                false,
+                                &[&tr("Common.Apply")],
+                            )
+                        });
                         if ans != 1 {
                             return Ok(());
                         }
@@ -975,35 +981,36 @@ impl App {
                 }
             }
             SET | 200..=207 => {
-                self.release();
-                let file = if id == SET {
-                    choose(self.h).map(|p| p.to_string_lossy().into_owned())
-                } else {
-                    self.cfg
-                        .launch
-                        .recent_targets
-                        .get(id as usize - 200)
-                        .cloned()
-                };
+                let file = self.dialog(|app| {
+                    if id == SET {
+                        choose(app.h).map(|p| p.to_string_lossy().into_owned())
+                    } else {
+                        app.cfg
+                            .launch
+                            .recent_targets
+                            .get(id as usize - 200)
+                            .cloned()
+                    }
+                });
                 if let Some(file) = file {
                     self.cfg.launch.select(file, String::new());
                     self.mark()
                 }
-                self.poll()
             }
             ARGS => {
-                let l = &mut self.cfg.launch;
-                let p = l.target_path.clone().context("No target")?;
-                let (answer, s) = prompt(
-                    self.h,
-                    "启动参数",
-                    &p,
-                    &l.target_arguments,
-                    false,
-                    &["保存"],
-                );
+                let p = self.cfg.launch.target_path.clone().context("No target")?;
+                let (answer, s) = self.dialog(|app| {
+                    prompt(
+                        app.h,
+                        "启动参数",
+                        &p,
+                        &app.cfg.launch.target_arguments,
+                        false,
+                        &["保存"],
+                    )
+                });
                 if answer == 1 {
-                    l.select(p, s);
+                    self.cfg.launch.select(p, s);
                     self.mark()
                 }
             }
@@ -1086,7 +1093,7 @@ impl App {
                 }
             }
             DROP_EXE => {
-                if let Some(file) = ui::take_drop() {
+                if let Some(file) = ui::take_drop(self.h) {
                     self.require(true)?;
                     crate::quick_open::check(&file)?;
                     if self.ask(&format!("在分身中打开此程序？\n\n{file}")) {
@@ -1213,7 +1220,9 @@ impl App {
             return self.state().map(Some);
         }
         ensure!(
-            unsafe { IsWindowEnabled(self.h) != 0 } && !self.phase.closing(),
+            self.interaction
+                .available(unsafe { IsWindowEnabled(self.h) != 0 })
+                && !self.phase.closing(),
             "busy"
         );
         match cmd.as_str() {
@@ -1696,8 +1705,7 @@ impl App {
                 } else {
                     String::new()
                 });
-                crate::diag::show(self.h, &s, self.mail.clone())?;
-                self.poll()
+                self.dialog(|app| crate::diag::show(app.h, &s, app.mail.clone()))?
             }
 
             Event::Logoff(n, result) if n == self.work.epoch() => {
@@ -1877,9 +1885,7 @@ impl App {
             self.error = Some(msg);
             self.phase = self.phase.fail()
         } else {
-            self.release();
-            info(self.h, self.last_issue.as_deref().unwrap_or(&msg));
-            self.poll()
+            self.dialog(|app| info(app.h, app.last_issue.as_deref().unwrap_or(&msg)))
         }
     }
 }
@@ -1933,6 +1939,7 @@ pub fn run(pipe: Option<&str>, role: Role) -> Result<i32> {
             rdp,
             slot: RdpSlot::Fresh,
             frame: Frame::new(cfg.window.small_window_mode),
+            interaction: Interaction::default(),
             cfg,
             role,
             control: Control::default(),

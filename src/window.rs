@@ -167,9 +167,44 @@ impl Toolbar {
     }
 }
 
+/// Modal commands must finish (including cancel/error) before a fresh
+/// foreground check can re-arm relative input.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interaction {
+    #[default]
+    Available,
+    Modal,
+}
+impl Interaction {
+    pub fn available(self, enabled: bool) -> bool {
+        self == Self::Available && enabled
+    }
+    pub fn poll(self, enabled: bool, focused: bool, watch: bool) -> bool {
+        self.available(enabled) && focused && !watch
+    }
+    pub fn enter(&mut self) {
+        *self = Self::Modal
+    }
+    pub fn resume(&mut self) {
+        *self = Self::Available
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn leaving_a_modal_prompt_rechecks_control_focus_and_enabled_state() {
+        let mut s = Interaction::default();
+        assert!(s.poll(true, true, false));
+        s.enter();
+        assert!(!s.available(true) && !s.poll(true, true, false));
+        s.resume();
+        assert!(!s.poll(false, true, false));
+        assert!(!s.poll(true, false, false));
+        assert!(!s.poll(true, true, true));
+        assert!(s.poll(true, true, false));
+    }
     #[test]
     fn focus_cannot_override_hidden_minimized_or_agent_position_rules() {
         for (visible, iconic, active, expected) in [
