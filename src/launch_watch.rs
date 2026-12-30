@@ -68,6 +68,9 @@ impl LastLaunch {
 }
 pub struct Watch {
     pub name: String,
+    // Reusing a window need not grant foreground focus. Keep the receipt
+    // separate from the visibility reports that follow.
+    pub reused: bool,
     channel: Pipe,
     worker: u32,
 }
@@ -77,10 +80,18 @@ impl Watch {
         Ok(Self {
             channel: Pipe::server(&name)?,
             name,
+            reused: false,
             worker,
         })
     }
-    pub fn receive(mut self, active: &AtomicBool, mut update: impl FnMut(String)) -> Result<()> {
+    pub fn receive(self, active: &AtomicBool, mut update: impl FnMut(String)) -> Result<()> {
+        self.receive_reports(active, |state, _| update(state))
+    }
+    pub fn receive_reports(
+        mut self,
+        active: &AtomicBool,
+        mut update: impl FnMut(String, bool),
+    ) -> Result<()> {
         let begin = Instant::now();
         ensure!(
             self.channel.accept(Some(begin + ms(4000)))? == self.worker,
@@ -108,8 +119,9 @@ impl Watch {
                     | "hypUnknown"
                     | "unknown"
             ));
-            update(state);
-            if report["done"] == true {
+            let done = report["done"].as_bool().context("缺少窗口检查状态")?;
+            update(state, done);
+            if done {
                 break;
             }
         }
@@ -155,6 +167,7 @@ pub fn observe(
     let mut pipe = Pipe::open(name, parent)?;
     let start = Instant::now();
     let hyp = crate::hoyoplay::core_for(file);
+    let mut hyp_since = None;
     let mut visible_since = None;
     let mut offered = false;
     let mut button = None;
@@ -171,7 +184,8 @@ pub fn observe(
             // The bootstrapper can display an error dialog and then exit.
             // Only the actual versioned HYP.exe counts as a confirmed window.
             let (status, done) = hyp_feedback(
-                launch_window::visible_for_file(core).is_some(),
+                &mut hyp_since,
+                launch_window::visible_for_file(core),
                 state == "exited",
                 elevated(),
                 start.elapsed(),
@@ -251,16 +265,23 @@ pub fn observe(
 }
 
 fn hyp_feedback(
-    visible: bool,
+    since: &mut Option<(u32, Duration)>,
+    visible: Option<u32>,
     exited: bool,
     admin: bool,
     elapsed: Duration,
 ) -> (&'static str, bool) {
-    if visible {
+    // A disappearing splash or a replacement process starts a fresh interval.
+    // Keep the deadline relative to the original request, not the latest PID.
+    if since.as_ref().map(|&(pid, _)| pid) != visible {
+        *since = visible.map(|pid| (pid, elapsed));
+    }
+    let limit = ms(30000);
+    if since.is_some_and(|(_, start)| elapsed.min(limit).saturating_sub(start) >= ms(500)) {
         ("hypWindow", true)
-    } else if exited && !admin && elapsed >= ms(1500) {
+    } else if visible.is_none() && exited && !admin && elapsed >= ms(1500) {
         ("hypAdmin", true)
-    } else if elapsed >= ms(30000) {
+    } else if elapsed >= limit {
         ("hypUnknown", true)
     } else {
         ("hypWaiting", false)
@@ -341,26 +362,49 @@ mod tests {
 
     #[test]
     fn hoyoplay_checks_the_core_and_never_assumes_elevation_will_fix_every_exit() {
+        let mut since = None;
         assert_eq!(
-            hyp_feedback(false, false, false, ms(2500)),
+            hyp_feedback(&mut since, None, false, false, ms(2500)),
             ("hypWaiting", false)
         );
         assert_eq!(
-            hyp_feedback(false, true, false, ms(2500)),
+            hyp_feedback(&mut since, None, true, false, ms(2500)),
             ("hypAdmin", true)
         );
         assert_eq!(
-            hyp_feedback(true, true, false, ms(2500)),
-            ("hypWindow", true)
-        );
-        assert_eq!(
-            hyp_feedback(false, true, true, ms(2500)),
+            hyp_feedback(&mut since, Some(3), true, false, ms(2500)),
             ("hypWaiting", false)
         );
         assert_eq!(
-            hyp_feedback(false, true, true, ms(30000)),
+            hyp_feedback(&mut since, Some(3), true, false, ms(3000)),
+            ("hypWindow", true)
+        );
+        assert_eq!(
+            hyp_feedback(&mut since, None, true, true, ms(3500)),
+            ("hypWaiting", false)
+        );
+        assert_eq!(
+            hyp_feedback(&mut since, None, true, true, ms(30000)),
             ("hypUnknown", true)
         );
+    }
+
+    #[test]
+    fn hoyoplay_needs_one_continuously_visible_pid_within_the_original_deadline() {
+        let mut since = None;
+        let mut check = |pid, t| hyp_feedback(&mut since, pid, true, true, ms(t));
+        for (pid, t) in [
+            (Some(3), 0),
+            (None, 250),
+            (Some(3), 500),
+            (Some(7), 750),
+            (Some(7), 1249),
+        ] {
+            assert_eq!(check(pid, t), ("hypWaiting", false));
+        }
+        assert_eq!(check(Some(7), 1250), ("hypWindow", true));
+        assert_eq!(check(Some(9), 29750), ("hypWaiting", false));
+        assert_eq!(check(Some(9), 30000), ("hypUnknown", true));
     }
     #[test]
     fn completion_allows_retry_and_snapshot_omits_local_paths() {

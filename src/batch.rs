@@ -1,12 +1,34 @@
 //! One explicit click launches only the checked rows of a local GUI snapshot.
 //! Serialize creation receipts, never window waits. Track each result separately.
+use crate::common::ListProgress as Progress;
 use crate::{bridge, common::*, launch_watch, settings::LaunchItem, shell_target::Target};
 use std::collections::HashSet;
 
 struct Row {
     source: String,
-    state: String,
-    detail: String,
+    progress: Progress,
+}
+
+impl Progress {
+    fn status(state: &str, detail: String) -> Self {
+        Self {
+            state: state.into(),
+            detail,
+            reused: state == "focused",
+            pending: matches!(state, "queued" | "starting" | "waiting"),
+        }
+    }
+
+    fn window(state: String, done: bool, reused: bool) -> Self {
+        // A responsive window is usable during the post-launch health check.
+        // A transient failure is not a final outcome until the watcher stops.
+        Self {
+            pending: !done && !success(&state),
+            state,
+            detail: String::new(),
+            reused,
+        }
+    }
 }
 
 pub struct Batch {
@@ -24,16 +46,10 @@ fn checked(items: &[LaunchItem]) -> Vec<String> {
         .collect()
 }
 
-fn waiting(state: &str) -> bool {
-    matches!(
-        state,
-        "queued" | "starting" | "waiting" | "slow" | "hypWaiting" | "preparing"
-    )
-}
 fn success(state: &str) -> bool {
     matches!(
         state,
-        "visible" | "background" | "focused" | "minimized" | "hypWindow" | "handoff"
+        "visible" | "background" | "focused" | "hypWindow" | "handoff"
     )
 }
 fn summarize(state: &str) -> &str {
@@ -63,8 +79,7 @@ impl Batch {
             .iter()
             .map(|s| Row {
                 source: s.clone(),
-                state: "queued".into(),
-                detail: String::new(),
+                progress: Progress::status("queued", String::new()),
             })
             .collect();
         let active = Arc::new(AtomicBool::new(true));
@@ -79,8 +94,7 @@ impl Batch {
                             epoch,
                             serial,
                             i,
-                            "cancelled".into(),
-                            "分身已改变。".into(),
+                            Progress::status("cancelled", "分身已改变。".into()),
                         ));
                     }
                     break;
@@ -90,8 +104,7 @@ impl Batch {
                         epoch,
                         serial,
                         index,
-                        state.into(),
-                        detail,
+                        Progress::status(state, detail),
                     ))
                 };
                 post("starting", String::new());
@@ -119,19 +132,19 @@ impl Batch {
                             let m = mail.clone();
                             let active = token.clone();
                             thread::spawn(move || {
-                                let update = |state: String| {
+                                let reused = watch.reused;
+                                let update = |state: String, done: bool| {
                                     m.post(Event::ListProgress(
                                         epoch,
                                         serial,
                                         index,
-                                        state,
-                                        String::new(),
+                                        Progress::window(state, done, reused),
                                     ))
                                 };
-                                if watch.receive(&active, update).is_err()
+                                if watch.receive_reports(&active, update).is_err()
                                     && active.load(Ordering::Acquire)
                                 {
-                                    update("unknown".into());
+                                    update("unknown".into(), true);
                                 }
                             });
                         }
@@ -151,24 +164,30 @@ impl Batch {
         })
     }
 
-    pub fn update(&mut self, index: usize, state: String, detail: String) {
+    pub fn update(&mut self, index: usize, progress: Progress) {
         if let Some(row) = self.rows.get_mut(index) {
-            row.state = state;
-            row.detail = detail;
+            row.progress = progress;
         }
     }
     pub fn pending(&self) -> bool {
-        self.rows.iter().any(|r| waiting(&r.state))
+        self.rows.iter().any(|r| r.progress.pending)
     }
     pub fn label(&self) -> String {
         let n = self.rows.len();
-        let ready = self.rows.iter().filter(|r| success(&r.state)).count();
-        let pending = self.rows.iter().filter(|r| waiting(&r.state)).count();
+        let ready = self
+            .rows
+            .iter()
+            .filter(|r| success(&r.progress.state))
+            .count();
+        let pending = self.rows.iter().filter(|r| r.progress.pending).count();
+        let reused = self.rows.iter().filter(|r| r.progress.reused).count();
         let failed = n - ready - pending;
         if failed > 0 {
             format!("已显示 {ready}/{n} · {failed} 项需查看")
         } else if pending > 0 {
             format!("正在启动 · 已显示 {ready}/{n}")
+        } else if reused > 0 {
+            format!("已显示 {ready}/{n} · 沿用 {reused} 个原窗口")
         } else {
             format!("已显示 {ready}/{n} · 查看详情")
         }
@@ -177,12 +196,19 @@ impl Batch {
         self.rows
             .iter()
             .map(|row| {
-                let suffix = if row.detail.is_empty() {
+                let p = &row.progress;
+                let summary = match p.state.as_str() {
+                    "background" if p.reused => "原窗口在后台，可从分身任务栏切换",
+                    "visible" if p.reused => "已显示原窗口",
+                    "minimized" => "窗口已最小化，请从分身任务栏还原",
+                    other => summarize(other),
+                };
+                let suffix = if p.detail.is_empty() {
                     String::new()
                 } else {
-                    format!("\r\n{}", row.detail)
+                    format!("\r\n{}", p.detail)
                 };
-                format!("{}    {}{suffix}", summarize(&row.state), row.source)
+                format!("{summary}    {}{suffix}", row.source)
             })
             .collect::<Vec<_>>()
             .join("\r\n\r\n")
@@ -244,19 +270,30 @@ mod tests {
             rows: ["Item A", "Item B", "Item C"]
                 .map(|s| Row {
                     source: s.to_owned(),
-                    state: "queued".into(),
-                    detail: String::new(),
+                    progress: Progress::status("queued", String::new()),
                 })
                 .into(),
         };
-        batch.update(1, "failed".into(), "文件已移动".into());
-        batch.update(2, "waiting".into(), String::new());
+        batch.update(1, Progress::status("failed", "文件已移动".into()));
+        batch.update(2, Progress::status("waiting", String::new()));
         assert!(batch.label().contains("0/3") && batch.pending());
-        batch.update(0, "background".into(), String::new());
-        batch.update(2, "hypWindow".into(), String::new());
+        batch.update(0, Progress::window("background".into(), false, true));
+        batch.update(2, Progress::window("hypWindow".into(), true, false));
         assert!(!batch.pending());
         assert!(batch.label().contains("2/3"));
         assert!(batch.details().contains("文件已移动"));
+        assert!(batch.details().contains("原窗口在后台"));
+        batch.update(1, Progress::window("visible".into(), true, false));
+        assert!(batch.label().contains("3/3 · 沿用 1 个原窗口"));
+        batch.update(1, Progress::window("minimized".into(), true, false));
+        assert!(batch.label().contains("2/3"));
+        assert!(batch.details().contains("还原"));
+        for state in ["hung", "unknown", "offscreen", "slow", "hypWaiting"] {
+            batch.update(1, Progress::window(state.into(), false, false));
+            assert!(batch.pending() && batch.label().contains("正在启动"));
+        }
+        batch.update(1, Progress::window("unknown".into(), true, false));
+        assert!(!batch.pending() && batch.label().contains("1 项需查看"));
         drop(batch);
         assert!(!active.load(Ordering::Acquire));
     }

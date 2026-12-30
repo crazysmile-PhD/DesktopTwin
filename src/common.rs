@@ -335,6 +335,12 @@ pub fn numreg(key: &str, name: &str) -> Option<u32> {
         .ok()
 }
 pub const APP_EVENT: u32 = WM_APP + 22;
+pub struct ListProgress {
+    pub state: String,
+    pub detail: String,
+    pub reused: bool,
+    pub pending: bool,
+}
 pub enum Event {
     Reply(
         Json,
@@ -344,7 +350,7 @@ pub enum Event {
     Exit(String, Option<u32>),
     Launched(u64, u32, u64, bool),
     LaunchUpdate(u64, u64, u32, String),
-    ListProgress(u64, u64, usize, String, String),
+    ListProgress(u64, u64, usize, ListProgress),
     ListDispatched(u64, u64),
     Rate(u64, std::result::Result<(f64, f64), String>),
     LaunchFailed(u64, String),

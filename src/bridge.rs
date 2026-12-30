@@ -617,7 +617,7 @@ fn submit(
         "分身已改变"
     );
     let end = Instant::now() + ms(14000);
-    let watch = options
+    let mut watch = options
         .watch
         .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
         .transpose()?;
@@ -644,6 +644,9 @@ fn submit(
         }));
     }
     let target = number(&msg, "pid", 0) as u32;
+    if let Some(w) = &mut watch {
+        w.reused = options.reuse && msg["reused"] == true;
+    }
     if msg["focused"] == true {
         ensure!(
             options.reuse
@@ -735,7 +738,8 @@ fn run_request(p: &mut Pipe, q: Json, parent: u32, shared: bool) -> Result<()> {
     match result {
         Ok((proc, target, created, focused)) => {
             p.send(
-                &json!({"ok":true,"pid":target,"created":created,"focused":focused}),
+                &json!({"ok":true,"pid":target,"created":created,"focused":focused,
+                       "reused":proc.is_none()}),
                 t,
             )?;
             if focused {
@@ -951,7 +955,31 @@ mod tests {
                 let q = client.recv(32768, Some(end))?;
                 run_request(&mut client, q, pid(), true)?;
             }
-            Ok(())
+            let q = client.recv(32768, Some(end))?;
+            // An ordinary same-session window can be reused even if Windows
+            // declines to bring it to the front on the isolated desktop.
+            let h = unsafe {
+                CreateWindowExW(
+                    0,
+                    w("STATIC").as_ptr(),
+                    null(),
+                    WS_POPUP | WS_VISIBLE,
+                    0,
+                    0,
+                    60,
+                    40,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
+            ensure!(!h.is_null());
+            let result = run_request(&mut client, q, pid(), true);
+            unsafe {
+                DestroyWindow(h);
+            }
+            result
         });
         assert_eq!(server.accept(Some(end))?, pid());
         let file = exe()
@@ -967,6 +995,7 @@ mod tests {
             )?;
             let msg = server.recv(4096, Some(end))?;
             assert_eq!(msg["ok"], true, "{msg}");
+            assert_eq!(msg["reused"], false);
             let target = msg["pid"].as_u64().unwrap() as u32;
             let h = Handle::process(target)?;
             assert_eq!(h.creation()?, msg["created"].as_u64().unwrap());
@@ -978,6 +1007,19 @@ mod tests {
                 started.elapsed().as_secs_f64() * 1000.
             );
             children.push(h);
+        }
+        // An invalid working directory makes a failed reuse attempt safe:
+        // the test runner must never start another copy without arguments.
+        server.send(
+            &json!({"file":file,"args":"","cwd":"","reuse":true,"interactive":true}),
+            end,
+        )?;
+        let msg = server.recv(4096, Some(end))?;
+        assert_eq!(msg["ok"], true, "{msg}");
+        assert_eq!(msg["reused"], true);
+        assert_eq!(msg["pid"], pid());
+        if msg["focused"] != true {
+            server.write(&[1], end)?;
         }
         j.join().unwrap()?;
         for h in children {

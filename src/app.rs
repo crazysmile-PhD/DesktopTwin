@@ -1664,9 +1664,9 @@ impl App {
                     }
                 }
             }
-            Event::ListProgress(epoch, serial, i, status, detail) if epoch == self.epoch => {
+            Event::ListProgress(epoch, serial, i, progress) if epoch == self.epoch => {
                 if let Some(batch) = self.batch.as_mut().filter(|b| b.serial == serial) {
-                    batch.update(i, status, detail);
+                    batch.update(i, progress);
                     self.show_batch_progress();
                 }
             }
