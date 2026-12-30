@@ -79,6 +79,17 @@ impl Instance {
             }
         }
     }
+    fn read_in_session<T>(
+        &mut self,
+        mut current: impl FnMut() -> Result<Option<u32>>,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        // PDH and per-process sampling can block across a session change.
+        ensure!(self.check(current()?), "Child session changed");
+        let sample = read(self)?;
+        ensure!(self.check(current()?), "Child session changed");
+        Ok(sample)
+    }
     fn check(&mut self, current: Option<u32>) -> bool {
         if matches!(self,Self::Bound{session,..} if Some(*session)==current) {
             return true;
@@ -182,20 +193,22 @@ fn measure(id: u32, seconds: u32, mut extra: impl FnMut() -> String) -> Result<V
             if !wait.is_zero() {
                 thread::sleep(wait)
             }
-            success(PdhCollectQueryData(h))?;
-            let end = qpc();
-            ensure!(inst.check(child()?), "Child session changed");
-            let mut row = Sample {
-                start: clock.advance(end)?,
-                end,
-                values: [0.; 6],
-                utc: stamp(true),
-                extra: String::new(),
-            };
-            for (i, c) in counters.iter().enumerate() {
-                row.values[i] = read_one(*c, false, &mut inst)?
-            }
-            row.extra = extra();
+            let row = inst.read_in_session(child, |instance| {
+                success(PdhCollectQueryData(h))?;
+                let end = qpc();
+                let mut row = Sample {
+                    start: clock.advance(end)?,
+                    end,
+                    values: [0.; 6],
+                    utc: stamp(true),
+                    extra: String::new(),
+                };
+                for (i, c) in counters.iter().enumerate() {
+                    row.values[i] = read_one(*c, false, instance)?
+                }
+                row.extra = extra();
+                Ok(row)
+            })?;
             rows.push(row);
         }
         Ok(rows)
@@ -245,12 +258,13 @@ impl Stream {
         }
     }
     fn sample(&mut self) -> Result<(f64, f64)> {
-        ensure!(self.instance.check(child()?), "分身已断开或被替换");
-        unsafe { success(PdhCollectQueryData(self.query.0))? }
-        Ok((
-            read_one(self.counters[0], false, &mut self.instance)?,
-            read_one(self.counters[1], false, &mut self.instance)?,
-        ))
+        self.instance.read_in_session(child, |instance| {
+            unsafe { success(PdhCollectQueryData(self.query.0))? }
+            Ok((
+                read_one(self.counters[0], false, instance)?,
+                read_one(self.counters[1], false, instance)?,
+            ))
+        })
     }
 }
 pub fn live_console() -> Result<()> {
@@ -485,8 +499,13 @@ impl Frames {
         let v = ln.split(',').collect::<Vec<_>>();
         match self.schema {
             Schema::AwaitHeader => {
-                let col = |name: &str| v.iter().position(|x| *x == name).context("invalidTrace");
-                ensure!(v[0] == "Application");
+                let col = |name: &str| -> Result<usize> {
+                    let mut matches = v.iter().enumerate().filter(|(_, x)| **x == name);
+                    let (index, _) = matches.next().context("invalidTrace")?;
+                    ensure!(matches.next().is_none(), "invalidTrace");
+                    Ok(index)
+                };
+                ensure!(col("Application")? == 0, "invalidTrace");
                 self.schema = Schema::Rows {
                     width: v.len(),
                     process: col("ProcessID")?,
@@ -606,6 +625,7 @@ struct Collector {
     task: std::process::Child,
     tool: PathBuf,
     session: String,
+    readers: Option<Readers>,
 }
 impl Collector {
     fn wait(&mut self) -> Result<()> {
@@ -626,16 +646,25 @@ struct Readers {
     loss: thread::JoinHandle<io::Result<bool>>,
 }
 impl Readers {
-    fn finish(self, rows: &[Sample]) -> Result<Vec<usize>> {
+    fn join(self, timeout: u32) -> Result<Frames> {
+        use std::os::windows::io::AsRawHandle;
+        // A successful process exit does not guarantee both pipes hit EOF.
+        // Wait for both with one budget, retaining ownership of the handles.
+        let handles = [self.frames.as_raw_handle(), self.loss.as_raw_handle()];
+        let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 1, timeout) };
+        ensure!(status == WAIT_OBJECT_0, "traceUnavailable");
         let frames = self.frames.join();
         let loss = self.loss.join();
-        let mut trace = frames.map_err(|_| anyhow!("trace reader"))??;
+        let trace = frames.map_err(|_| anyhow!("trace reader"))??;
         ensure!(
             !loss.map_err(|_| anyhow!("traceUnavailable"))??,
             "traceLost"
         );
         ensure!(trace.complete(), "missingTrace");
-        Ok(trace.counts(rows))
+        Ok(trace)
+    }
+    fn finish(self, rows: &[Sample]) -> Result<Vec<usize>> {
+        Ok(self.join(10_000)?.counts(rows))
     }
 }
 struct Game {
@@ -645,7 +674,6 @@ struct Game {
     identity: Identity,
     validity: Validity,
     collector: Collector,
-    readers: Readers,
 }
 impl Game {
     fn start(id: u32, game: &str, req: u32, seconds: u32) -> Result<Self> {
@@ -715,10 +743,10 @@ impl Game {
                 task,
                 tool,
                 session,
-            },
-            readers: Readers {
-                frames: reader,
-                loss: lost,
+                readers: Some(Readers {
+                    frames: reader,
+                    loss: lost,
+                }),
             },
         })
     }
@@ -744,7 +772,11 @@ impl Game {
             );
         }
         self.collector.wait()?;
-        self.readers.finish(rows)
+        self.collector
+            .readers
+            .take()
+            .context("missingTrace")?
+            .finish(rows)
     }
 }
 impl Drop for Collector {
@@ -759,6 +791,11 @@ impl Drop for Collector {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
+        }
+        if let Some(readers) = self.readers.take() {
+            // Measurement or identity checks failed before finish(). Give
+            // both readers time to drain without hiding the original error.
+            let _ = readers.join(2000);
         }
     }
 }
@@ -1124,6 +1161,27 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn session_replacement_during_collection_discards_the_sample_and_its_baseline() -> Result<()> {
+        let mut instance = Instance::Unbound(4);
+        instance.bind("A".into())?;
+        let current = std::cell::Cell::new(Some(4));
+        let sample = instance.read_in_session(
+            || Ok(current.get()),
+            |_| {
+                current.set(Some(5));
+                Ok((24.0, 22.0))
+            },
+        );
+        assert!(sample.is_err());
+        assert!(!instance.check(Some(4)));
+        assert!(
+            instance
+                .read_in_session::<()>(|| Ok(Some(4)), |_| panic!("stale"))
+                .is_err()
+        );
+        Ok(())
+    }
+    #[test]
     fn live_display_distinguishes_zero_stale_and_missing_samples() {
         let mut history = History::default();
         let (id, _stop) = history.subscribe();
@@ -1178,6 +1236,43 @@ mod tests {
             "traceLost"
         );
         assert!(readers(true, false).finish(&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn a_stalled_trace_reader_cannot_block_completion_or_return_partial_counts() -> Result<()> {
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        let readers = Readers {
+            frames: thread::spawn(move || {
+                let mut frames = Frames::default();
+                frames.ingest(
+                    "Application,ProcessID,TimeInQPC,SwapChainAddress,FrameType",
+                    7,
+                )?;
+                Ok(frames)
+            }),
+            loss: thread::spawn(move || {
+                let _ = blocked.recv_timeout(ms(5000));
+                let _ = stopped.send(());
+                Ok(false)
+            }),
+        };
+        let result = readers.join(0);
+        resume.send(())?;
+        done.recv_timeout(ms(5000))?;
+        assert!(matches!(result, Err(e) if e.to_string() == "traceUnavailable"));
+        Ok(())
+    }
+    #[test]
+    fn ambiguous_trace_columns_cannot_be_counted_as_a_valid_sample() {
+        let header = "Application,ProcessID,TimeInQPC,SwapChainAddress,FrameType";
+        for column in header.split(',') {
+            let mut f = Frames::default();
+            assert!(
+                f.ingest(&format!("{header},{column}"), 7).is_err(),
+                "{column}"
+            );
+            assert!(!f.complete());
+        }
     }
     #[test]
     fn frame_parser_filters_process_and_frame_kind_and_rejects_short_rows() -> Result<()> {
