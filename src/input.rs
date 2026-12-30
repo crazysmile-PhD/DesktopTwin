@@ -144,6 +144,13 @@ impl Receiver {
             *self != Self::Closing && p.valid(),
             "invalid receiver transition"
         );
+        // Even a synchronous read can complete after the deadline if the
+        // worker was descheduled. A late heartbeat cannot renew that lease.
+        if self.deadline().is_some_and(|end| Instant::now() >= end) {
+            *self = Self::Closing;
+            held.release_with(false, inject)?;
+            bail!("input lease expired");
+        }
         let armed = matches!(self, Self::Armed(_));
         let mut moved = false;
         *self = match p {
@@ -422,7 +429,10 @@ impl Input {
     pub fn send(&mut self, p: Packet) -> bool {
         let result = self.sig.q.lock().unwrap().enqueue(p, Instant::now());
         match result {
-            Enqueue::Unavailable => false,
+            Enqueue::Unavailable => {
+                self.off();
+                false
+            }
             Enqueue::Buffered => true,
             Enqueue::Wake => {
                 self.sig.wake.notify_one();
@@ -441,9 +451,15 @@ impl Input {
         }
     }
     pub fn diagnostic(&mut self, p: Packet) -> bool {
-        self.held = p.0 == 3 && p.2 == 1;
+        // Focus loss has already requested a reset. An orphaned key-up
+        // must not rearm the receiver after that reset.
+        if p.0 == 3 && p.2 == 0 && !self.held {
+            return false;
+        }
         self.lease(true);
-        self.send(p)
+        let sent = self.send(p);
+        self.held = sent && p.0 == 3 && p.2 == 1;
+        sent
     }
     pub fn captured(&self) -> bool {
         self.capture.captured()
@@ -575,7 +591,13 @@ impl Input {
             if b != 0 {
                 self.clicks += 1;
                 let down = !matches!(code, 0x202 | 0x205 | 0x208 | 0x20c);
-                self.gate.button(b, down);
+                if matches!(self.gate, Gate::ManualRelease | Gate::Rearming(_))
+                    && PtInRect(&rect(view), m.pt) == 0
+                {
+                    self.gate.release_buttons();
+                } else {
+                    self.gate.button(b, down);
+                }
                 if self.captured() {
                     return self.send(Packet(2, b, down as _));
                 }
@@ -604,6 +626,24 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn failed_or_suspended_diagnostic_press_does_not_leave_an_armed_lease() {
+        let mut input = Input::new(InputId {
+            epoch: 1,
+            serial: 3,
+        });
+        let down = Packet(3, 17, 1);
+        let up = Packet(3, 17, 0);
+        assert!(!input.diagnostic(down));
+        assert!(!input.held);
+        input.sig.q.lock().unwrap().reply([0; 36]);
+        assert!(input.diagnostic(down));
+        assert!(input.held);
+        input.off();
+        assert!(!input.diagnostic(up));
+        let q = input.sig.q.lock().unwrap();
+        assert!(q.lease.pending() && q.lease.until().is_none() && q.events.is_empty());
+    }
     #[test]
     fn wrong_pipe_reply_retires_only_the_original_worker() -> Result<()> {
         // Use the production worker, framing and failure mailbox. This end of
@@ -891,6 +931,38 @@ mod live_protocol_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+    #[test]
+    fn receiver_rechecks_expiry_after_read_before_renewing_or_delivering() {
+        let expired = Instant::now() - ms(1);
+        for initial in [Receiver::AwaitingFirst(expired), Receiver::Armed(expired)] {
+            for p in [Packet(1, 1, 0), Packet(0, 1, 0)] {
+                let mut state = initial;
+                let mut held = Held::default();
+                let mut sent = Vec::new();
+                assert!(
+                    state
+                        .receive(p, &mut held, |p| {
+                            sent.push(p);
+                            Ok(())
+                        })
+                        .is_err()
+                );
+                assert!(sent.is_empty());
+                assert_eq!(state, Receiver::Closing);
+            }
+        }
+        let mut state = Receiver::Armed(expired);
+        let mut held = Held(vec![Packet(3, 17, 1)]);
+        let mut sent = Vec::new();
+        let result = state.receive(Packet(1, 4, 0), &mut held, |p| {
+            sent.push(p);
+            Ok(())
+        });
+        // Never let a synthetic key reach the real Drop implementation.
+        let leftover = std::mem::take(&mut held.0);
+        assert!(result.is_err() && leftover.is_empty());
+        assert_eq!(sent, [Packet(3, 17, 0)]);
+    }
     #[test]
     fn receiver_disarm_and_close_gate_packets_and_deadlines() {
         let mut held = Held::default();

@@ -7,27 +7,33 @@ pub(super) enum Gate {
     #[default]
     Eligible,
     ManualRelease,
+    Rearming(u8),
     Pressed(u8),
 }
 impl Gate {
     pub fn button(&mut self, button: i32, down: bool) {
         let bit = 1 << button;
         let mask = match *self {
-            Self::Pressed(mask) => mask,
+            Self::Pressed(mask) | Self::Rearming(mask) => mask,
             _ if !down => return, // an unmatched up does not clear Ctrl+Alt
             _ => 0,
         };
         let next = if down { mask | bit } else { mask & !bit };
         *self = if next == 0 {
             Self::Eligible
+        } else if matches!(self, Self::ManualRelease | Self::Rearming(_)) {
+            Self::Rearming(next)
         } else {
             Self::Pressed(next)
         };
     }
     pub fn release_buttons(&mut self) {
-        if matches!(self, Self::Pressed(_)) {
-            *self = Self::Eligible;
-        }
+        // Cancellation is not a matching button-up over the RDP surface.
+        *self = match *self {
+            Self::Pressed(_) => Self::Eligible,
+            Self::Rearming(_) => Self::ManualRelease,
+            other => other,
+        };
     }
 }
 
@@ -59,7 +65,7 @@ impl<R> Capture<R> {
             && !alt
             && match gate {
                 Gate::Eligible => true,
-                Gate::ManualRelease => false,
+                Gate::ManualRelease | Gate::Rearming(_) => false,
                 Gate::Pressed(_) => self.captured(),
             };
         let had = self.captured();
@@ -199,6 +205,24 @@ mod tests {
         assert_eq!(gate, Gate::Eligible);
         mode.sample(gate, true, true, false, || Some(()));
         assert!(mode.captured());
+    }
+    #[test]
+    fn interrupted_surface_click_keeps_manual_release_until_a_new_complete_click() {
+        let mut gate = Gate::ManualRelease;
+        gate.button(1, true);
+        gate.button(3, true);
+        gate.button(1, false);
+        gate.release_buttons(); // Focus loss, Watch or a modal dialog.
+        gate.button(3, false);
+        assert_eq!(gate, Gate::ManualRelease);
+        let mut capture = Capture::<()>::Off;
+        capture.sample(gate, true, true, false, || panic!("unintended recapture"));
+        gate.button(1, true);
+        gate.button(1, false);
+        assert_eq!(gate, Gate::Eligible);
+        gate.button(1, true);
+        gate.release_buttons();
+        assert_eq!(gate, Gate::Eligible);
     }
     #[test]
     fn failed_registration_does_not_capture_and_lost_lease_drops_once() {
