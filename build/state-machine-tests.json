@@ -7,11 +7,13 @@
     "lifecycle::tests::singleton_and_consent_are_separate_for_agents"
   ],
   "A03": [
-    "control::tests::owner_checks_the_session_before_and_after_acquiring_the_mutex"
+    "control::tests::owner_checks_the_session_before_and_after_acquiring_the_mutex",
+    "control::tests::reconfigure_never_transfers_an_owned_session_to_a_replacement"
   ],
   "A04": [
     "lifecycle::tests::invalidation_and_drop_revoke_only_the_original_work",
-    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events"
+    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events",
+    "control::tests::a_worker_observing_attachment_loss_cancels_queued_requests_even_if_the_id_returns"
   ],
   "A05": [
     "lifecycle::tests::draining_waits_for_a_confirmed_zero_even_after_a_read_error",
@@ -23,37 +25,49 @@
   ],
   "A09": [
     "lifecycle::tests::logoff_replies_do_not_override_a_timeout_or_a_later_connection",
-    "lifecycle::tests::timed_out_logoff_blocks_only_the_same_session"
+    "lifecycle::tests::timed_out_logoff_blocks_only_the_same_session",
+    "lifecycle::tests::disable_poll_timeout_does_not_reopen_the_session_that_is_logging_off",
+    "lifecycle::tests::logoff_observation_failure_and_new_sessions_never_disable_the_wrong_desktop"
   ],
   "A11": [
     "timers::tests::old_native_and_posted_messages_cannot_fire_a_replacement",
     "timers::tests::cancel_after_post_and_wrap_preserve_unrelated_slots",
     "timers::tests::window_timer_delivers_once_and_rearm_revokes_queued_mail",
-    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events"
+    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events",
+    "timers::tests::failed_native_timers_still_expire_once_and_respect_rearm_and_cancel"
   ],
   "B01": [
     "control::tests::attachment_loss_never_promotes_an_agent_or_silently_rebinds",
-    "control::tests::attached_control_is_checked_each_time_and_never_publishes"
+    "control::tests::attached_control_is_checked_each_time_and_never_publishes",
+    "control::tests::a_worker_observing_attachment_loss_cancels_queued_requests_even_if_the_id_returns",
+    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events"
   ],
   "B02": [
     "control::tests::watch_rejects_new_work_without_revoking_an_accepted_single",
     "bridge::tests::attached_input_stops_when_the_owner_returns_to_watch_mode",
     "control::tests::accepted_attached_launch_survives_watch_but_not_a_session_change",
     "control::tests::watching_retires_batch_and_late_receipt_cannot_unlock_new_work",
-    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events"
+    "app::tests::host_dispatch_survives_rearm_watch_and_late_worker_events",
+    "bridge::tests::watch_stops_listening_before_draining_the_accepted_observation",
+    "ui::tests::host_buttons_and_queued_actions_cannot_outlive_their_press_or_control_interval"
   ],
   "B03": [
-    "control::agent::tests::token_follows_the_reported_desktop_and_the_confirmed_operation"
+    "control::agent::tests::token_follows_the_reported_desktop_and_the_confirmed_operation",
+    "control::agent::tests::exit_ack_checks_the_current_desktop_once_without_consuming_a_later_token"
   ],
   "B04": [
     "bridge::tests::only_an_accepted_exit_with_ack_one_reaches_the_owner",
-    "control::agent::tests::token_follows_the_reported_desktop_and_the_confirmed_operation"
+    "control::agent::tests::token_follows_the_reported_desktop_and_the_confirmed_operation",
+    "control::agent::tests::exit_ack_checks_the_current_desktop_once_without_consuming_a_later_token"
   ],
   "B06": [
-    "control::agent::tests::receiver_reuses_a_live_session_and_discards_desynchronized_pipes"
+    "control::agent::tests::receiver_reuses_a_live_session_and_discards_desynchronized_pipes",
+    "control::tests::a_worker_observing_attachment_loss_cancels_queued_requests_even_if_the_id_returns"
   ],
   "C01": [
-    "bridge::task::tests::registration_requires_a_matching_worker_and_confirmed_removal"
+    "bridge::task::tests::registration_requires_a_matching_worker_and_confirmed_removal",
+    "bridge::task::tests::only_an_explicit_not_found_confirms_task_removal",
+    "bridge::task::tests::scheduler_missing_task_preserves_the_native_error_code"
   ],
   "C02": [
     "bridge::task::tests::cleanup_waits_for_the_last_registration_or_the_deadline"
@@ -65,16 +79,19 @@
   ],
   "C04": [
     "bridge::tests::notification_failure_does_not_poison_a_published_command_worker",
-    "control::tests::watch_rejects_new_work_without_revoking_an_accepted_single"
+    "control::tests::watch_rejects_new_work_without_revoking_an_accepted_single",
+    "bridge::tests::watch_stops_listening_before_draining_the_accepted_observation"
   ],
   "C05": [
     "bridge::receipt::tests::only_matching_process_receipts_are_acknowledged",
     "bridge::receipt::tests::only_error_740_is_eligible_for_elevation",
-    "bridge::tests::process_receipt_precedes_window_and_worker_handles_multiple_requests"
+    "bridge::tests::process_receipt_precedes_window_and_worker_handles_multiple_requests",
+    "bridge::receipt::tests::focused_receipts_require_the_same_process_without_an_ack"
   ],
   "C06": [
     "launch_watch::tests::window_stream_requires_the_right_worker_and_an_explicit_done_bit",
-    "launch_watch::tests::tracking_reports_unknown_once_on_bad_input_and_nothing_after_cancel"
+    "launch_watch::tests::tracking_reports_unknown_once_on_bad_input_and_nothing_after_cancel",
+    "launch_watch::tests::window_stream_cannot_finish_pending_or_reopen_a_terminal_state"
   ],
   "D01": [
     "lifecycle::tests::auto_launch_is_consumed_once_and_cannot_survive_an_existing_session"
@@ -82,7 +99,8 @@
   "D02": [
     "launch_watch::tests::single_receipts_are_serialized_and_badges_do_not_erase_the_result",
     "launch_watch::tests::completion_allows_retry_and_snapshot_omits_local_paths",
-    "launch_watch::tests::pending_dedup_and_worker_vocabulary"
+    "launch_watch::tests::pending_dedup_and_worker_vocabulary",
+    "launch_watch::tests::window_stream_cannot_finish_pending_or_reopen_a_terminal_state"
   ],
   "D03": [
     "launch_watch::tests::cancelled_or_stale_approval_cannot_submit_an_elevated_request",
@@ -97,11 +115,13 @@
     "launch_watch::tests::distinguishes_slow_start_from_a_hung_or_exited_process"
   ],
   "D07": [
-    "launch_watch::observation::tests::focus_deadline_user_switch_and_one_shot_button_are_independent"
+    "launch_watch::observation::tests::focus_deadline_user_switch_and_one_shot_button_are_independent",
+    "bridge::tests::watch_stops_listening_before_draining_the_accepted_observation"
   ],
   "D08": [
     "launch_watch::observation::tests::the_core_must_stabilize_before_the_original_deadline",
-    "launch_watch::tests::hoyoplay_needs_one_continuously_visible_pid_within_the_original_deadline"
+    "launch_watch::tests::hoyoplay_needs_one_continuously_visible_pid_within_the_original_deadline",
+    "launch_watch::observation::tests::the_same_pid_with_a_different_creation_time_resets_core_stability"
   ],
   "D09": [
     "hoyoplay::tests::approval_binds_the_explorer_lifetime_and_installation"
@@ -126,7 +146,8 @@
   ],
   "E04": [
     "batch::tests::pending_can_resume_during_observation_but_not_after_a_final_report",
-    "batch::tests::results_are_independent_and_process_creation_does_not_count_as_a_window"
+    "batch::tests::results_are_independent_and_process_creation_does_not_count_as_a_window",
+    "batch::tests::late_reports_cannot_reopen_finished_failed_or_cancelled_rows"
   ],
   "E05": [
     "shell_click::tests::click_delivery_and_release_are_independent_one_shot_events",
@@ -149,7 +170,8 @@
     "input::capture::tests::failed_registration_does_not_capture_and_lost_lease_drops_once"
   ],
   "F03": [
-    "input::capture::tests::manual_release_outlives_off_and_needs_completed_surface_click"
+    "input::capture::tests::manual_release_outlives_off_and_needs_completed_surface_click",
+    "input::capture::tests::interrupted_surface_click_keeps_manual_release_until_a_new_complete_click"
   ],
   "F04": [
     "input::capture::tests::relative_samples_and_new_devices_reset_absolute_origin",
@@ -158,7 +180,9 @@
   "F05": [
     "input::transport::tests::renewed_lease_has_a_reset_barrier_and_heartbeat_deadline",
     "input::transport::tests::shutdown_preempts_reset_queries_and_buffered_input",
-    "input::live_protocol_tests::stale_lease_resets_queue"
+    "input::live_protocol_tests::stale_lease_resets_queue",
+    "input::tests::failed_or_suspended_diagnostic_press_does_not_leave_an_armed_lease",
+    "input::lease_tests::receiver_rechecks_expiry_after_read_before_renewing_or_delivering"
   ],
   "F06": [
     "input::tests::overflow_drops_capture_and_stays_failed_after_stop_ack",
@@ -167,7 +191,8 @@
   ],
   "F07": [
     "input::lease_tests::receiver_disarm_and_close_gate_packets_and_deadlines",
-    "input::live_protocol_tests::local_receiver_does_not_inject_when_unarmed"
+    "input::live_protocol_tests::local_receiver_does_not_inject_when_unarmed",
+    "input::lease_tests::receiver_rechecks_expiry_after_read_before_renewing_or_delivering"
   ],
   "F08": [
     "input::lease_tests::failed_injection_does_not_commit_a_press_or_a_release",
@@ -190,10 +215,12 @@
   ],
   "G05": [
     "ui::tests::press_requires_the_same_button_bounds_and_revision_and_is_consumed_once",
-    "ui::tests::a_quick_launch_never_retargets_a_pending_click"
+    "ui::tests::a_quick_launch_never_retargets_a_pending_click",
+    "ui::tests::host_buttons_and_queued_actions_cannot_outlive_their_press_or_control_interval"
   ],
   "G06": [
-    "ui::tests::newest_successfully_posted_drop_is_taken_once_by_its_own_window"
+    "ui::tests::newest_successfully_posted_drop_is_taken_once_by_its_own_window",
+    "ui::tests::host_buttons_and_queued_actions_cannot_outlive_their_press_or_control_interval"
   ],
   "G07": [
     "window::tests::leaving_a_modal_prompt_rechecks_control_focus_and_enabled_state",
@@ -223,31 +250,40 @@
     "guard::journal::tests::verified_backup_precedes_the_override_and_a_failed_worker_still_restores",
     "guard::journal::tests::unsuccessful_flush_keeps_the_record_until_the_restored_value_is_durable",
     "guard::journal::tests::a_concurrent_change_during_backup_is_never_treated_as_our_override",
-    "guard::journal::tests::restore_retries_leaves_a_durable_record_and_preserves_external_edits"
+    "guard::journal::tests::restore_retries_leaves_a_durable_record_and_preserves_external_edits",
+    "guard::journal::tests::an_external_edit_must_be_durable_before_clearing_the_backup",
+    "guard::journal::tests::clearing_the_journal_retries_its_own_flush_without_writing_the_interval_again"
   ],
   "H07": [
     "issue::tests::issue_history_prefers_the_current_run_even_after_the_live_error_clears"
   ],
   "I01": [
     "fps::tests::reset_disconnects_the_sampler_and_stale_samples_cannot_replace_a_retry",
-    "fps::tests::live_display_distinguishes_zero_stale_and_missing_samples"
+    "fps::tests::live_display_distinguishes_zero_stale_and_missing_samples",
+    "fps::tests::session_replacement_during_collection_discards_the_sample_and_its_baseline"
   ],
   "I02": [
-    "fps::tests::a_changed_counter_or_session_requires_a_fresh_query"
+    "fps::tests::a_changed_counter_or_session_requires_a_fresh_query",
+    "fps::tests::session_replacement_during_collection_discards_the_sample_and_its_baseline"
   ],
   "I03": [
-    "fps::tests::collector_requires_an_unbroken_identity_and_a_successful_exit"
+    "fps::tests::collector_requires_an_unbroken_identity_and_a_successful_exit",
+    "fps::tests::a_stalled_trace_reader_cannot_block_completion_or_return_partial_counts"
   ],
   "I04": [
     "fps::tests::frame_parser_filters_process_and_frame_kind_and_rejects_short_rows",
     "fps::tests::trace_and_loss_readers_are_joined_together_and_reject_incomplete_data",
-    "fps::tests::etw_reports_loss"
+    "fps::tests::etw_reports_loss",
+    "fps::tests::a_stalled_trace_reader_cannot_block_completion_or_return_partial_counts",
+    "fps::tests::ambiguous_trace_columns_cannot_be_counted_as_a_valid_sample"
   ],
   "J01": [
     "diag::tests::stale_and_duplicate_reports_never_advance_history_or_reopen_a_dialog",
     "diag::tests::superseded_repairs_still_deliver_the_outcome_once_without_committing_old_findings",
     "diag::tests::pending_and_incomplete_checks_are_visible_without_a_false_all_clear",
     "diag::tests::quick_findings_can_be_cleared_by_a_complete_quick_scan",
-    "diag::tests::a_quick_scan_cannot_clear_a_deep_only_finding"
+    "diag::tests::a_quick_scan_cannot_clear_a_deep_only_finding",
+    "diag::tests::a_new_check_cannot_unlock_an_in_flight_repair_or_allow_a_second_writer",
+    "settings::tests::i18n"
   ]
 }
