@@ -625,6 +625,18 @@ pub struct LaunchOptions<'a> {
     pub cwd: Option<&'a str>,
     pub attached: Option<crate::control::AttachedLaunch>,
 }
+impl LaunchOptions<'_> {
+    fn connected(&self, id: u32, active: &AtomicBool) -> Result<bool> {
+        let current = child()?;
+        let connected = match &self.attached {
+            Some(ticket) => ticket.valid(id, |session| {
+                crate::control::attached_live(active, session, current, session_active)
+            }),
+            None => current == Some(id) && active.load(Ordering::Acquire),
+        };
+        Ok(connected)
+    }
+}
 pub fn dispatch(
     id: u32,
     file: &str,
@@ -639,10 +651,7 @@ pub fn dispatch(
         !args.contains('\0') && file.encode_utf16().count() + args.encode_utf16().count() < 32765,
         "启动参数过长"
     );
-    ensure!(
-        active.load(Ordering::Acquire) && child()? == Some(id),
-        "分身已改变"
-    );
+    ensure!(options.connected(id, active)?, "分身已改变");
     crate::game_status::check_existing(id, file, admin)?;
     if !admin
         && let Some(slot) = ready
@@ -682,29 +691,17 @@ fn submit(
         .watch
         .then(|| Watch::new(unsafe { GetProcessId(p.process.0) }))
         .transpose()?;
-    ensure!(
-        options
-            .attached
-            .as_ref()
-            .is_none_or(|ticket| ticket.valid(id, session_active)),
-        "分身已断开或已改变"
-    );
     let reuse = options.reuse && reusable(file, args, options.cwd);
     let command = json!({"file":file,"args":args,"cwd":options.cwd,"reuse":reuse,
         "watch":watch.as_ref().map(|w| &w.name), "interactive":options.interactive});
     // Creating the watch pipe and querying WTS can outlast a cancellation.
     // A batch owns a separate flag. A single launch keeps the connection's.
-    ensure!(
-        child()? == Some(id) && active.load(Ordering::Acquire),
-        "分身已改变"
-    );
+    ensure!(options.connected(id, active)?, "分身已断开或已改变");
     p.pipe.send(&command, end)?;
     let msg = p.pipe.recv(16384, Some(end))?;
     Receipt::decode(&msg, reuse)?.confirm(
         watch,
-        |target| {
-            Ok(session(target)? == id && child()? == Some(id) && active.load(Ordering::Acquire))
-        },
+        |target| Ok(session(target)? == id && options.connected(id, active)?),
         |target| {
             let proc = Handle::process(target)
                 .context("程序已创建，无法确认进程信息。请先查看分身，避免重复启动。")?;

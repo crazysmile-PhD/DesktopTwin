@@ -101,14 +101,19 @@ impl Receiver {
         q: &Json,
     ) -> Result<Json> {
         let mut slot = self.0.lock().map_err(|_| anyhow!("Receiver unavailable"))?;
+        let connected = || -> Result<bool> {
+            let current = child()?;
+            Ok(if attached {
+                attached_live(active, id, current, bridge::session_active)
+            } else {
+                current == Some(id) && active.load(Ordering::Acquire)
+            })
+        };
         let check = || -> Result<()> {
             ensure!(
-                active.load(Ordering::Acquire)
-                    && Instant::now() < until
-                    && child()? == Some(id)
-                    && (!attached
-                        || (bridge::session_active(id)
-                            && (!input || bridge::InputPermit::allowed(id)))),
+                connected()?
+                    && (!attached || !input || bridge::InputPermit::allowed(id))
+                    && Instant::now() < until,
                 "session or control mode changed"
             );
             Ok(())
@@ -125,11 +130,8 @@ impl Receiver {
                 p.pipe.recv(128 * 1024 * 1024, Some(until))
             },
         )?;
-        ensure!(
-            active.load(Ordering::Acquire) && child()? == Some(id) && r["ok"] == true,
-            "{}",
-            fstr(&r, "error")
-        );
+        ensure!(connected()?, "session changed");
+        ensure!(r["ok"] == true, "{}", fstr(&r, "error"));
         Ok(r["result"].take())
     }
 }

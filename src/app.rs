@@ -435,18 +435,28 @@ impl App {
         }
         Ok(())
     }
-    fn require(&self, input: bool) -> Result<u32> {
+    fn observe_attachment(&mut self, current: Option<u32>, live: impl FnOnce(u32) -> bool) -> bool {
+        let active = self.work.active();
+        let connected = self.control.observe_attachment(current, |id| {
+            active.is_some_and(|flag| live(id) && flag.load(Ordering::Acquire))
+        });
+        if !connected && self.phase == Phase::Live {
+            self.invalidate();
+            self.phase = self.phase.fail();
+            self.error = Some("分身已断开，请重新接入。".into());
+        }
+        connected && self.phase == Phase::Live
+    }
+    fn require(&mut self, input: bool) -> Result<u32> {
         let id = self.control.session().context("No session")?;
-        ensure!(
-            self.phase == Phase::Live
-                && (if self.control.attached() {
-                    bridge::session_active(id)
-                } else {
-                    self.rdp.state() == 1
-                })
-                && child()? == Some(id),
-            "Active session required"
-        );
+        ensure!(self.phase == Phase::Live, "Active session required");
+        let current = child()?;
+        let connected = if self.control.attached() {
+            self.observe_attachment(current, bridge::session_active)
+        } else {
+            self.rdp.state() == 1 && current == Some(id)
+        };
+        ensure!(connected, "Active session required");
         ensure!(!input || !self.watch_mode(), "Watch mode");
         Ok(id)
     }
@@ -1138,7 +1148,8 @@ impl App {
                 self.cfg.window.hide_live_fps ^= true;
                 self.meter.reset();
                 if !self.cfg.window.hide_live_fps && self.phase == Phase::Live {
-                    self.meter.start(self.require(false)?, self.mail.clone());
+                    let session = self.require(false)?;
+                    self.meter.start(session, self.mail.clone());
                 }
                 self.mark();
             }
@@ -1193,13 +1204,7 @@ impl App {
     fn state(&mut self) -> Result<Json> {
         let id = child()?;
         let connected = if self.control.attached() {
-            let live = self.control.observe_attachment(id, bridge::session_active);
-            if !live && self.phase == Phase::Live {
-                self.invalidate();
-                self.phase = self.phase.fail();
-                self.error = Some("分身已断开，请重新接入。".into());
-            }
-            (live && self.phase == Phase::Live) as i32
+            self.observe_attachment(id, bridge::session_active) as i32
         } else {
             self.rdp.state()
         };
@@ -1576,7 +1581,7 @@ impl App {
             thread::sleep(remember.min(ms(12)))
         }
     }
-    fn require_focus(&self) -> Result<()> {
+    fn require_focus(&mut self) -> Result<()> {
         self.require(true)?;
         let f = unsafe { GetFocus() };
         ensure!(
@@ -1919,12 +1924,13 @@ impl App {
     }
     fn report(&mut self, e: anyhow::Error) {
         let msg = format!("{e:#}");
-        self.remember(&msg);
-        self.announce(msg.clone());
         if self.role.agent() {
-            self.error = Some(msg);
-            self.phase = self.phase.fail()
+            // An event failure must retire the same permits, worker and
+            // generation as a connection failure. Request errors go to the client.
+            self.fail(msg)
         } else {
+            self.remember(&msg);
+            self.announce(msg.clone());
             self.dialog(|app| info(app.h, app.last_issue.latest().unwrap_or(&msg)))
         }
     }
@@ -2135,6 +2141,27 @@ mod tests {
         assert!(!single.active.load(Ordering::Acquire));
         a.event(Event::Launched(second.key, 45, 12, false))?;
         assert_eq!(a.last_launch.state, LaunchState::Idle);
+        a.role = Role::Agent;
+        a.work.start();
+        a.phase = Phase::Live;
+        let owner = a.control.simulated_owner(a.work.epoch(), 17)?;
+        let active = a.work.active().unwrap();
+        a.report(anyhow!("failed event"));
+        assert!(a.phase.failed() && !a.control.accepts(owner));
+        assert!(!active.load(Ordering::Acquire));
+        assert!(!a.control.can_logoff(Some(17)));
+
+        // A request can detect disconnection before the next status poll.
+        a.control.clear();
+        a.control.attach(17)?;
+        a.work.start();
+        let attached = a.work.active().unwrap();
+        a.phase = Phase::Live;
+        assert!(a.observe_attachment(Some(17), |_| true));
+        assert!(!a.observe_attachment(Some(17), |_| false));
+        assert!(a.phase.failed() && !attached.load(Ordering::Acquire));
+        assert!(!a.observe_attachment(Some(17), |_| panic!("cannot rebind")));
+
         a.process = Process::ExitRequested;
         a.input = RelativeInput::simulated_ready(InputId {
             epoch: a.work.epoch(),

@@ -40,6 +40,20 @@ enum Access {
     },
 }
 
+// A background exchange can observe the loss before the UI next polls.
+// A temporary lack of write permission is intentionally not a loss of session.
+pub fn attached_live(
+    active: &AtomicBool,
+    id: u32,
+    current: Option<u32>,
+    live: impl FnOnce(u32) -> bool,
+) -> bool {
+    if current != Some(id) || !live(id) {
+        active.store(false, Ordering::Release);
+    }
+    active.load(Ordering::Acquire)
+}
+
 // A single attached launch consumes permission at admission. Its ticket has
 // no event handle, is not Clone and cannot authorize another input command.
 pub struct AttachedLaunch(u32);
@@ -292,6 +306,21 @@ mod tests {
             assert!(!c.can_logoff(current));
         }
         Ok(())
+    }
+    #[test]
+    fn a_worker_observing_attachment_loss_cancels_queued_requests_even_if_the_id_returns() {
+        for (current, live) in [(None, true), (Some(88), true), (Some(17), false)] {
+            let active = Arc::new(AtomicBool::new(true));
+            let worker = active.clone();
+            assert!(attached_live(&active, 17, Some(17), |_| true));
+            thread::spawn(move || {
+                assert!(!attached_live(&worker, 17, current, |_| live));
+            })
+            .join()
+            .unwrap();
+            assert!(!active.load(Ordering::Acquire));
+            assert!(!attached_live(&active, 17, Some(17), |_| true));
+        }
     }
     #[test]
     fn attachment_loss_never_promotes_an_agent_or_silently_rebinds() {
